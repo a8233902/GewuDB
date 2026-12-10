@@ -1,0 +1,328 @@
+﻿import { safeStorage } from 'electron'
+import { log } from './log'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomBytes, createCipheriv, createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto'
+import { configDir, dataRoot } from './paths'
+import {
+  duplicateQuery as qfDuplicate, getQuery as qfGet, listGroups as qfGroups, listQueries as qfList,
+  moveQueryToGroup as qfMove, newQueryGroup as qfNewGroup, onConnectionRenamed as qfConnRenamed,
+  openQueryFolder as qfOpenFolder, removeQueriesOfConn as qfRemoveConn, removeQuery as qfRemove,
+  removeQueryGroup as qfRemoveGroup, renameQuery as qfRename, renameQueryGroup as qfRenameGroup,
+  revealQuery as qfReveal, saveQuery as qfSave
+} from './queryFiles'
+import type { ConnectionConfig, AppSettings, HistoryEntry, GeneratorProfile, TransferProfile, TablePref, SavedQuery, QueryGroup } from '../../shared/types'
+
+/** 配置文件统一放 <root>/config */
+const cfgFile = (name: string) => join(configDir(), name)
+const CONN_FILE = cfgFile('connections.json')
+const SETTINGS_FILE = cfgFile('settings.json')
+const HISTORY_FILE = cfgFile('history.json')
+const GENERATOR_FILE = cfgFile('generators.json')
+const TRANSFER_FILE = cfgFile('transfers.json')
+const PREFS_FILE = cfgFile('prefs.json')
+const KEY_FILE = cfgFile('.key')
+/** 历史日志最多留多少条（超过就丢最旧的） */
+const HISTORY_MAX = 300
+
+export function dataDir(): string { return dataRoot() }
+
+function ensureDir(): void {
+  const dir = configDir()
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+}
+
+/**
+ * 加密密钥：优先用 Electron safeStorage（Windows DPAPI / macOS Keychain / Linux libsecret）
+ * 保护主密钥，使密钥与本机当前用户绑定。
+ */
+function machineKey(): Buffer {
+  ensureDir()
+  const osWrapped = KEY_FILE + '.os'
+  // 新格式：主密钥本身由系统凭据存储加密，拿走整个目录也无法解开
+  if (existsSync(osWrapped)) {
+    try {
+      const raw = readFileSync(osWrapped)
+      return Buffer.from(safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(raw) : raw.toString('utf8').trim(), 'base64')
+    } catch (e) { log.warn('store', e); /* 回退到文件方式再试 */ }
+  }
+  if (existsSync(KEY_FILE)) {
+    const old = Buffer.from(readFileSync(KEY_FILE, 'utf8').trim(), 'base64')
+    // 迁移：把旧主密钥交给系统凭据存储保护，删除明文文件
+    try {
+      if (safeStorage.isEncryptionAvailable()) {
+        writeFileSync(osWrapped, safeStorage.encryptString(old.toString('base64')), { mode: 0o600 })
+        try { unlinkSync(KEY_FILE) } catch (e) { log.warn('store', e); /* 保留旧文件也不影响使用 */ }
+      }
+    } catch (e) { log.warn('store', e); /* 无系统凭据存储时用文件方式 */ }
+    return old
+  }
+  const seed = randomBytes(32)
+  // 盐值固定，随意改动会让后续生成的密钥与既有密文不兼容
+  const salt = createHash('sha256').update(`${process.platform}|${process.arch}|DBStudio`).digest()
+  const key = pbkdf2Sync(seed, salt, 120000, 32, 'sha256')
+  const b64 = key.toString('base64')
+  try {
+    if (safeStorage.isEncryptionAvailable()) writeFileSync(osWrapped, safeStorage.encryptString(b64), { mode: 0o600 })
+    else writeFileSync(KEY_FILE, b64, { mode: 0o600 })
+  } catch (e) { log.warn('store', e); writeFileSync(KEY_FILE, b64, { mode: 0o600 }) }
+  return key
+}
+
+/** 密钥损坏时给出可操作提示 */
+export class CredentialError extends Error {
+  constructor() {
+    super('凭据密钥损坏或缺失，无法解密已保存的密码。请删除应用数据目录下的 .key / .key.os 文件后重新填写连接密码。')
+    this.name = 'CredentialError'
+  }
+}
+
+let cachedKey: Buffer | null = null
+function key(): Buffer {
+  if (!cachedKey) cachedKey = machineKey()
+  return cachedKey
+}
+
+export function encrypt(plain: string): string {
+  if (!plain) return ''
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key(), iv)
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+  const tag = cipher.getAuthTag()
+  return `enc:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`
+}
+
+/** 真正解密；失败抛 CredentialError（不在此处刷日志，调用方决定是否记录） */
+function decryptRaw(cipherText: string): string {
+  const [, ivB64, tagB64, dataB64] = cipherText.split(':')
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key(), Buffer.from(ivB64, 'base64'))
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64'))
+    return Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()]).toString('utf8')
+  } catch (e) { throw new CredentialError() }
+}
+
+export function decrypt(cipherText: string): string {
+  if (!cipherText) return ''
+  if (!cipherText.startsWith('enc:')) return cipherText // 兼容旧明文
+  try { return decryptRaw(cipherText) } catch (e) { log.warn('store', e); throw e }
+}
+
+/** 导出用：把连接里所有凭证字段一起加密 */
+function sealConnection(c: ConnectionConfig): ConnectionConfig {
+  return {
+    ...c,
+    password: encrypt(c.password),
+    ssh: c.ssh ? { ...c.ssh, password: encrypt(c.ssh.password), passphrase: encrypt(c.ssh.passphrase || '') } : undefined,
+    http: c.http ? { ...c.http, password: encrypt(c.http.password || '') } : undefined
+  }
+}
+
+/** 容错解密：密钥丢失/损坏时返回 null，而不是让整个连接列表抛错 */export function tryDecrypt(cipherText: string | undefined): string | null {
+  if (!cipherText) return ''
+  if (!cipherText.startsWith('enc:')) return cipherText // 兼容旧明文
+  try { return decryptRaw(cipherText) } catch { return null }
+}
+
+/** 这条连接里所有已存凭证是否都还能解开 */
+function credentialsOk(c: ConnectionConfig): boolean {
+  const all = [c.password, c.ssh?.password, c.ssh?.passphrase, c.http?.password]
+  return all.every(v => tryDecrypt(v) !== null)
+}
+
+/** 读取用：把所有凭证字段一起解密；解不开时留空并打标记，由界面提示重新输入 */
+function openConnection(c: ConnectionConfig): ConnectionConfig {
+  let lost = false
+  const take = (v?: string): string => {
+    const r = tryDecrypt(v)
+    if (r === null) { lost = true; return '' }
+    return r
+  }
+  return {
+    ...c,
+    password: take(c.password),
+    ssh: c.ssh ? { ...c.ssh, password: take(c.ssh.password), passphrase: take(c.ssh.passphrase || '') } : undefined,
+    http: c.http ? { ...c.http, password: take(c.http.password || '') } : undefined,
+    credentialLost: lost || undefined
+  }
+}
+
+/** 口令掩码：渲染层只看到这串，编辑保存时原样回传表示「未修改」 */
+export const SECRET_MASK = '••••••'
+
+/** 把回传的掩码替换为已存的真实密文，避免把掩码当成新口令存下去 */
+function mergeSecrets(cfg: ConnectionConfig, stored?: ConnectionConfig): ConnectionConfig {
+  const keep = (incoming: string | undefined, old: string | undefined): string =>
+    incoming === SECRET_MASK ? (old ?? '') : (incoming ?? '')
+  return {
+    ...cfg,
+    password: keep(cfg.password, stored?.password),
+    ssh: cfg.ssh ? { ...cfg.ssh, password: keep(cfg.ssh.password, stored?.ssh?.password), passphrase: keep(cfg.ssh.passphrase, stored?.ssh?.passphrase) } : undefined,
+    http: cfg.http ? { ...cfg.http, password: keep(cfg.http.password, stored?.http?.password) } : undefined
+  }
+}
+
+/** 已提示过「凭据解不开」的连接，避免每次刷新列表都刷一条日志 */
+const warnedLost = new Set<string>()
+
+/** 给渲染层的脱敏副本：凭证一律不回传，避免任意脚本读取全部口令 */
+export function redactConnection(c: ConnectionConfig): ConnectionConfig {
+  // 解不开的凭证不给掩码：留空才能让「编辑连接」里直接重新输入，而不是显示一排假圆点
+  const ok = credentialsOk(c)
+  if (!ok && !warnedLost.has(c.id)) { warnedLost.add(c.id); log.warn('store', `凭据无法解密，需重新输入密码：${c.name}`) }
+  const hide = (v?: string): string => (v ? (ok ? SECRET_MASK : '') : '')
+  return {
+    ...c,
+    password: hide(c.password),
+    ssh: c.ssh ? { ...c.ssh, password: hide(c.ssh.password), passphrase: hide(c.ssh.passphrase) } : undefined,
+    http: c.http ? { ...c.http, password: hide(c.http.password) } : undefined,
+    credentialLost: ok ? undefined : true
+  }
+}
+
+function readJson<T>(file: string, fallback: T): T {
+  ensureDir()
+  if (!existsSync(file)) return fallback
+  try { return JSON.parse(readFileSync(file, 'utf8')) as T } catch (e) { log.warn('store', e); return fallback }
+}
+function writeJson(file: string, data: any): void {
+  ensureDir()
+  writeFileSync(file, JSON.stringify(data, null, 2), 'utf8')
+}
+
+export const store = {
+  /** 主进程内部用：拿到解密后的完整凭证 */
+  listConnections(): ConnectionConfig[] {
+    return readJson<ConnectionConfig[]>(CONN_FILE, []).map(openConnection)
+  },
+  /** 渲染层用：脱敏副本，不含任何口令 */
+  listConnectionsRedacted(): ConnectionConfig[] {
+    return readJson<ConnectionConfig[]>(CONN_FILE, []).map(c => redactConnection(c))
+  },
+  /** 单个连接的脱敏副本（编辑对话框按需读取时使用） */
+  getConnectionRedacted(id: string): ConnectionConfig | null {
+    const c = readJson<ConnectionConfig[]>(CONN_FILE, []).find(x => x.id === id)
+    return c ? redactConnection(c) : null
+  },
+  saveConnection(cfg: ConnectionConfig): ConnectionConfig {
+    const list = readJson<ConnectionConfig[]>(CONN_FILE, [])
+    const idx = list.findIndex(c => c.id === cfg.id)
+    // 渲染层回传的是掩码时，沿用已存密文（口令未修改）
+    const merged = mergeSecrets(cfg, idx >= 0 ? list[idx] : undefined)
+    const stored = sealConnection(merged)
+    const oldName = idx >= 0 ? (list[idx].name || '') : ''
+    if (idx >= 0) list[idx] = stored; else list.push(stored)
+    writeJson(CONN_FILE, list)
+    // 查询目录是按连接名建的，改名后跟着搬，否则树上的查询会"消失"
+    if (oldName && oldName !== stored.name) qfConnRenamed(cfg.id, oldName)
+    return redactConnection(merged)
+  },
+  /** 测试连接用：把掩码还原为真实口令（不落盘） */
+  resolveSecrets(cfg: ConnectionConfig): ConnectionConfig {
+    const stored = readJson<ConnectionConfig[]>(CONN_FILE, []).find(c => c.id === cfg.id)
+    return openConnection(mergeSecrets(cfg, stored))
+  },
+  removeConnection(id: string): void {
+    writeJson(CONN_FILE, readJson<ConnectionConfig[]>(CONN_FILE, []).filter(c => c.id !== id))
+  },
+  settings(): AppSettings {
+    const raw = readJson<Partial<AppSettings>>(SETTINGS_FILE, {})
+    return {
+      theme: 'dark', language: 'zh', maxRows: 1000, pageSize: 100, autoComplete: true,
+      showRowNumbers: true, minimizeToTray: true, notifyOnFailure: true,
+      // 外观默认值：与 styles.css 的 :root 保持一致
+      accent: 'auto', palette: 'pearl', uiFont: '', radius: 'default', density: 'default', uiScale: 1,
+      fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,
+      ...raw
+    }
+  },
+  saveSettings(s: AppSettings): void { writeJson(SETTINGS_FILE, s) },
+  /** 历史日志：保留最近 300 条（DBX 同款面板要能往下翻，50 条太少） */
+  history(limit = HISTORY_MAX): HistoryEntry[] {
+    return readJson<HistoryEntry[]>(HISTORY_FILE, []).slice(-Math.min(HISTORY_MAX, Math.max(1, limit))).reverse()
+  },
+  addHistory(e: HistoryEntry): void {
+    const list = readJson<HistoryEntry[]>(HISTORY_FILE, [])
+    list.push(e)
+    writeJson(HISTORY_FILE, list.slice(-HISTORY_MAX))
+  },
+  clearHistory(): void { writeJson(HISTORY_FILE, []) },
+
+  // ————————————————— 已保存的查询（Navicat「查询」对象 = 真实 .sql 文件） —————————————————
+  /** 连接 + 库下的查询列表；按创建时间升序（与 Navicat 树里的顺序一致） */
+  queries(connId: string, database: string): SavedQuery[] { return qfList(connId, database) },
+  getQuery(id: string): SavedQuery | null { return qfGet(id) },
+  /** 覆盖已有查询 / 新建查询（不带 id）；迁移后落到 <数据根>/queries/... 的 .sql 文件 */
+  saveQuery(input: { id?: string; name: string; connId: string; database: string; sql: string; group?: string }): SavedQuery {
+    return qfSave(input)
+  },
+  renameQuery(id: string, name: string): SavedQuery { return qfRename(id, name) },
+  /** Navicat 的「复制」：生成「原名 - 副本」，再复制则「- 副本 (2)」 */
+  duplicateQuery(id: string): SavedQuery { return qfDuplicate(id) },
+  removeQuery(id: string): void { qfRemove(id) },
+  /** 连接被删除时一并清掉它名下的查询目录，避免留下孤儿 */
+  removeQueriesOfConn(connId: string): void { qfRemoveConn(connId) },
+  /** 在资源管理器里定位这条查询的 .sql 文件 */
+  revealQuery(id: string): Promise<boolean> { return qfReveal(id) },
+  /** 打开某连接 + 库的查询目录 */
+  openQueryFolder(connId: string, database: string): Promise<boolean> { return qfOpenFolder(connId, database) },
+
+  // ————————————————— 查询分组（Navicat「新建组 / 管理组」= 查询目录下的子文件夹） —————————————————
+  /** 该连接 + 库下的组；按创建时间升序（Navicat 树里组排在查询之前，排序由渲染层处理） */
+  queryGroups(connId: string, database: string): QueryGroup[] { return qfGroups(connId, database) },
+  /** 新建组：默认名与 Navicat 一致（New Group），同库重名自动加序号 */
+  newQueryGroup(connId: string, database: string, name?: string): QueryGroup {
+    return qfNewGroup(connId, database, name)
+  },
+  /** 组改名：目录改名，组内查询自动跟着走 */
+  renameQueryGroup(connId: string, database: string, from: string, name: string): QueryGroup {
+    return qfRenameGroup(connId, database, from, name)
+  },
+  /**
+   * 删除组。withQueries=true 时组内查询一并删除（返回被删查询的 id 让渲染层关掉标签），
+   * 否则把组内查询提到库根目录（Navicat 的「删除组」不会静默毁数据）。
+   */
+  removeQueryGroup(connId: string, database: string, name: string, withQueries = false): string[] {
+    return qfRemoveGroup(connId, database, name, withQueries)
+  },
+  /** 「管理组 → 移动到」：group 为空表示从组中排除 */
+  moveQueryToGroup(id: string, group?: string): SavedQuery { return qfMove(id, group) },
+
+  /** 数据生成配置（可复用） */
+  generatorProfiles(): GeneratorProfile[] { return readJson<GeneratorProfile[]>(GENERATOR_FILE, []) },
+  saveGeneratorProfile(p: GeneratorProfile): void {
+    const list = readJson<GeneratorProfile[]>(GENERATOR_FILE, [])
+    const idx = list.findIndex(x => x.id === p.id)
+    if (idx >= 0) list[idx] = p; else list.push(p)
+    writeJson(GENERATOR_FILE, list.slice(-100))
+  },
+  removeGeneratorProfile(id: string): void {
+    writeJson(GENERATOR_FILE, readJson<GeneratorProfile[]>(GENERATOR_FILE, []).filter(x => x.id !== id))
+  },
+
+  /** 导入导出配置 */
+  transferProfiles(): TransferProfile[] { return readJson<TransferProfile[]>(TRANSFER_FILE, []) },
+  saveTransferProfile(p: TransferProfile): void {
+    const list = readJson<TransferProfile[]>(TRANSFER_FILE, [])
+    const i = list.findIndex(x => x.id === p.id)
+    if (i >= 0) list[i] = p; else list.push(p)
+    writeJson(TRANSFER_FILE, list.slice(-100))
+  },
+  removeTransferProfile(id: string): void {
+    writeJson(TRANSFER_FILE, readJson<TransferProfile[]>(TRANSFER_FILE, []).filter(x => x.id !== id))
+  },
+
+  /** 表视图偏好（筛选/排序/页大小） */
+  tablePref(key: string): TablePref | null {
+    const all = readJson<Record<string, TablePref>>(PREFS_FILE, {})
+    return all[key] || null
+  },
+  setTablePref(key: string, pref: TablePref): void {
+    const all = readJson<Record<string, TablePref>>(PREFS_FILE, {})
+    all[key] = pref
+    // 控制体积：最多保留 300 张表
+    const keys = Object.keys(all)
+    if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete all[k]
+    writeJson(PREFS_FILE, all)
+  }
+}

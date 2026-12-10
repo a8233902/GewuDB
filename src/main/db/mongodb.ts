@@ -1,0 +1,550 @@
+﻿import { MongoClient, Db, ObjectId, Long, type Collection, type Filter, type Document } from 'mongodb'
+import { log } from '../services/log'
+import { BaseAdapter, makeResult, sortKeys, isPlainBrowse } from './base'
+import { bi } from '../../shared/i18n'
+import { buildFilterTree, treeToMongo } from '../../shared/filters'
+import type {
+  DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
+  ColumnDef, TableDesignPlan, IndexMeta, DbUser, ServerStatusItem, FilterCondition
+} from '../../shared/types'
+
+const SYSTEM_DBS = new Set(['admin', 'local', 'config'])
+
+export class MongoAdapter extends BaseAdapter {
+  /** 集合没有列，建议值用驱动自带的 distinct 命令取某字段的去重值 */
+  async distinctValues(database: string, table: string, column: string, limit = 300): Promise<string[]> {
+    const vals = await this.db(database).collection(table).distinct(column as any)
+    const n = Math.max(1, Math.min(2000, limit))
+    return vals
+      .filter(v => v != null)
+      .map(v => (typeof v === 'object' ? JSON.stringify(v) : String(v)))
+      .sort()
+      .slice(0, n)
+  }
+
+  private client: MongoClient | null = null
+
+  async connect(): Promise<void> {
+    const host = this.cfg.host.includes('://') ? this.cfg.host : `mongodb://${this.cfg.host}:${this.cfg.port || 27017}`
+    const opts: any = {
+      serverSelectionTimeoutMS: 15000,
+      maxPoolSize: 5,
+      appName: 'GewuDB'
+    }
+    // 与 Navicat 的 Standalone 连接一致：单主机时直连目标节点，不做副本集发现。
+    // MongoDB 版本差异或成员地址不可达时，驱动默认的拓扑探测会一直重试到超时。
+    if (!host.startsWith('mongodb+srv://') && !/[?&]replicaSet=/i.test(host) && host.indexOf(',') < 0) {
+      opts.directConnection = true
+    }
+    if (this.cfg.user) {
+      // Navicat 的连接文件/导出里密码可能是 URL 编码形式（如 %40 = @），解码后再认证。
+      // 只解码真正的 %XX 转义序列；纯文本里的 % 保持原样。
+      const pwd = this.cfg.password || ''
+      let decoded = pwd
+      try { if (/%[0-9a-fA-F]{2}/i.test(pwd)) decoded = decodeURIComponent(pwd) } catch (e) { log.warn('mongodb', e); /* 保留原文 */ }
+      opts.auth = { username: this.cfg.user, password: decoded }
+      opts.authSource = this.cfg.database || 'admin'
+    }
+    if (this.cfg.ssl?.enabled) {
+      opts.tls = true
+      opts.tlsAllowInvalidCertificates = !this.cfg.ssl.rejectUnauthorized
+      // CA / 客户端证书：Node 驱动通过文件路径下发
+      if (this.cfg.ssl.caPath) opts.tlsCAFile = this.cfg.ssl.caPath
+      if (this.cfg.ssl.certPath) opts.tlsCertificateKeyFile = this.cfg.ssl.certPath
+    }
+    this.client = new MongoClient(host, opts)
+    await this.client.connect()
+    await this.client.db('admin').command({ ping: 1 })
+  }
+
+  async close(): Promise<void> {
+    try { await this.client?.close() } catch (e) { log.warn('mongodb', e); /* ignore */ }
+    this.client = null
+  }
+
+  async ping(): Promise<boolean> {
+    if (!this.client) return false
+    try { await this.client.db('admin').command({ ping: 1 }); return true } catch (e) { log.warn('mongodb', e); return false }
+  }
+
+  private db(name?: string): Db {
+    if (!this.client) throw new Error(bi('连接未建立', 'Not connected'))
+    return this.client.db(name || this.cfg.database || 'admin')
+  }
+
+  async listDatabases(): Promise<string[]> {
+    if (!this.client) return []
+    const r = await this.client.db().admin().listDatabases()
+    return r.databases.map(d => d.name).filter(n => !SYSTEM_DBS.has(n)).sort()
+  }
+
+  async listObjects(database: string): Promise<DbObject[]> {
+    const db = this.db(database)
+    const cols = await db.listCollections().toArray()
+    const out: DbObject[] = cols.map(c => ({
+      kind: 'collection', name: c.name, container: database,
+      meta: { type: c.type }
+    }))
+    try {
+      const views = await db.listCollections({}, { nameOnly: false }).toArray()
+      for (const v of views) {
+        if (v.options && 'viewOn' in v.options) {
+          const found = out.find(o => o.name === v.name)
+          if (found) found.kind = 'view'
+        }
+      }
+    } catch (e) { log.warn('mongodb', e); /* 权限不足时跳过 */ }
+    return out.sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  async tableMeta(database: string, collection: string): Promise<TableMeta> {
+    const col = this.db(database).collection(collection)
+    const sample = await col.find({}).limit(50).toArray()
+    const typeMap = new Map<string, Set<string>>()
+    for (const doc of sample) {
+      for (const [k, v] of Object.entries(doc)) {
+        if (!typeMap.has(k)) typeMap.set(k, new Set())
+        const t = v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v === 'object' ? (v instanceof ObjectId ? 'ObjectId' : (v as any).constructor?.name || 'object') : typeof v
+        typeMap.get(k)!.add(t)
+      }
+    }
+    const columns: ColumnMeta[] = [...typeMap.entries()].map(([name, types], i) => ({
+      name,
+      type: [...types].join(' | '),
+      nullable: types.has('null'),
+      defaultValue: null,
+      primaryKey: name === '_id',
+      autoIncrement: false,
+      comment: '',
+      ordinal: i + 1
+    }))
+    const count = await col.countDocuments({}).catch(() => undefined)
+    let indexes: TableMeta['indexes'] = []
+    try {
+      const idx = await col.indexes()
+      indexes = idx.map(i => ({ name: i.name || '', columns: Object.keys(i.key || {}), unique: !!i.unique, primary: i.name === '_id_' }))
+    } catch (e) { log.warn('mongodb', e); /* 权限不足时忽略 */ }
+    return { name: collection, kind: 'collection', columns, primaryKeys: ['_id'], rowCount: count, indexes, foreignKeys: [] }
+  }
+
+  async query(sql: string, database?: string): Promise<QueryResult> {
+    const t0 = Date.now()
+    const db = this.db(database)
+    let text = sql.trim()
+    // 支持 mongosh 风格的 db.collection.method(...) 或纯 JSON filter / 聚合数组
+    let collection = ''
+    let method = 'find'
+    let arg: any = {}
+    const m = text.match(/^db\.([\w$]+)\.(\w+)\s*\(([\s\S]*)\)\s*;?\s*$/)
+    let argList: any[] = []
+    if (m) {
+      collection = m[1]; method = m[2]
+      // insertOne / updateOne 等方法有多个参数，按顶层逗号切分后再各自 JSON.parse
+      argList = splitMongoArgs(m[3] || '').map(part => {
+        const s = part.trim()
+        if (!s) return {}
+        try { return JSON.parse(s) } catch (e) { log.warn('mongodb', e); throw new Error(bi(`无法解析参数 JSON: ${s}`, `Cannot parse argument JSON: ${s}`)) }
+      })
+      arg = argList[0] ?? {}
+    } else if (text.startsWith('[')) {
+      try { arg = JSON.parse(text) } catch (e) { log.warn('mongodb', e); throw new Error(bi('无法解析聚合管道 JSON', 'Cannot parse aggregation pipeline JSON')) }
+    } else if (text.startsWith('{')) {
+      try { arg = JSON.parse(text) } catch (e) { log.warn('mongodb', e); throw new Error(bi('无法解析筛选 JSON', 'Cannot parse filter JSON')) }
+    } else {
+      throw new Error(bi('MongoDB 查询请传入 JSON 筛选、聚合管道数组，或 db.集合.方法(...) 形式', 'MongoDB query expects a JSON filter, an aggregation pipeline array, or db.collection.method(...) syntax'))
+    }
+    if (!collection) {
+      // 从参数推断集合：聚合管道 $match 中不含集合名，要求显式指定
+      throw new Error(bi('请使用 db.集合名.find({...}) 或 db.集合名.aggregate([...]) 形式指定集合', 'Specify the collection with db.collection.find({...}) or db.collection.aggregate([...])'))
+    }
+    const col = db.collection(collection)
+    let docs: any[] = []
+    let info = ''
+    switch (method) {
+      case 'find': {
+        docs = await col.find(this.normalizeFilter(arg)).limit(this.maxRowsLimit).toArray()
+        info = bi(`find: ${docs.length} 个文档`, `find: ${docs.length} document(s)`)
+        break
+      }
+      case 'aggregate': {
+        if (!Array.isArray(arg)) throw new Error(bi('aggregate 需要数组管道', 'aggregate requires an array pipeline'))
+        docs = await col.aggregate(arg, { maxTimeMS: 60000 }).toArray()
+        info = bi(`aggregate: ${docs.length} 个文档`, `aggregate: ${docs.length} document(s)`)
+        break
+      }
+      case 'count': case 'countDocuments': {
+        const n = await col.countDocuments(this.normalizeFilter(arg))
+        docs = [{ count: n }]; info = `count: ${n}`
+        break
+      }
+      case 'distinct': {
+        const a = Array.isArray(arg) ? arg : []
+        const key = String(a[0] || '')
+        const vals = await col.distinct(key, this.normalizeFilter(a[1] || {}))
+        docs = vals.map(v => ({ value: v })); info = bi(`distinct ${key}: ${vals.length} 个值`, `distinct ${key}: ${vals.length} value(s)`)
+        break
+      }
+      case 'insertOne': {
+        const r = await col.insertOne(arg || {})
+        docs = [{ insertedId: String(r.insertedId) }]
+        info = bi(`插入 1 个文档`, `Inserted 1 document`)
+        break
+      }
+      case 'insertMany': {
+        const list = Array.isArray(argList[0]) ? argList[0] : Array.isArray(arg) ? arg : []
+        if (!list.length) throw new Error(bi('insertMany 需要文档数组', 'insertMany requires an array of documents'))
+        const r = await col.insertMany(list, { ordered: !!argList[1]?.ordered })
+        docs = [{ insertedCount: r.insertedCount }]
+        info = bi(`插入 ${r.insertedCount} 个文档`, `Inserted ${r.insertedCount} document(s)`)
+        break
+      }
+      case 'updateOne': case 'updateMany': case 'replaceOne': {
+        const filter = this.normalizeFilter(argList[0] || {})
+        const update = argList[1] || {}
+        if (method === 'replaceOne') {
+          const r = await col.replaceOne(filter, update)
+          docs = [{ matched: r.matchedCount, modified: r.modifiedCount }]
+          info = bi(`替换：匹配 ${r.matchedCount}，修改 ${r.modifiedCount}`, `Replaced: matched ${r.matchedCount}, modified ${r.modifiedCount}`)
+        } else {
+          const r = method === 'updateOne' ? await col.updateOne(filter, update) : await col.updateMany(filter, update)
+          docs = [{ matched: r.matchedCount, modified: r.modifiedCount }]
+          info = bi(`更新：匹配 ${r.matchedCount}，修改 ${r.modifiedCount}`, `Updated: matched ${r.matchedCount}, modified ${r.modifiedCount}`)
+        }
+        break
+      }
+      case 'deleteOne': case 'deleteMany': {
+        const filter = this.normalizeFilter(arg || {})
+        const r = method === 'deleteOne' ? await col.deleteOne(filter) : await col.deleteMany(filter)
+        docs = [{ deleted: r.deletedCount }]
+        info = bi(`删除 ${r.deletedCount} 个文档`, `Deleted ${r.deletedCount} document(s)`)
+        break
+      }
+      case 'drop': {
+        await col.drop()
+        docs = [{ dropped: collection }]
+        info = bi(`已删除集合 ${collection}`, `Collection ${collection} dropped`)
+        break
+      }
+      default: throw new Error(bi(`暂不支持操作: ${method}`, `Unsupported operation: ${method}`))
+    }
+    return makeResult(docs, t0, { maxRows: this.maxRowsLimit, info })
+  }
+
+  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+    const t0 = Date.now()
+    const col = this.db(opts.database).collection(opts.table)
+    let filter: Filter<Document> = {}
+    if (opts.mongoFilter?.trim()) {
+      try { filter = this.normalizeFilter(JSON.parse(opts.mongoFilter)) }
+      catch (e) { log.warn('mongodb', e); throw new Error(bi('筛选 JSON 格式错误', 'Invalid filter JSON')) }
+    } else if (opts.conditions?.length || Object.keys(opts.filters || {}).length) {
+      // 筛选面板准则 → Mongo 过滤器；and/or 与括号用 $and / $or 递归表达
+      const list: FilterCondition[] = opts.conditions?.length
+        ? opts.conditions
+        : Object.entries(opts.filters || {}).map(([field, value]) => ({ field, op: 'contains' as const, value }))
+      const built = treeToMongo(buildFilterTree(list), (c): any => {
+        const v = c.value ?? ''
+        const needsValue = c.op !== 'isNull' && c.op !== 'isNotNull'
+        if (needsValue && v === '') return null
+        switch (c.op) {
+          case 'isNull': return { [c.field]: null }
+          case 'isNotNull': return { [c.field]: { $ne: null } }
+          case 'contains': return { [c.field]: { $regex: escapeRegex(v), $options: 'i' } }
+          case 'notContains': return { [c.field]: { $not: { $regex: escapeRegex(v), $options: 'i' } } }
+          case 'startsWith': return { [c.field]: { $regex: '^' + escapeRegex(v), $options: 'i' } }
+          case 'endsWith': return { [c.field]: { $regex: escapeRegex(v) + '$', $options: 'i' } }
+          case '=': return { [c.field]: v }
+          case '<>': return { [c.field]: { $ne: v } }
+          // 多值：值里逗号分隔多个候选（来自建议值多选），生成 $in 条件
+          case 'in': return { [c.field]: { $in: v.split(',').map(x => x.trim()).filter(Boolean) } }
+          case 'notIn': return { [c.field]: { $nin: v.split(',').map(x => x.trim()).filter(Boolean) } }
+          default: return { [c.field]: { [`$${c.op}`]: v } }
+        }
+      })
+      if (built) filter = built
+    }
+    // 裸表浏览用 estimatedDocumentCount()（读集合元数据，毫秒级）；筛选时才 countDocuments
+    const total = isPlainBrowse(opts) ? await col.estimatedDocumentCount() : await col.countDocuments(filter)
+    let cursor = col.find(filter).skip(Math.max(0, (opts.page - 1) * opts.pageSize)).limit(opts.pageSize)
+    const keys = sortKeys(opts)
+    if (keys.length) {
+      // 多字段排序：对象键的顺序即优先级（驱动按插入顺序生成 sort 文档）
+      cursor = cursor.sort(Object.fromEntries(keys.map(k => [k.field, k.order === 'desc' ? -1 : 1])))
+    }
+    const docs = await cursor.toArray()
+    const res = makeResult(docs, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
+    return { ...res, total }
+  }
+
+  async insert(database: string, table: string, row: Record<string, any>) {
+    try {
+      const r = await this.db(database).collection(table).insertOne(this.toDoc(row))
+      return { ok: true, message: bi(`已插入文档 ${r.insertedId}`, `Inserted document ${r.insertedId}`) }
+    } catch (e: any) { return { ok: false, message: e.message } }
+  }
+
+  async update(database: string, table: string, key: RowKey, row: Record<string, any>) {
+    const f = this.normalizeFilter(key)
+    if (!Object.keys(f).length) return { ok: false, message: bi('缺少定位条件', 'Missing row key') }
+    const doc = this.toDoc(row)
+    delete doc._id
+    if (!Object.keys(doc).length) return { ok: false, message: bi('没有需要修改的字段', 'No fields to update') }
+    try {
+      const col = this.db(database).collection(table)
+      // 网格/表单里的值一律是字符串，直接 $set 会把 number 写成 "20"（类型被改掉）。
+      // 按现有文档的字段类型还原后再写，与 Navicat 编辑单元格的表现一致。
+      const patch = await this.restoreTypes(col, f, doc)
+      const r = await col.updateOne(f, { $set: patch })
+      // 匹配 0 条时老实现照样回 ok，界面上就是「改了没反应」。明确报错，让用户知道行定位失效。
+      if (!r.matchedCount) {
+        return { ok: false, message: bi('未匹配到文档（_id 可能已失效），请刷新后重试', 'No document matched (stale _id?); refresh and retry') }
+      }
+      return { ok: true, message: bi(`已更新 ${r.modifiedCount} 个文档`, `Updated ${r.modifiedCount} document(s)`) }
+    } catch (e: any) { return { ok: false, message: e.message } }
+  }
+
+  async remove(database: string, table: string, key: RowKey) {
+    const f = this.normalizeFilter(key)
+    if (!Object.keys(f).length) return { ok: false, message: bi('缺少定位条件', 'Missing row key') }
+    try {
+      const r = await this.db(database).collection(table).deleteOne(f)
+      if (!r.deletedCount) {
+        return { ok: false, message: bi('未匹配到文档（_id 可能已失效），请刷新后重试', 'No document matched (stale _id?); refresh and retry') }
+      }
+      return { ok: true, message: bi(`已删除 ${r.deletedCount} 个文档`, `Deleted ${r.deletedCount} document(s)`) }
+    } catch (e: any) { return { ok: false, message: e.message } }
+  }
+
+  /**
+   * 按现有文档的字段类型还原待写入的值（编辑单元格 → 字符串 → 原类型）。
+   * 只在「新值是字符串」时探测，取一条文档做类型参照，读失败就原样写入。
+   */
+  private async restoreTypes(col: Collection<Document>, filter: Filter<Document>, patch: Record<string, any>): Promise<Record<string, any>> {
+    const strKeys = Object.keys(patch).filter(k => typeof patch[k] === 'string')
+    if (!strKeys.length) return patch
+    let cur: Document | null = null
+    try {
+      const projection: Document = {}
+      for (const k of strKeys) projection[k] = 1
+      cur = await col.findOne(filter, { projection })
+    } catch (e) { log.warn('mongodb', e); return patch }
+    if (!cur) return patch
+    const out = { ...patch }
+    for (const k of strKeys) {
+      const old = cur[k]
+      const v = out[k] as string
+      if (typeof old === 'number' && v.trim() !== '' && Number.isFinite(Number(v))) out[k] = Number(v)
+      else if (typeof old === 'boolean' && (v === 'true' || v === 'false')) out[k] = v === 'true'
+      else if (old instanceof ObjectId && /^[0-9a-fA-F]{24}$/.test(v)) out[k] = new ObjectId(v)
+      else if (old && typeof old === 'object' && (old as any)._bsontype === 'Long' && /^-?\d+$/.test(v)) out[k] = Long.fromString(v)
+    }
+    return out
+  }
+
+  async cancel(): Promise<void> {
+    try { await this.client?.db('admin').command({ killOp: 1 }) } catch (e) { log.warn('mongodb', e); /* ignore */ }
+  }
+
+  /** 批量写入：insertMany（真实批量，非逐条） */
+  async insertMany(database: string, table: string, rows: Record<string, any>[]) {
+    if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
+    try {
+      const docs = rows.map(r => this.toDoc(r))
+      const r = await this.db(database).collection(table).insertMany(docs, { ordered: true })
+      return { ok: true, message: bi(`已插入 ${r.insertedCount} 个文档`, `Inserted ${r.insertedCount} document(s)`) }
+    } catch (e: any) { return { ok: false, message: e?.message || String(e) } }
+  }
+
+  // ——— 集合设计（MongoDB 无固定结构，提供有限支持） ———
+  async createTableWithColumns(database: string, table: string, _columns: ColumnDef[]): Promise<string[]> {
+    await this.db(database).createCollection(table)
+    return [`db.createCollection("${table}")`]
+  }
+
+  async alterTable(_database: string, _table: string, _plan: TableDesignPlan): Promise<string[]> {
+    throw new Error(bi('MongoDB 为无模式集合，不支持表结构设计器；请在 JSON 视图中直接编辑文档', 'MongoDB collections are schema-less; use the JSON view to edit documents'))
+  }
+
+  async objectDefinition(database: string, kind: string, name: string): Promise<string> {
+    const db = this.db(database)
+    const info = await db.listCollections({ name }, { nameOnly: false }).toArray()
+    const options = (info[0] as any)?.options || {}
+    const header = kind === 'view' ? '// MongoDB view' : '// MongoDB collection options'
+    return `${header}\n${JSON.stringify(options, null, 2)}`
+  }
+
+  // ——— 对象管理（DDL） ———
+  async createDatabase(name: string): Promise<void> {
+    // MongoDB 需写入一个集合才会真正建库，创建一个标记集合
+    await this.db(name).createCollection('_gewudb_init')
+  }
+  async dropDatabase(name: string): Promise<void> {
+    await this.db(name).dropDatabase()
+  }
+  async createObject(database: string, _kind: string, name: string): Promise<void> {
+    await this.db(database).createCollection(name)
+  }
+  async dropObject(database: string, kind: string, name: string): Promise<void> {
+    if (kind === 'view') {
+      await this.db(database).command({ drop: name })
+    } else {
+      await this.db(database).collection(name).drop()
+    }
+  }
+  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> {
+    if (kind === 'view') throw new Error(bi('不支持重命名视图，请删除后重建', 'Cannot rename a view; drop and recreate it'))
+    await this.db(database).collection(oldName).rename(newName)
+  }
+  async truncateObject(database: string, kind: string, name: string): Promise<void> {
+    if (kind !== 'collection') throw new Error(bi('仅支持清空集合', 'Only collections can be truncated'))
+    await this.db(database).collection(name).deleteMany({})
+  }
+
+  /** 复制集合：读取全部文档写入新集合（Navicat「复制集合」等价行为）；targetDb 支持跨库粘贴 */
+  async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
+    const src = this.db(database)
+    const tgt = this.db(targetDb || database)
+    await tgt.createCollection(newName)
+    if (withData) {
+      const docs = await src.collection(table).find({}).toArray()
+      if (docs.length) await tgt.collection(newName).insertMany(docs as any[])
+    }
+    return [`db.${table}.copyTo("${newName}")`]
+  }
+
+  /** 把 JSON 中的 {"_id":"xxxx"} 转成 ObjectId，便于按 _id 精确定位 */
+  // ——— 索引 / 服务器信息 ———
+  async createIndex(database: string, table: string, index: IndexMeta): Promise<string> {
+    const spec: Record<string, 1 | -1> = {}
+    for (const c of index.columns) spec[c] = 1
+    await this.db(database).collection(table).createIndex(spec, { name: index.name, unique: index.unique })
+    return `db.${table}.createIndex(${JSON.stringify(spec)}, { name: "${index.name}", unique: ${!!index.unique} })`
+  }
+  async dropIndex(database: string, table: string, name: string): Promise<string> {
+    await this.db(database).collection(table).dropIndex(name)
+    return `db.${table}.dropIndex("${name}")`
+  }
+  async users(): Promise<DbUser[]> {
+    try {
+      const res: any = await this.client!.db('admin').command({ usersInfo: 1 })
+      return (res.users || []).map((u: any) => ({
+        name: u.user,
+        host: u.db,
+        superuser: (u.roles || []).some((r: any) => r.role === 'root' || r.role === 'userAdminAnyDatabase'),
+        canLogin: true,
+        note: (u.roles || []).map((r: any) => r.role).join(', ')
+      }))
+    } catch (e: any) {
+      return [{ name: '-', note: e?.message || String(e) }]
+    }
+  }
+  async serverStatus(): Promise<ServerStatusItem[]> {
+    const out: ServerStatusItem[] = []
+    try {
+      const s: any = await this.client!.db('admin').command({ serverStatus: 1 })
+      const push = (k: string, v: any, group: string) => { if (v !== undefined && v !== null && v !== '') out.push({ key: k, value: String(v), group }) }
+      push('host', s.host, 'Server')
+      push('version', s.version, 'Server')
+      push('uptime_sec', s.uptime, 'Server')
+      push('connections.current', s.connections?.current, 'Connections')
+      push('connections.available', s.connections?.available, 'Connections')
+      push('connections.totalCreated', s.connections?.totalCreated, 'Connections')
+      push('opcounters.query', s.opcounters?.query, 'Operations')
+      push('opcounters.insert', s.opcounters?.insert, 'Operations')
+      push('opcounters.update', s.opcounters?.update, 'Operations')
+      push('opcounters.delete', s.opcounters?.delete, 'Operations')
+      push('mem.resident_MB', s.mem?.resident, 'Memory')
+      push('mem.virtual_MB', s.mem?.virtual, 'Memory')
+      push('network.bytesIn', s.network?.bytesIn, 'Network')
+      push('network.bytesOut', s.network?.bytesOut, 'Network')
+      push('metrics.cursor.open.total', s.metrics?.cursor?.open?.total, 'Metrics')
+      const dbStats: any = await this.client!.db('admin').stats().catch(() => null)
+      push('storageSize_MB', dbStats ? (dbStats.storageSize / 1024 / 1024).toFixed(1) : undefined, 'Storage')
+      push('dataSize_MB', dbStats ? (dbStats.dataSize / 1024 / 1024).toFixed(1) : undefined, 'Storage')
+    } catch (e: any) {
+      out.push({ key: 'error', value: e?.message || String(e), group: 'Error' })
+    }
+    return out
+  }
+  async explain(sqlText: string, database?: string): Promise<QueryResult> {
+    const t0 = Date.now()
+    const text = sqlText.trim()
+    const m = text.match(/^db\.([A-Za-z0-9_$-]+)\.(find|findOne|aggregate)\(([\s\S]*)\)\s*;?$/)
+    if (!m) throw new Error(bi('执行计划仅支持 db.集合.find(...) / .aggregate(...) 形式', 'Explain supports db.collection.find(...) / .aggregate(...) only'))
+    const coll = m[1]
+    const op = m[2]
+    const argText = m[3].trim()
+    const db = this.db(database)
+    try {
+      const parsed: any = argText ? JSON.parse(argText) : {}
+      const cmd: any = op === 'aggregate'
+        ? { aggregate: coll, pipeline: Array.isArray(parsed) ? parsed : [], cursor: {}, explain: true }
+        : { explain: { find: coll, filter: parsed || {} }, verbosity: 'executionStats' }
+      const res: any = await db.command(cmd)
+      return makeResult([{ plan: JSON.stringify(res, null, 2) }], t0, { maxRows: 10 })
+    } catch (e: any) {
+      throw new Error(bi(`执行计划失败：${e?.message || e}`, `Explain failed: ${e?.message || e}`))
+    }
+  }
+
+  private normalizeFilter(obj: any): Filter<Document> {
+    if (!obj || typeof obj !== 'object') return {}
+    const out: any = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === '_id') {
+        // 24 位十六进制串 / ObjectId 实例 → ObjectId；空对象是无法定位的脏键，直接丢掉
+        if (typeof v === 'string' && /^[0-9a-fA-F]{24}$/.test(v)) { out._id = new ObjectId(v); continue }
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          if (typeof (v as any).toHexString === 'function') { out._id = v; continue }
+          if (!Object.keys(v).length) continue
+        }
+        out._id = v
+        continue
+      }
+      if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = this.normalizeFilter(v)
+      else out[k] = v
+    }
+    return out
+  }
+
+  private toDoc(row: Record<string, any>): Document {
+    const out: any = {}
+    for (const [k, v] of Object.entries(row)) {
+      if (v === undefined) continue
+      if (k === '_id') {
+        out._id = typeof v === 'string' && /^[0-9a-fA-F]{24}$/.test(v) ? new ObjectId(v) : v
+      } else if (v && typeof v === 'object' && (v as any).__binary) {
+        out[k] = null
+      } else out[k] = v
+    }
+    return out
+  }
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** 按顶层逗号切分方法参数：忽略花括号/方括号/字符串内部的分隔符 */
+function splitMongoArgs(src: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  let depth = 0
+  let quote: string | null = null
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    if (quote) {
+      cur += ch
+      if (ch === '\\') { cur += src[i + 1] ?? ''; i++ }
+      else if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue }
+    if (ch === '{' || ch === '[' || ch === '(') depth++
+    if (ch === '}' || ch === ']' || ch === ')') depth--
+    if (ch === ',' && depth === 0) { out.push(cur); cur = ''; continue }
+    cur += ch
+  }
+  if (cur.trim()) out.push(cur)
+  return out
+}

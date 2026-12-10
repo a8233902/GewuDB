@@ -1,0 +1,956 @@
+﻿import mysql, { type Connection, type ResultSetHeader, type FieldPacket } from 'mysql2/promise'
+import { log } from '../services/log'
+import { BaseAdapter, makeResult, sanitizeRows, columnsOf, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse, type MaintainResult } from './base'
+import type {
+  DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
+  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo, ObjectDependency
+} from '../../shared/types'
+import { bi } from '../../shared/i18n'
+
+const SYSTEM_DBS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys'])
+
+/**
+ * MySQL 协议里的类型码 → 可读类型名。
+ * 结果网格靠它做两件事：数值列右对齐、表头第二行显示类型。
+ * 只覆盖常用类型，未列出的留空（界面按数据推断兜底）。
+ */
+const MY_TYPE: Record<number, string> = {
+  0: 'decimal', 1: 'tinyint', 2: 'smallint', 3: 'int', 4: 'float', 5: 'double',
+  7: 'timestamp', 8: 'bigint', 9: 'mediumint', 10: 'date', 11: 'time', 12: 'datetime',
+  13: 'year', 14: 'date', 15: 'varchar', 16: 'bit', 245: 'json', 246: 'decimal',
+  247: 'enum', 248: 'set', 249: 'tinyblob', 250: 'mediumblob', 251: 'longblob',
+  252: 'blob', 253: 'varchar', 254: 'char', 255: 'geometry'
+}
+
+/** 把 mysql2 的 fields 元数据整理成「列名 → 类型名」 */
+function typesOfFields(fields: FieldPacket[] | undefined): Record<string, string> | undefined {
+  if (!fields?.length) return undefined
+  const out: Record<string, string> = {}
+  for (const f of fields) {
+    if (!f?.name) continue
+    out[f.name] = MY_TYPE[(f as any).columnType] || ''
+  }
+  return out
+}
+
+/**
+ * Navicat 生成的 SQL 用双引号包标识符："healthy-shop".product_order。
+ * MySQL 默认把双引号当字符串，这里只把紧跟/紧跟在 `.` 后面的双引号标识符
+ * 换成反引号，不影响 `'字符串'` 和普通 SQL。
+ *
+ * 注意：这里**不再**替用户补反引号。窗口句柄实测 Navicat：
+ *   `healthy-shop.order` / `healthy-shop.`order`` 都会被原样发给 MySQL 并报 1064，
+ * 只有 `` `healthy-shop`.`order` `` 能执行。之前自动加反引号会把写错的 SQL
+ * 悄悄改对（本该 0.01s 报错却跑 27s 全表），与 Navicat 行为不一致，已撤销。
+ */
+function navicatQuotes(sql: string): string {
+  return sql
+    .replace(/"((?:[^"]|"")+)"(?=\s*\.)/g, (_m, n) => '`' + String(n).replace(/""/g, '"') + '`')
+    .replace(/(\.\s*)"((?:[^"]|"")+)"/g, (_m, pre, n) => pre + '`' + String(n).replace(/""/g, '"') + '`')
+}
+
+/**
+ * 给最外层 SELECT 追加/收紧 LIMIT，从源头限制服务端传输量（Navicat / DBeaver 同款）。
+ *
+ * 原来只在客户端收到第 maxRows+1 行时 destroy 连接，Mysql 服务端仍要把整张结果集发完；
+ * `SELECT * FROM big_table` 因此要等几十秒，用户感受到的「卡顿」主要来自这里。
+ * 现在执行前就告诉服务端最多发 maxRows+1 行，客户端仍能按原有逻辑标记 truncated。
+ *
+ * 只改最外层 SELECT / WITH...SELECT；已有 LIMIT 只收紧过大的行数（保留 OFFSET 与逗号写法）；
+ * SELECT ... INTO / 锁读 / LIMIT ? 参数化 / 多语句等保持原样，避免改变语义或参数顺序。
+ */
+function limitSelect(sql: string, maxRows: number): string {
+  if (!Number.isFinite(maxRows) || maxRows < 1 || maxRows >= Number.MAX_SAFE_INTEGER - 1) return sql
+  const cap = Math.max(1, Math.floor(maxRows) + 1)
+  const trimmed = sql.trim()
+  // 尾部注释要留在 LIMIT 之后，否则追加的 LIMIT 会被 `--` 吃掉
+  const tail = /((?:\s+--[^\n]*|\s+\/\*[\s\S]*?\*\/)+)\s*$/.exec(trimmed)
+  const body = (tail ? trimmed.slice(0, tail.index) : trimmed).replace(/;+\s*$/, '')
+  const comment = tail ? tail[1] : ''
+  if (!/^(SELECT|WITH)\b/i.test(body)) return sql
+  if (body.includes(';')) return sql // 多语句由主进程切分后逐条执行，这里不碰
+  if (/\bINTO\s+(OUTFILE|DUMPFILE|@)/i.test(body)) return sql
+  if (/\b(FOR\s+UPDATE|LOCK\s+IN\s+SHARE\s+MODE|FOR\s+SHARE)\b/i.test(body)) return sql
+
+  const lim = /(\bLIMIT\s+)(\d+)(\s*,\s*(\d+))?(\s+OFFSET\s+\d+)?\s*$/i.exec(body)
+  if (lim) {
+    const pair = !!lim[3]
+    const count = pair ? Number(lim[4]) : Number(lim[2])
+    if (count <= cap) return sql
+    const replacement = lim[1] + (pair ? lim[2] + lim[3].replace(/\d+/, String(cap)) : String(cap)) + (lim[5] || '')
+    return body.slice(0, lim.index) + replacement + comment
+  }
+  // 已有 LIMIT ? / LIMIT ALL 等非字面量形式：不动，否则追加后会出现两个 LIMIT
+  if (/\bLIMIT\b/i.test(body)) return sql
+  return body + ` LIMIT ${cap}` + comment
+}
+
+export class MysqlAdapter extends BaseAdapter {
+  /** MySQL 的标识符引用用反引号（建议值查询等通用 SQL 拼装依赖它） */
+  protected identQuote = '`'
+  private conn: Connection | null = null
+  /** 用户点过「停止」：流式查询据此把半截结果当成功返回 */
+  private cancelled = false
+  /** 正在流式返回的查询的收尾钩子（销毁连接不一定触发 Query 的 error/end） */
+  private cancelHook: (() => void) | null = null
+  /** 连接参数：停止时用另一条连接发 KILL QUERY，真正中止服务端执行 */
+  private connOpts: mysql.ConnectionOptions | null = null
+  /** 全库表名索引缓存（补全用，60 秒内复用；建表/删表后最多滞后一分钟） */
+  private tblIdxCache: { at: number; data: Array<{ database: string; name: string; kind: string; comment?: string }> } | null = null
+
+  async connect(): Promise<void> {
+    const ssl = this.cfg.ssl?.enabled ? {
+      ca: this.cfg.ssl.caPath ? await readFileSafe(this.cfg.ssl.caPath) : undefined,
+      cert: this.cfg.ssl.certPath ? await readFileSafe(this.cfg.ssl.certPath) : undefined,
+      key: this.cfg.ssl.keyPath ? await readFileSafe(this.cfg.ssl.keyPath) : undefined,
+      rejectUnauthorized: this.cfg.ssl.rejectUnauthorized
+    } : undefined
+
+    this.connOpts = {
+      host: this.cfg.host,
+      port: this.cfg.port || 3306,
+      user: this.cfg.user,
+      password: this.cfg.password,
+      database: this.cfg.database || undefined,
+      ssl,
+      multipleStatements: false,
+      // 日期时间一律按服务器返回的原文取字符串（'YYYY-MM-DD HH:mm:ss'）。
+      // 用 Date 对象会被驱动按本地时区解析、再经 IPC 序列化成 UTC ISO，界面就比库里小 8 小时。
+      dateStrings: true,
+      connectTimeout: 15000,
+      // 保留大数据类型原样，由 sanitize 处理
+      supportBigNumbers: true,
+      bigNumberStrings: true
+    }
+    this.conn = await mysql.createConnection(this.connOpts)
+    const [ver] = await this.conn.query('SELECT VERSION() AS v')
+    const v = (ver as any[])[0]?.v || ''
+    if (/mariadb/i.test(String(v))) this.cfg.type = 'mariadb'
+  }
+
+  async close(): Promise<void> {
+    try { await this.conn?.end() } catch (e) { log.warn('mysql', e); /* 连接可能已断开 */ }
+    try { this.conn?.destroy() } catch (e) { log.warn('mysql', e); /* ignore */ }
+    this.conn = null
+  }
+
+  async ping(): Promise<boolean> {
+    if (!this.conn) return false
+    // 探测失败只说明连接已断，是正常状态，不写日志（否则断网时会刷屏）
+    try { await this.conn.ping(); return true } catch { return false }
+  }
+
+  private async exec(sql: string, params?: any[]): Promise<[any, FieldPacket[]]> {
+    if (!this.conn) throw new Error(bi('连接未建立', 'Not connected'))
+    this.lastSql.push(sql)
+    return this.conn.query(sql, params) as Promise<[any, FieldPacket[]]>
+  }
+
+  async listDatabases(): Promise<string[]> {
+    const [rows] = await this.exec('SHOW DATABASES')
+    return (rows as any[])
+      .map(r => Object.values(r)[0] as string)
+      .filter(n => n && !SYSTEM_DBS.has(n))
+      .sort()
+  }
+
+  async listObjects(database: string): Promise<DbObject[]> {
+    const t0 = Date.now()
+    const [tables] = await this.exec(
+      `SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT, TABLE_ROWS,
+              COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) AS BYTES,
+              DATE_FORMAT(UPDATE_TIME, '%Y-%m-%d %H:%i:%s') AS MTIME
+       FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_TYPE, TABLE_NAME`,
+      [database]
+    )
+    const [routines] = await this.exec(
+      `SELECT ROUTINE_NAME, ROUTINE_TYPE,
+              DATE_FORMAT(LAST_ALTERED, '%Y-%m-%d %H:%i:%s') AS MTIME
+       FROM information_schema.ROUTINES
+       WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_TYPE, ROUTINE_NAME`,
+      [database]
+    )
+    const out: DbObject[] = []
+    for (const r of tables as any[]) {
+      out.push({
+        kind: r.TABLE_TYPE === 'VIEW' ? 'view' : 'table',
+        name: r.TABLE_NAME,
+        container: database,
+        meta: { comment: r.TABLE_COMMENT, rows: r.TABLE_ROWS, bytes: Number(r.BYTES) || 0, mtime: r.MTIME || null, loadMs: Date.now() - t0 }
+      })
+    }
+    for (const r of routines as any[]) {
+      out.push({
+        kind: r.ROUTINE_TYPE === 'FUNCTION' ? 'function' : 'procedure',
+        name: r.ROUTINE_NAME,
+        container: database,
+        meta: { mtime: r.MTIME || null }
+      })
+    }
+    // 触发器 / 事件：Navicat 在对象树里单独成类
+    try {
+      const [trgs] = await this.exec(
+        `SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION,
+                DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s') AS MTIME
+         FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME`, [database])
+      for (const r of trgs as any[]) {
+        out.push({ kind: 'trigger', name: r.TRIGGER_NAME, container: database, meta: { table: r.EVENT_OBJECT_TABLE, timing: r.ACTION_TIMING, event: r.EVENT_MANIPULATION, mtime: r.MTIME || null } })
+      }
+    } catch (e) { log.warn('mysql', e); /* 低版本或无权限时忽略 */ }
+    try {
+      const [evs] = await this.exec(
+        `SELECT EVENT_NAME, STATUS, EVENT_TYPE, INTERVAL_VALUE, INTERVAL_FIELD,
+                DATE_FORMAT(LAST_ALTERED, '%Y-%m-%d %H:%i:%s') AS MTIME
+         FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME`, [database])
+      for (const r of evs as any[]) {
+        out.push({ kind: 'event', name: r.EVENT_NAME, container: database, meta: { status: r.STATUS, every: `${r.INTERVAL_VALUE || ''} ${r.INTERVAL_FIELD || ''}`.trim(), mtime: r.MTIME || null } })
+      }
+    } catch (e) { log.warn('mysql', e); /* 事件调度器未启用时忽略 */ }
+    return out
+  }
+
+  /**
+   * MySQL 的 information_schema.COLUMN_DEFAULT 不返回字符串引号（'new' 会返回 new），
+   * 重建表/生成 DDL 时必须还原成合法字面量，否则 CREATE TABLE 会语法报错。
+   */
+  private defaultLiteral(type: string, def: any): string | null {
+    if (def === null || def === undefined) return null
+    const s = String(def)
+    if (s === 'NULL') return 'NULL'
+    if (/^(tinyint|smallint|mediumint|int|bigint|decimal|numeric|float|double|bit|year)/i.test(String(type))) return s
+    if (/^(current_timestamp|now\(\)|curdate\(\)|curtime\(\)|uuid\(\)|localtime|localtimestamp)/i.test(s)) return s
+    if (/^'.*'$/.test(s) || /^".*"$/.test(s) || /^\(.*\)$/.test(s)) return s
+    return `'${s.replaceAll("'", "''")}'`
+  }
+
+  /**
+   * 全库表名索引：一条 information_schema 查询替代「逐库 listObjects」。
+   * 27 个库实测从 2.1 秒降到 0.2 秒左右，编辑器补全才来得及出结果。
+   */
+  async tableIndex(): Promise<Array<{ database: string; name: string; kind: string; comment?: string }> | null> {
+    if (this.tblIdxCache && Date.now() - this.tblIdxCache.at < 60000) return this.tblIdxCache.data
+    try {
+      const [rows] = await this.exec(
+        `SELECT TABLE_SCHEMA AS db, TABLE_NAME AS name, TABLE_TYPE AS t, TABLE_COMMENT AS c
+         FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA NOT IN ('information_schema','mysql','performance_schema','sys')
+         ORDER BY TABLE_SCHEMA, TABLE_NAME`
+      )
+      const data = (rows as any[]).map(r => ({
+        database: String(r.db),
+        name: String(r.name),
+        kind: r.t === 'VIEW' ? 'view' : 'table',
+        comment: String(r.c || '')
+      }))
+      this.tblIdxCache = { at: Date.now(), data }
+      return data
+    } catch (e) { log.warn('mysql', e); return null }
+  }
+
+  /**
+   * 表名 → 库名，一条系统表查询搞定（约 80ms）。
+   * 多个库有同名表时优先连接默认库，其次按库名字典序取第一个，保证结果稳定。
+   * 系统库不参与匹配，避免把 mysql.proc 这类内部表当业务表补全。
+   */
+  async locateTable(table: string): Promise<string> {
+    try {
+      const pref = this.cfg.database || ''
+      const [rows] = await this.exec(
+        `SELECT TABLE_SCHEMA AS db FROM information_schema.TABLES
+         WHERE TABLE_NAME = ?
+           AND TABLE_SCHEMA NOT IN ('information_schema','mysql','performance_schema','sys')
+         ORDER BY (TABLE_SCHEMA = ?) DESC, TABLE_SCHEMA
+         LIMIT 1`,
+        [table, pref]
+      )
+      return ((rows as any[])[0]?.db as string) || ''
+    } catch (e) { log.warn('mysql', e); return '' }
+  }
+
+  async tableMeta(database: string, table: string): Promise<TableMeta> {
+    const [cols] = await this.exec(
+      `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA,
+              COLUMN_KEY, COLUMN_COMMENT, ORDINAL_POSITION
+       FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+       ORDER BY ORDINAL_POSITION`,
+      [database, table]
+    )
+    const columns: ColumnMeta[] = (cols as any[]).map(c => ({
+      name: c.COLUMN_NAME,
+      type: c.COLUMN_TYPE,
+      nullable: c.IS_NULLABLE === 'YES',
+      defaultValue: this.defaultLiteral(c.COLUMN_TYPE, c.COLUMN_DEFAULT),
+      primaryKey: c.COLUMN_KEY === 'PRI',
+      autoIncrement: /auto_increment/i.test(c.EXTRA || ''),
+      comment: c.COLUMN_COMMENT || '',
+      ordinal: c.ORDINAL_POSITION
+    }))
+    const [idx] = await this.exec(`SHOW INDEX FROM ${quoteIdent(database, '`')}.${quoteIdent(table, '`')}`).catch(() => [[]] as any)
+    const indexes: IndexMeta[] = []
+    for (const i of idx as any[]) {
+      let found = indexes.find(x => x.name === i.Key_name)
+      if (!found) {
+        found = { name: i.Key_name, columns: [], unique: Number(i.Non_unique) === 0, primary: i.Key_name === 'PRIMARY' }
+        indexes.push(found)
+      }
+      found.columns[Number(i.Seq_in_index || 1) - 1] = i.Column_name
+    }
+    // 外键
+    let foreignKeys: ForeignKeyMeta[] = []
+    try {
+      const [fks] = await this.exec(
+        `SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
+                r.DELETE_RULE, r.UPDATE_RULE, k.ORDINAL_POSITION
+         FROM information_schema.KEY_COLUMN_USAGE k
+         JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+           ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+         WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL
+         ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
+        [database, table]
+      )
+      const map = new Map<string, ForeignKeyMeta>()
+      for (const f of fks as any[]) {
+        let item = map.get(f.CONSTRAINT_NAME)
+        if (!item) {
+          item = { name: f.CONSTRAINT_NAME, columns: [], refTable: f.REFERENCED_TABLE_NAME, refColumns: [], onDelete: f.DELETE_RULE, onUpdate: f.UPDATE_RULE }
+          map.set(f.CONSTRAINT_NAME, item)
+        }
+        item.columns.push(f.COLUMN_NAME)
+        item.refColumns.push(f.REFERENCED_COLUMN_NAME)
+      }
+      foreignKeys = [...map.values()]
+    } catch (e) { log.warn('mysql', e); /* 权限不足时忽略 */ }
+
+    // 真实对象类型（视图也有列，不能再靠“有无列”判断）
+    let kind: TableMeta['kind'] = 'table'
+    try {
+      const [tinfo] = await this.exec(
+        `SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+        [database, table]
+      )
+      if ((tinfo as any[])[0]?.TABLE_TYPE === 'VIEW') kind = 'view'
+    } catch (e) { log.warn('mysql', e); /* ignore */ }
+
+    let ddl = ''
+    let charset = ''
+    let collation = ''
+    try {
+      const [r] = await this.exec(`SHOW CREATE ${kind === 'view' ? 'VIEW' : 'TABLE'} ${quoteIdent(database, '`')}.${quoteIdent(table, '`')}`)
+      const row = (r as any[])[0] || {}
+      ddl = row['Create Table'] || row['Create View'] || ''
+    } catch (e) { log.warn('mysql', e); /* 视图可能没有 */ }
+    // 表默认字符集/排序规则：SHOW CREATE TABLE 只在非默认时写 COLLATE，
+    // 转储要对齐 Navicat 的「每列都写全」，得先拿到这两项。
+    if (kind === 'table') {
+      try {
+        const [tr] = await this.exec(
+          `SELECT t.TABLE_COLLATION AS c, co.CHARACTER_SET_NAME AS s
+           FROM information_schema.TABLES t
+           LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = t.TABLE_COLLATION
+           WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ?`,
+          [database, table]
+        )
+        const row: any = (tr as any[])[0] || {}
+        charset = row.s || ''
+        collation = row.c || ''
+      } catch (e) { log.warn('mysql', e); /* 权限不足时留空，转储回落到 DDL 原文 */ }
+    }
+    return {
+      name: table,
+      kind,
+      columns,
+      primaryKeys: indexes.find(i => i.primary)?.columns?.filter(Boolean) || columns.filter(c => c.primaryKey).map(c => c.name),
+      ddl,
+      indexes,
+      foreignKeys,
+      charset,
+      collation
+    }
+  }
+
+  async query(sql: string, database?: string): Promise<QueryResult> {
+    const t0 = Date.now()
+    this.cancelled = false
+    if (database) await this.exec(`USE ${quoteIdent(database, '`')}`)
+    const [rows, fields] = await this.exec(navicatQuotes(sql))
+    if (Array.isArray(rows)) {
+      return makeResult(rows, t0, { maxRows: this.maxRowsLimit, columnTypes: typesOfFields(fields as any[]) })
+    }
+    const header = rows as ResultSetHeader & { warningCount?: number }
+    return makeResult([], t0, {
+      affectedRows: header.affectedRows,
+      info: header.warningCount
+        ? bi(`${header.affectedRows} 行受影响, ${header.warningCount} 个警告`, `${header.affectedRows} row(s) affected, ${header.warningCount} warning(s)`)
+        : bi(`${header.affectedRows} 行受影响`, `${header.affectedRows} row(s) affected`)
+    })
+  }
+
+  /**
+   * 流式执行（对齐 Navicat）：结果行边到边推送进度，用户中途「停止」时
+   * 把已经取回的行原样返回（partial: true），而不是丢掉整个结果。
+   */
+  async queryStream(
+    sql: string,
+    database: string | undefined,
+    onProgress?: (p: { rows: number; elapsedMs: number; columns: string[] }) => void
+  ): Promise<QueryResult> {
+    const t0 = Date.now()
+    this.cancelled = false
+    this.cancelHook = null
+    if (!this.conn) throw new Error(bi('连接未建立', 'Not connected'))
+    if (database) await this.exec(`USE ${quoteIdent(database, '`')}`)
+    this.lastSql.push(sql)
+    const core: any = (this.conn as any).connection
+    // 执行前注入行数上限：服务端只发 maxRows+1 行，客户端第 1001 行时照旧标 truncated
+    const finalSql = limitSelect(navicatQuotes(sql), this.maxRowsLimit)
+
+    return await new Promise<QueryResult>((resolve, reject) => {
+      let rows: any[] = []
+      let columns: string[] = []
+      let fieldTypes: Record<string, string> | undefined
+      let header: any = null
+      let hasFields = false
+      let truncated = false
+      /** 已达行数上限：此时断开连接会把 error 当取消处理，不能当失败抛给界面 */
+      let limitHit = false
+      let lastEmit = 0
+      let settled = false
+      /** 累计已取回行数（多结果集时按段累加，进度条不回跳） */
+      let totalRows = 0
+      /** CALL / 多结果集：每段结果单独存一份，渲染端据此出「结果 1 / 结果 2 …」页签 */
+      const sets: Array<{ sql: string; result: QueryResult }> = []
+
+      const emit = (force = false) => {
+        if (!onProgress) return
+        const now = Date.now()
+        if (!force && now - lastEmit < 220) return
+        lastEmit = now
+        try { onProgress({ rows: totalRows, elapsedMs: now - t0, columns }) } catch (e) { log.warn('mysql', e); /* 渲染端已关闭 */ }
+      }
+
+      /** 把当前缓冲收成一段结果集（下一段 fields 到来时、以及收尾时调用） */
+      const flushSet = () => {
+        if (!columns.length && !rows.length) return
+        const r = makeResult(rows, t0, { maxRows: Number.MAX_SAFE_INTEGER, columnTypes: fieldTypes })
+        if (!r.columns.length && columns.length) { r.columns = columns; r.columnTypes = fieldTypes }
+        r.durationMs = Date.now() - t0
+        sets.push({ sql, result: r })
+      }
+
+      const settle = (err?: any) => {
+        if (settled) return
+        settled = true
+        this.cancelHook = null
+        const elapsed = Date.now() - t0
+        // 用户点过「停止」：把已取回的行当成结果返回（Navicat 也是这样保留半截数据）
+        if (err && !this.cancelled && !limitHit) { reject(err); return }
+        // 最后一段缓冲也要收走，否则多结果集里最后一张网格是空的
+        flushSet()
+        if (header && !rows.length && !sets.length) {
+          resolve(makeResult([], t0, {
+            affectedRows: header.affectedRows,
+            info: header.warningCount
+              ? bi(`${header.affectedRows} 行受影响, ${header.warningCount} 个警告`, `${header.affectedRows} row(s) affected, ${header.warningCount} warning(s)`)
+              : bi(`${header.affectedRows} 行受影响`, `${header.affectedRows} row(s) affected`)
+          }))
+          return
+        }
+        // 一条 CALL 里有多段结果集：Navicat 是「结果 1 / 结果 2 …」多个页签，不能拼成一张表
+        if (sets.length > 1) {
+          const first = sets[0].result
+          const total = sets.reduce((n, s) => n + s.result.rowCount, 0)
+          first.durationMs = elapsed
+          first.truncated = truncated
+          first.resultSets = sets
+          if (this.cancelled) {
+            first.partial = true
+            first.info = bi(`已停止：显示已取回的 ${total} 行`, `Stopped: showing ${total} row(s) fetched so far`)
+          } else if (truncated) {
+            first.info = bi('结果超过上限，仅显示前面几段', 'Result exceeds the limit; only the first part is shown')
+          }
+          try { onProgress?.({ rows: total, elapsedMs: elapsed, columns: first.columns }) } catch (e) { log.warn('mysql', e); /* ignore */ }
+          resolve(first)
+          return
+        }
+        const res = makeResult(rows, t0, { maxRows: Number.MAX_SAFE_INTEGER, columnTypes: fieldTypes })
+        // SELECT 命中 0 行时 mysql2 不发 result 事件，makeResult 从行里推不出列名，
+        // 结果只剩 id/# 两列，用户看不到表结构也无法追加记录；这里把 fields 事件里的列名补回去
+        if (!res.columns.length && columns.length) { res.columns = columns; res.columnTypes = fieldTypes }
+        res.truncated = truncated
+        if (this.cancelled) {
+          res.partial = true
+          res.durationMs = elapsed
+          res.info = bi(`已停止：显示已取回的 ${res.rowCount} 行`, `Stopped: showing ${res.rowCount} row(s) fetched so far`)
+        } else if (truncated) {
+          res.info = bi(`结果超过上限，仅显示前 ${res.rowCount} 行`, `Result exceeds the limit; showing the first ${res.rowCount} row(s)`)
+        }
+        try { onProgress?.({ rows: res.rowCount, elapsedMs: elapsed, columns: res.columns }) } catch (e) { log.warn('mysql', e); /* ignore */ }
+        resolve(res)
+      }
+
+      let q: any
+      try {
+        q = core.query({ sql: finalSql, timeout: 0 })
+      } catch (err) { reject(err); return }
+      // 停止时由 cancel() 直接调用，带着当前 rows 收尾
+      this.cancelHook = () => settle()
+
+      q.on('fields', (f: any[]) => {
+        hasFields = true
+        // 这段是「下一段结果集」的开头：先把上一段收走（CALL 存储过程会连发多段 fields/result）
+        if (f && f.length && (columns.length || rows.length)) {
+          flushSet()
+          rows = []
+          fieldTypes = undefined
+        }
+        columns = (f || []).map(x => x.name)
+        fieldTypes = typesOfFields(f)
+        emit(true)
+      })
+      q.on('result', (row: any) => {
+        // 非查询语句（INSERT/UPDATE/DDL）只会给出一个 ResultSetHeader（OkPacket）。
+        // 注意：mysql2 对 DDL 也会先发一次空的 fields 事件，所以不能只看 hasFields，
+        // 否则 OkPacket 会被当成一行数据，界面就冒出 fieldCount/affectedRows 这种「结果集」。
+        const isOkPacket = row && typeof row === 'object' &&
+          'affectedRows' in row && 'serverStatus' in row && 'insertId' in row && 'fieldCount' in row
+        // OkPacket 永远不是数据行：CALL 存储过程时它会跟在结果集后面再来一个，
+        // 之前只在 rows 为空时拦截，导致网格末尾多出一行 { fieldCount:0, affectedRows:0, … }
+        if (isOkPacket) {
+          // 还没取到任何行、也没有前序结果集：把它当「受影响行数」用（DDL/DML 走这条路）。
+          // CALL 收尾时最后一段可能是空结果集，此时不能把 OkPacket 当成 DML 而丢掉整串结果
+          if (!rows.length && !sets.length) header = row
+          return
+        }
+        if (rows.length < this.maxRowsLimit) { rows.push(row); totalRows++ }
+        else if (!truncated) {
+          /**
+           * 到上限就立即收尾：mysql2 要等服务器把剩余行全部读完才发 end，
+           * 4 万行的表能拖一分多钟（界面一直转「正在执行…」）。
+           * 先把已取到的行交出去，再断开连接丢掉剩余数据 —— 顺序反了会先收到
+           * mysql2 的「reply was never sent」，界面就变成报错。
+           */
+          truncated = true
+          limitHit = true
+          settle()
+          try { q.removeAllListeners('error'); q.on('error', () => { /* 主动丢弃剩余行 */ }) } catch (e) { log.warn('mysql', e); /* ignore */ }
+          const dying = this.conn
+          this.conn = null
+          try { dying?.destroy() } catch (e) { log.warn('mysql', e); /* ignore */ }
+          return
+        }
+        emit()
+      })
+      q.on('error', (err: any) => settle(err))
+      q.on('end', () => settle())
+    })
+  }
+
+  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+    const t0 = Date.now()
+    const table = quoteIdent(opts.database, '`') + '.' + quoteIdent(opts.table, '`')
+    const where: string[] = []
+    // 筛选面板的多条准则（含 and/or / 为空 / 包含…）；legacy filters 由 buildWhere 兜底
+    const w = buildWhere(opts.conditions, { quote: f => quoteIdent(f, '`'), ph: () => '?', like: 'LIKE' }, opts.filters)
+    if (w.sql) where.push(w.sql)
+    const params = w.params
+    if (opts.whereSql && opts.whereSql.trim()) where.push('(' + opts.whereSql.trim() + ')')
+    const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
+    const sortSql = orderBySql(opts, s => quoteIdent(s, '`'))
+    const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
+    // Navicat 同款：无筛选的裸表浏览直接读 information_schema 的表统计行数。
+    // InnoDB 的 TABLE_ROWS 是估算值（截图里 2,697,366 就是它），但查询是元数据级、毫秒返回；
+    // 带筛选时必须 COUNT(*) 才能得到命中总数，否则页码会错。
+    const plain = isPlainBrowse(opts)
+    let total = 0
+    if (plain) {
+      const [stats] = await this.exec(
+        `SELECT TABLE_ROWS AS c FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1`,
+        [opts.database, opts.table]
+      )
+      const c = (stats as any[])[0]?.c
+      if (c != null) total = Number(c) || 0
+    }
+    if (!plain || total <= 0) {
+      // 估算为 0 不能判定表真的空（统计未刷新 / 视图 TABLE_ROWS 为 NULL），回退精确统计
+      const [countRows] = await this.exec(`SELECT COUNT(*) AS c FROM ${table}${whereSql}`, params)
+      total = Number((countRows as any[])[0]?.c || 0)
+    }
+    const [rows] = await this.exec(`SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`, params)
+    // 注意：分页/导出通道的上限必须跟随请求的 pageSize，否则全量导出会被静默截断
+    const res = makeResult(rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
+    return { ...res, total }
+  }
+
+  async insert(database: string, table: string, row: Record<string, any>) {
+    const keys = Object.keys(row)
+    if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
+    const sql = `INSERT INTO ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} (${keys.map(k => quoteIdent(k, '`')).join(',')}) VALUES (${keys.map(() => '?').join(',')})`
+    try {
+      const [r] = await this.exec(sql, keys.map(k => this.norm(row[k])))
+      return { ok: true, message: bi(`已插入 ${(r as ResultSetHeader).affectedRows} 行`, `Inserted ${(r as ResultSetHeader).affectedRows} row(s)`) }
+    } catch (e: any) { return { ok: false, message: e.message } }
+  }
+
+  async update(database: string, table: string, key: RowKey, row: Record<string, any>) {
+    const keys = Object.keys(row)
+    if (!keys.length) return { ok: false, message: bi('没有可更新的字段', 'No updatable columns') }
+    const kk = Object.keys(key)
+    if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行（请先在表设计器中设置主键）', 'Missing primary key; cannot locate the row (set a primary key in the table designer first)') }
+    const sets = keys.map(k => `${quoteIdent(k, '`')} = ?`).join(', ')
+    const cond = kk.map(k => `${quoteIdent(k, '`')} <=> ?`).join(' AND ')
+    const sql = `UPDATE ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} SET ${sets} WHERE ${cond}`
+    try {
+      const [r] = await this.exec(sql, [...keys.map(k => this.norm(row[k])), ...kk.map(k => this.norm(key[k]))])
+      return { ok: true, message: bi(`已更新 ${(r as ResultSetHeader).affectedRows} 行`, `Updated ${(r as ResultSetHeader).affectedRows} row(s)`) }
+    } catch (e: any) { return { ok: false, message: e.message } }
+  }
+
+  async remove(database: string, table: string, key: RowKey) {
+    const kk = Object.keys(key)
+    if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
+    const cond = kk.map(k => `${quoteIdent(k, '`')} <=> ?`).join(' AND ')
+    const sql = `DELETE FROM ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} WHERE ${cond}`
+    try {
+      const [r] = await this.exec(sql, kk.map(k => this.norm(key[k])))
+      return { ok: true, message: bi(`已删除 ${(r as ResultSetHeader).affectedRows} 行`, `Deleted ${(r as ResultSetHeader).affectedRows} row(s)`) }
+    } catch (e: any) { return { ok: false, message: e.message } }
+  }
+
+  async cancel(): Promise<void> {
+    // 标记取消：正在流式返回的 queryStream 会带着已取回的行正常结束，而不是抛错。
+    // 不再 destroy 整条连接 —— 否则同连接的其它标签/作业会被一并打断。
+    this.cancelled = true
+    const threadId = Number((this.conn as any)?.connection?.threadId || 0)
+    try { this.cancelHook?.() } catch (e) { log.warn('mysql', e); /* ignore */ }
+    // 仅 resolve 不够：服务端仍在跑，这条连接会一直被占用，后续查询全部排队。
+    // 用另一条连接发 KILL QUERY，让服务端真正中止（用户对自己发起的线程有权限）。
+    if (threadId && this.connOpts) {
+      try {
+        const killer = await mysql.createConnection({ ...this.connOpts, database: undefined })
+        try { await killer.query(`KILL QUERY ${threadId}`) } finally { killer.destroy() }
+      } catch (e) { log.warn('mysql', e); /* 无权限或连接已断开时忽略，界面仍已拿到半截结果 */ }
+    }
+  }
+
+  /** 批量插入：多值 INSERT + 事务，避免逐行往返与半截数据 */
+  async insertMany(database: string, table: string, rows: Record<string, any>[]) {
+    if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
+    if (!this.conn) return { ok: false, message: bi('连接未建立', 'Not connected') }
+    const keys: string[] = []
+    for (const r of rows) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k)
+    if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
+    const chunkSize = Math.max(1, Math.min(500, Math.floor(2000 / keys.length)))
+    const prefix = `INSERT INTO ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} (${keys.map(k => quoteIdent(k, '`')).join(',')}) VALUES `
+    let inserted = 0
+    try {
+      await this.conn.beginTransaction()
+      for (let i = 0; i < rows.length; i += chunkSize) {
+        const chunk = rows.slice(i, i + chunkSize)
+        const valuesSql = chunk.map(() => `(${keys.map(() => '?').join(',')})`).join(',')
+        const params: any[] = []
+        for (const r of chunk) for (const k of keys) params.push(this.norm(r[k]))
+        await this.exec(prefix + valuesSql, params)
+        inserted += chunk.length
+      }
+      await this.conn.commit()
+      return { ok: true, message: bi(`已插入 ${inserted} 行`, `Inserted ${inserted} row(s)`) }
+    } catch (e: any) {
+      try { await this.conn.rollback() } catch (e) { log.warn('mysql', e); /* ignore */ }
+      return { ok: false, message: e?.message || String(e) }
+    }
+  }
+
+  // ——— 索引 / 外键 / 服务器信息 ———
+  async createIndex(database: string, table: string, index: IndexMeta): Promise<string> {
+    const q = (s: string) => quoteIdent(s, '`')
+    const sql = `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${q(index.name)} ON ${q(database)}.${q(table)} (${index.columns.map(q).join(', ')})`
+    await this.exec(sql)
+    return sql
+  }
+  async dropIndex(database: string, table: string, name: string): Promise<string> {
+    const q = (s: string) => quoteIdent(s, '`')
+    const sql = `DROP INDEX ${q(name)} ON ${q(database)}.${q(table)}`
+    await this.exec(sql)
+    return sql
+  }
+  async addForeignKey(database: string, table: string, fk: ForeignKeyMeta): Promise<string> {
+    const q = (s: string) => quoteIdent(s, '`')
+    const refParts = fk.refTable.split('.')
+    const refTable = refParts.length > 1 ? `${q(refParts[0])}.${q(refParts.slice(1).join('.'))}` : `${q(database)}.${q(fk.refTable)}`
+    const sql = `ALTER TABLE ${q(database)}.${q(table)} ADD CONSTRAINT ${q(fk.name)} FOREIGN KEY (${fk.columns.map(q).join(', ')}) `
+      + `REFERENCES ${refTable} (${fk.refColumns.map(q).join(', ')})`
+      + (fk.onDelete ? ` ON DELETE ${fk.onDelete}` : '')
+      + (fk.onUpdate ? ` ON UPDATE ${fk.onUpdate}` : '')
+    await this.exec(sql)
+    return sql
+  }
+  async dropForeignKey(database: string, table: string, name: string): Promise<string> {
+    const q = (s: string) => quoteIdent(s, '`')
+    const sql = `ALTER TABLE ${q(database)}.${q(table)} DROP FOREIGN KEY ${q(name)}`
+    await this.exec(sql)
+    return sql
+  }
+  async users(): Promise<DbUser[]> {
+    try {
+      // 显式转成数字：驱动对 IF() 的返回可能是字符串 "0"，`!"0"` 为 false 会把所有账号误判为已锁定
+      const [rows] = await this.exec(`SELECT User AS name, Host AS host, Super_priv AS superuser, IF(account_locked='Y',1,0) AS locked FROM mysql.user ORDER BY User, Host`)
+      return (rows as any[]).map(r => {
+        const locked = Number(r.locked) === 1
+        return {
+          name: r.name, host: r.host, superuser: r.superuser === 'Y', canLogin: !locked,
+          note: locked ? 'account_locked' : ''
+        }
+      })
+    } catch (e) { log.warn('mysql', e);
+      const [rows] = await this.exec('SELECT CURRENT_USER() AS cu, VERSION() AS v')
+      return [{ name: (rows as any[])[0]?.cu || '-', note: bi('权限不足，仅显示当前用户', 'Insufficient privileges; showing current user only') }]
+    }
+  }
+  async serverStatus(): Promise<ServerStatusItem[]> {
+    const wanted = new Set(['Uptime', 'Threads_connected', 'Threads_running', 'Threads_created', 'Queries', 'Slow_queries',
+      'Connections', 'Aborted_connects', 'Bytes_received', 'Bytes_sent', 'Innodb_rows_read', 'Innodb_buffer_pool_reads',
+      'Innodb_buffer_pool_read_requests', 'Table_locks_waited', 'Open_tables', 'Max_used_connections'])
+    const out: ServerStatusItem[] = []
+    try {
+      const [rows] = await this.exec('SHOW GLOBAL STATUS')
+      for (const r of rows as any[]) {
+        if (wanted.has(r.Variable_name)) out.push({ key: r.Variable_name, value: String(r.Value), group: r.Variable_name.startsWith('Innodb') ? 'InnoDB' : 'Global' })
+      }
+      const [vars] = await this.exec(`SHOW VARIABLES WHERE Variable_name IN ('version','version_comment','character_set_server','max_connections','innodb_buffer_pool_size')`)
+      for (const r of vars as any[]) out.push({ key: r.Variable_name, value: String(r.Value), group: 'Variables' })
+      const [sizeRows] = await this.exec(
+        `SELECT TABLE_NAME AS name, TABLE_ROWS AS rows_, DATA_LENGTH AS data_len, INDEX_LENGTH AS idx_len, ENGINE AS engine, TABLE_COLLATION AS collation
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'
+         ORDER BY (IFNULL(DATA_LENGTH,0) + IFNULL(INDEX_LENGTH,0)) DESC LIMIT 15`)
+      for (const r of sizeRows as any[]) {
+        const mb = ((Number(r.data_len) + Number(r.idx_len)) / 1024 / 1024).toFixed(2)
+        out.push({ key: r.name, value: `${Number(r.rows_ || 0).toLocaleString()} 行 · ${mb} MB · ${r.engine || '-'} · ${r.collation || '-'}`, group: 'Top tables' })
+      }
+      const [proc] = await this.exec('SHOW PROCESSLIST')
+      out.push({ key: 'process_count', value: String((proc as any[]).length), group: 'Sessions' })
+      for (const r of (proc as any[]).slice(0, 30)) {
+        out.push({ key: `${r.Id} · ${r.User}@${r.Host}`, value: `${r.Command} · ${r.Time}s · ${String(r.Info || '').slice(0, 60)}`, group: 'Sessions' })
+      }
+    } catch (e: any) {
+      out.push({ key: 'error', value: e?.message || String(e), group: 'Error' })
+    }
+    return out
+  }
+  async explain(sqlText: string, database?: string): Promise<QueryResult> {
+    const head = sqlText.trim().slice(0, 12).toUpperCase()
+    if (!/^(SELECT|UPDATE|DELETE|INSERT|REPLACE|WITH|TABLE)/.test(head)) {
+      throw new Error(bi('仅支持对 SELECT/UPDATE/DELETE/INSERT 语句生成执行计划', 'Execution plan is only available for SELECT/UPDATE/DELETE/INSERT'))
+    }
+    const t0 = Date.now()
+    // USE 必须单独执行（驱动默认不开启多语句），否则会报语法错误
+    if (database) await this.exec(`USE ${quoteIdent(database, '`')}`)
+    const [rows] = await this.exec(`EXPLAIN ${sqlText}`)
+    return makeResult(rows as any[], t0, { maxRows: this.maxRowsLimit })
+  }
+
+  // ——— 表设计器 ———
+  async createTableWithColumns(database: string, table: string, columns: ColumnDef[]): Promise<string[]> {
+    const q = (s: string) => quoteIdent(s, '`')
+    if (!columns.length) throw new Error(bi('至少需要一个字段', 'At least one column is required'))
+    const defs = columns.map(c => columnDdl(c, { quote: q, identity: 'mysql', comment: true }))
+    const pks = columns.filter(c => c.primaryKey).map(c => q(c.name))
+    if (pks.length) defs.push(`PRIMARY KEY (${pks.join(', ')})`)
+    const sql = `CREATE TABLE ${q(database)}.${q(table)} (\n  ${defs.join(',\n  ')}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+    await this.exec(sql)
+    return [sql]
+  }
+
+  async alterTable(database: string, table: string, plan: TableDesignPlan): Promise<string[]> {
+    const q = (s: string) => quoteIdent(s, '`')
+    const full = `${q(database)}.${q(table)}`
+    const current = await this.tableMeta(database, table)
+    const currentPk = current.primaryKeys || []
+    const clauses: string[] = []
+    for (const name of plan.drop) clauses.push(`DROP COLUMN ${q(name)}`)
+    for (const c of plan.add) clauses.push(`ADD COLUMN ${columnDdl(c, { quote: q, identity: 'mysql', comment: true })}`)
+    for (const c of plan.modify) {
+      const def = columnDdl(c, { quote: q, identity: 'mysql', comment: true })
+      if (c.oldName && c.oldName !== c.name) clauses.push(`CHANGE COLUMN ${q(c.oldName)} ${def}`)
+      else clauses.push(`MODIFY COLUMN ${def}`)
+    }
+    if (plan.primaryKey) {
+      const next = plan.primaryKey.filter(Boolean)
+      if (next.join(',') !== currentPk.join(',')) {
+        if (currentPk.length) clauses.push('DROP PRIMARY KEY')
+        if (next.length) clauses.push(`ADD PRIMARY KEY (${next.map(q).join(', ')})`)
+      }
+    }
+    if (!clauses.length) return []
+    const sql = `ALTER TABLE ${full}\n  ${clauses.join(',\n  ')}`
+    await this.exec(sql)
+    return [sql]
+  }
+
+  async objectDefinition(database: string, kind: string, name: string): Promise<string> {
+    const kw = kind === 'view' ? 'VIEW' : kind === 'procedure' ? 'PROCEDURE' : kind === 'function' ? 'FUNCTION'
+      : kind === 'trigger' ? 'TRIGGER' : kind === 'event' ? 'EVENT' : 'TABLE'
+    const [r] = await this.exec(`SHOW CREATE ${kw} ${quoteIdent(database, '`')}.${quoteIdent(name, '`')}`)
+    const row = (r as any[])[0] || {}
+    // 注意：SHOW CREATE TRIGGER 的正文列名叫「SQL Original Statement」，不是 Create Trigger，
+    // 按 /^Create / 找不到，之前转储就把触发器漏掉了
+    const key = Object.keys(row).find(k => /^Create /i.test(k)) || (kind === 'trigger' ? 'SQL Original Statement' : undefined)
+    const ddl = key ? String(row[key]) : ''
+    if (kind !== 'view') return ddl
+    // 视图定义会随会话当前库变化而带上 `源库`.`视图` 前缀；跨库同步/还原前必须归一化，
+    // 否则视图会被建到源库（或报 already exists）。同时去掉 DEFINER，避免跨账号还原失败。
+    return ddl
+      .replace(/DEFINER=`[^`]*`@`[^`]*`\s*/i, '')
+      .replace(/VIEW\s+`[^`]+`\.`([^`]+)`/i, 'VIEW `$1`')
+  }
+
+  // ——— 对象管理（DDL） ———
+  private q(name: string): string { return quoteIdent(name, '`') }
+
+  async createDatabase(name: string): Promise<void> {
+    await this.exec(`CREATE DATABASE IF NOT EXISTS ${this.q(name)}`)
+  }
+  async dropDatabase(name: string): Promise<void> {
+    await this.exec(`DROP DATABASE ${this.q(name)}`)
+  }
+  async createObject(database: string, kind: string, name: string): Promise<void> {
+    const db = this.q(database), obj = this.q(name)
+    if (kind === 'view') throw new Error(bi('请使用 SQL 编辑器 CREATE VIEW 创建视图', 'Use the SQL editor to CREATE VIEW'))
+    if (kind === 'procedure' || kind === 'function') throw new Error(bi('请使用 SQL 编辑器创建存储过程/函数', 'Use the SQL editor to create routines'))
+    // 触发器和事件必须带完整定义（BEFORE/AFTER、ON SCHEDULE 等），不能像表一样建空壳；
+    // 没有这道拦截时，右键「新建触发器」会掉到最后一行、建出一张同名的表
+    if (kind === 'trigger' || kind === 'event') throw new Error(bi('请使用 SQL 编辑器创建触发器/事件', 'Use the SQL editor to create triggers/events'))
+    if (kind !== 'table') throw new Error(bi('不支持新建该类型对象', 'Cannot create this object type'))
+    await this.exec(`CREATE TABLE ${db}.${obj} (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
+  }
+  async dropObject(database: string, kind: string, name: string): Promise<void> {
+    const full = `${this.q(database)}.${this.q(name)}`
+    const kw = kind === 'view' ? 'VIEW' : kind === 'procedure' ? 'PROCEDURE' : kind === 'function' ? 'FUNCTION'
+      : kind === 'trigger' ? 'TRIGGER' : kind === 'event' ? 'EVENT' : 'TABLE'
+    await this.exec(`DROP ${kw} IF EXISTS ${full}`)
+  }
+  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> {
+    if (kind === 'view' || kind === 'procedure' || kind === 'function') throw new Error(bi('仅支持重命名数据表', 'Only tables can be renamed'))
+    await this.exec(`RENAME TABLE ${this.q(database)}.${this.q(oldName)} TO ${this.q(database)}.${this.q(newName)}`)
+  }
+  async truncateObject(database: string, kind: string, name: string): Promise<void> {
+    if (kind !== 'table') throw new Error(bi('仅支持清空数据表', 'Only tables can be truncated'))
+    await this.exec(`TRUNCATE TABLE ${this.q(database)}.${this.q(name)}`)
+  }
+
+  // ——— 依赖关系 ———
+  async dependencies(database: string, table: string): Promise<DependencyInfo> {
+    const referrers: ObjectDependency[] = []
+    const references: ObjectDependency[] = []
+    // 引用本表的外键
+    try {
+      const [rows] = await this.exec(
+        `SELECT TABLE_NAME AS t, CONSTRAINT_NAME AS c FROM information_schema.KEY_COLUMN_USAGE
+         WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ? AND TABLE_NAME <> ?`,
+        [database, table, table])
+      for (const r of rows as any[]) referrers.push({ name: r.t, kind: 'table', detail: `FK ${r.c}` })
+    } catch (e) { log.warn('mysql', e); /* ignore */ }
+    // 引用本表的视图 / 触发器
+    try {
+      const [vs] = await this.exec(
+        `SELECT DISTINCT VIEW_NAME AS v FROM information_schema.VIEW_TABLE_USAGE
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, [database, table])
+      for (const r of vs as any[]) referrers.push({ name: r.v, kind: 'view' })
+    } catch (e) { log.warn('mysql', e); /* ignore */ }
+    try {
+      const [ts] = await this.exec(
+        `SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS
+         WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ?`, [database, table])
+      for (const r of ts as any[]) referrers.push({ name: r.n, kind: 'trigger' })
+    } catch (e) { log.warn('mysql', e); /* ignore */ }
+    // 本表引用的外部表
+    try {
+      const [rows] = await this.exec(
+        `SELECT DISTINCT REFERENCED_TABLE_NAME AS t, CONSTRAINT_NAME AS c FROM information_schema.KEY_COLUMN_USAGE
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL`,
+        [database, table])
+      for (const r of rows as any[]) references.push({ name: r.t, kind: 'table', detail: `FK ${r.c}` })
+    } catch (e) { log.warn('mysql', e); /* ignore */ }
+    return { referrers, references }
+  }
+
+  // ——— 检查约束 ———
+  async listChecks(database: string, table: string): Promise<CheckConstraint[]> {
+    const [rows] = await this.exec(
+      `SELECT tc.CONSTRAINT_NAME AS name, cc.CHECK_CLAUSE AS expr
+       FROM information_schema.TABLE_CONSTRAINTS tc
+       JOIN information_schema.CHECK_CONSTRAINTS cc
+         ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+       WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK'
+       ORDER BY tc.CONSTRAINT_NAME`, [database, table])
+    return (rows as any[]).map(r => ({ name: r.name, expression: r.expr }))
+  }
+  async addCheck(database: string, table: string, name: string, expression: string): Promise<string> {
+    const sql = `ALTER TABLE ${this.q(database)}.${this.q(table)} ADD CONSTRAINT ${this.q(name)} CHECK (${expression})`
+    await this.exec(sql)
+    return sql
+  }
+  async dropCheck(database: string, table: string, name: string): Promise<string> {
+    const sql = `ALTER TABLE ${this.q(database)}.${this.q(table)} DROP CHECK ${this.q(name)}`
+    await this.exec(sql)
+    return sql
+  }
+
+  // ——— 分区 ———
+  async listPartitions(database: string, table: string): Promise<PartitionInfo[]> {
+    const [rows] = await this.exec(
+      `SELECT PARTITION_NAME AS name, PARTITION_METHOD AS method, PARTITION_EXPRESSION AS expr,
+              PARTITION_DESCRIPTION AS descr, TABLE_ROWS AS rows
+       FROM information_schema.PARTITIONS
+       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND PARTITION_NAME IS NOT NULL
+       ORDER BY PARTITION_ORDINAL_POSITION`, [database, table])
+    return (rows as any[]).map(r => ({
+      name: r.name, method: r.method || '', expression: r.expr || '', description: r.descr || '', tableRows: Number(r.rows) || 0
+    }))
+  }
+  async setPartition(database: string, table: string, sql: string): Promise<string> {
+    // 只允许 ALTER TABLE ... PARTITION 语句，避免前端误传任意 SQL
+    if (!/^\s*ALTER\s+TABLE/i.test(sql) || !/PARTITION/i.test(sql)) {
+      throw new Error(bi('分区语句必须是 ALTER TABLE ... PARTITION BY', 'Partition statement must be ALTER TABLE ... PARTITION BY'))
+    }
+    await this.exec(sql)
+    return sql
+  }
+
+  /** 复制表：CREATE TABLE ... LIKE 复制结构，可选 INSERT ... SELECT 复制数据（与 Navicat 一致） */
+  async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
+    const src = this.q(database)
+    const tgt = this.q(targetDb || database)
+    const sqls = [`CREATE TABLE ${tgt}.${this.q(newName)} LIKE ${src}.${this.q(table)}`]
+    await this.exec(sqls[0])
+    if (withData) {
+      const ins = `INSERT INTO ${tgt}.${this.q(newName)} SELECT * FROM ${src}.${this.q(table)}`
+      await this.exec(ins)
+      sqls.push(ins)
+    }
+    return sqls
+  }
+
+  /** 表维护：CHECK / OPTIMIZE / ANALYZE / REPAIR —— 返回结果行，界面里逐行展示 */
+  async maintainTable(database: string, table: string, op: string): Promise<MaintainResult> {
+    const kw = op === 'optimize' ? 'OPTIMIZE' : op === 'analyze' ? 'ANALYZE' : op === 'repair' ? 'REPAIR' : 'CHECK'
+    const sql = `${kw} TABLE ${this.q(database)}.${this.q(table)}`
+    const [rows] = await this.exec(sql)
+    const lines = (Array.isArray(rows) ? rows : []).map((r: any) =>
+      Object.values(r).map(v => (v == null ? '' : String(v))).join('  ·  '))
+    return { sql: [sql], lines: lines.length ? lines : [sql] }
+  }
+
+  private norm(v: any): any {
+    if (v === undefined) return null
+    if (v && typeof v === 'object' && v.__binary) return null
+    if (typeof v === 'string') {
+      if (/^\d{4}-\d{2}-\d{2}T/.test(v)) return new Date(v)
+    }
+    return v
+  }
+}
+
+async function readFileSafe(path: string): Promise<Buffer> {
+  const { readFile } = await import('node:fs/promises')
+  return readFile(path)
+}

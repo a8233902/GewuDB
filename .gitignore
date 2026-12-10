@@ -1,0 +1,25 @@
+# 依赖
+node_modules/
+
+# 构建产物
+out/
+dist/
+dist*/
+*.exe
+*.blockmap
+*.msi
+*.7z
+
+# 本地配置与日志
+*.log
+logs/
+.env
+.env.local
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+

@@ -1,0 +1,864 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { Icon } from './Icon'
+import { useStore, tableKey } from '../store/useStore'
+import { useI18n, tPlain } from '../i18n'
+import { DataGrid } from './DataGrid'
+import { DocTreeView } from './DocTreeView'
+import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import type { DataPageResult, TablePref, FilterCondition, FilterOp, SortKey } from '@shared/types'
+import {
+  buildFilterTree, treeToSql, filterDepths, nextSibling, isLastOfLevel, rowKind,
+  matchClose, matchOpen, groupRange
+} from '@shared/filters'
+import { confirmOk } from './ConfirmDialog'
+import { copyToClipboard } from '../utils/clipboard'
+
+/** 单元格内容显示格式（对应 Navicat「文本 ▾」下拉：文本 / 十六进制 / 图像 / 网页） */
+type CellFmt = 'text' | 'hex' | 'image' | 'web'
+
+/** 筛选运算符顺序与 Navicat 筛选面板一致 */
+/** 运算符下拉：与 Navicat 一致（含「在列表 / 不在列表」这对多值运算符，值是逗号分隔的一串） */
+const FILTER_OPS: FilterOp[] = ['=', '<>', '>', '>=', '<', '<=', 'in', 'notIn', 'contains', 'notContains', 'startsWith', 'endsWith', 'isNull', 'isNotNull']
+
+/** 该运算符是否需要输入值 */
+const opNeedsValue = (op: FilterOp) => op !== 'isNull' && op !== 'isNotNull'
+
+/* 字段 / 运算符列用固定宽度，各行纵向对齐（对齐 Navicat 的准则面板），长字段名靠省略号截断 */
+
+/**
+ * 表数据查看器：网格视图 / 表单视图（MongoDB 额外支持树视图）。
+ * 布局与交互对齐 Navicat 16 实测：
+ *  工具栏 [文本 ▾][筛选][排序][导入][导出][数据生成]
+ *  筛选面板（点击「筛选」展开）：准则行（勾选框 / 字段 / 运算符 / 值 / and-or）
+ *    + 括号行（`(` / `)` 自成一行，中间的行缩进一级 → 支持 a AND (b OR c)）
+ *    + 行尾 ＋ 与 ( )+（每层最后一行常显，其余行悬停显示）+ 上移下移 + 应用
+ *    + 底边可上下拖拽调整面板高度
+ *  底部  [＋ − ✓ ✕ ⟳] [|◀ ◀ ▶ ▶|] [▦ ▤]
+ */
+export function TableDataView({ tabId, connId, database, table }: { tabId: string; connId: string; database: string; table: string }) {
+  const [data, setData] = useState<DataPageResult | null>(null)
+  const [page, setPage] = useState(1)
+  /** 多字段排序：数组顺序即优先级（Navicat 排序面板同样按添加顺序生效） */
+  const [sorts, setSorts] = useState<SortKey[]>([])
+  /** 面板里正在编辑的准则（草稿） */
+  const [conds, setConds] = useState<FilterCondition[]>([])
+  /** 已点「应用」生效的准则（决定实际查询与列头漏斗） */
+  const [applied, setApplied] = useState<FilterCondition[]>([])
+  const [filterDirty, setFilterDirty] = useState(false)
+  const [activeCond, setActiveCond] = useState(0)
+  /** 新增准则后要聚焦的行（自动选中「下一个字段」后把光标交给值输入框） */
+  const [focusIdx, setFocusIdx] = useState<number | null>(null)
+  /** 筛选面板高度（拖拽调整；null = 跟随内容自适应） */
+  const [filterH, setFilterH] = useState<number | null>(null)
+  const [mongoMode, setMongoMode] = useState(false)
+  const [mongoFilter, setMongoFilter] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [view, setView] = useState<'grid' | 'form' | 'tree'>('grid')
+  const [formRow, setFormRow] = useState(0)
+  /** 单元格查看器：显示当前单元格（文本/十六进制/图像/网页） */
+  const [cellPanel, setCellPanel] = useState(false)
+  const [cellFmt, setCellFmt] = useState<CellFmt>('text')
+  const [active, setActive] = useState<{ row: number; col: string } | null>(null)
+  const [fmtMenu, setFmtMenu] = useState<{ x: number; y: number } | null>(null)
+  /** 排序面板（多字段）：位置锚在工具栏「排序」按钮下方 */
+  const [sortOpen, setSortOpen] = useState(false)
+  const [sortPos, setSortPos] = useState({ x: 0, y: 0 })
+  const sortBtnRef = useRef<HTMLButtonElement>(null)
+  const sortPopRef = useRef<HTMLDivElement>(null)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [formDraft, setFormDraft] = useState<Record<string, string>>({})
+  const { settings, tableMeta, toast } = useStore()
+  const { t, m } = useI18n()
+  const conn = useStore(s => s.connections.find(c => c.id === connId))
+  const tm = tableMeta[tableKey(connId, database, table)]
+  const pageSize = settings.pageSize
+  const prefKey = `${connId}::${database}::${table}`
+  const rootRef = useRef<HTMLDivElement>(null)
+  const filterRef = useRef<HTMLDivElement>(null)
+  const dragRef = useRef<{ y: number; h: number } | null>(null)
+  /** 请求序号：丢弃快速翻页/连改筛选时后到的旧响应 */
+  const loadSeq = useRef(0)
+
+  const load = async (override?: FilterCondition[]) => {
+    const seq = ++loadSeq.current
+    const useConds = override ?? applied
+    setLoading(true); setError(null)
+    try {
+      const r = await window.api.data.page(connId, {
+        database, table, page, pageSize, filters: {},
+        conditions: useConds.filter(c => c.enabled !== false),
+        sorts: sorts.length ? sorts : undefined, mongoFilter: mongoMode && mongoFilter.trim() ? mongoFilter : undefined
+      })
+      if (seq !== loadSeq.current) return
+      setData(r)
+      // 状态栏只由当前激活的表标签写；后台标签取数不污染底部
+      const pane = rootRef.current?.closest('.tab-pane')
+      const isActive = !pane || pane.classList.contains('active')
+      if (!isActive) return
+      // 状态栏回显执行的 SQL（Navicat 底部同样显示带库名、WHERE 与 LIMIT 的语句）
+      const qi = conn?.type === 'mysql' || conn?.type === 'mariadb' ? '`' : '"'
+      const q = (s: string) => qi + s.replaceAll(qi, qi + qi) + qi
+      const offset = (page - 1) * pageSize
+      const whereSql = condsToSql(useConds, q)
+      // 排序也要出现在状态栏语句里，否则排完看不出 SQL 发生了什么
+      const orderSql = sorts.length
+        ? ' ORDER BY ' + sorts.map(s => `${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`).join(', ')
+        : ''
+      useStore.getState().setStatusInfo({
+        // Redis 没有 SQL：状态栏显示「查看键 名称（dbN）」，避免出现假 SQL
+        sql: conn?.type === 'redis'
+          ? tPlain('查看键 {name}（{db}）', { name: table, db: database || 'db0' })
+          : 'SELECT * FROM ' + (database ? q(database) + '.' : '') + q(table) + whereSql + orderSql + ` LIMIT ${offset},${pageSize}`,
+        durationMs: r.durationMs,
+        rowCount: r.rowCount,
+        recordPos: tPlain('第 {i} 条记录（共 {n} 条）', { i: (((page - 1) * pageSize) + 1).toLocaleString(), n: Number(r.total || 0).toLocaleString() })
+      })
+    } catch (e: any) { if (seq === loadSeq.current) setError(m(e?.message || String(e))) }
+    finally { if (seq === loadSeq.current) setLoading(false) }
+  }
+
+  // 打开表时只恢复排序 / 面板高度；筛选准则不保留历史（参考 Navicat：每次打开都是全新筛选）
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const pref = await window.api.prefs.get(prefKey)
+        if (pref && !cancelled && typeof pref.filterHeight === 'number') setFilterH(pref.filterHeight)
+      } catch { /* 忽略 */ }
+      // Navicat 每次打开表都是裸表：不恢复历史排序（「排序」按钮不应带状态进来），
+      // 筛选准则同样每次从空白开始。
+      if (!cancelled) {
+        setSorts([])
+        setConds([])
+        setApplied([])
+        setFilterDirty(false)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [connId, database, table])
+
+  useEffect(() => { void load() }, [page, sorts, applied, mongoFilter, mongoMode])
+
+  useEffect(() => {
+    const id = setTimeout(() => {
+      // 只记住筛选面板高度；排序和筛选都不写回，下次打开表一律是裸表
+      const pref: TablePref = { filterHeight: filterH ?? undefined }
+      void window.api.prefs.set(prefKey, pref)
+    }, 400)
+    return () => clearTimeout(id)
+  }, [prefKey, filterH])
+
+  // 网格右键「筛选：等于此值」
+  useEffect(() => {
+    const h = (e: any) => {
+      // 只响应当前激活的表标签（A 表右键筛选不再连带所有表）
+      const pane = rootRef.current?.closest('.tab-pane')
+      if (pane && !pane.classList.contains('active')) return
+      const { column, value } = e.detail || {}
+      if (!column) return
+      const next: FilterCondition[] = [{ field: column, op: '=', value: String(value ?? '') }]
+      setConds(next); setApplied(next); setActiveCond(0); setFilterDirty(false); setFilterOpen(true)
+      setPage(1)
+      toast(t('已按 {c} = {v} 筛选', { c: column, v: value }), 'ok')
+    }
+    window.addEventListener('gewudb:filter-cell', h as any)
+    return () => window.removeEventListener('gewudb:filter-cell', h as any)
+  }, [])
+
+  // 网格右键「移除全部排序及筛选」/「保存数据为…」（仅当前激活标签生效）
+  useEffect(() => {
+    const active = () => {
+      const pane = rootRef.current?.closest('.tab-pane')
+      return !pane || pane.classList.contains('active')
+    }
+    const clear = () => { if (!active()) return; setConds([]); setApplied([]); setFilterDirty(false); setSorts([]); setPage(1) }
+    const saveAs = () => { if (active()) void exportTable() }
+    window.addEventListener('gewudb:filter-clear', clear)
+    window.addEventListener('gewudb:export-table', saveAs)
+    return () => {
+      window.removeEventListener('gewudb:filter-clear', clear)
+      window.removeEventListener('gewudb:export-table', saveAs)
+    }
+  }, [])
+
+  // 同步「查看」菜单的勾选状态（视图 + 单元格格式）
+  useEffect(() => { window.dispatchEvent(new CustomEvent('gewudb:result-view', { detail: { view, cellFmt } })) }, [view, cellFmt])
+
+  // 查看菜单 / 网格菜单派发的命令
+  useEffect(() => {
+    const h = (ev: any) => {
+      if (ev?.detail?.op !== 'viewMode' && ev?.detail?.op !== 'cellFormat') return
+      const pane = rootRef.current?.closest('.tab-pane')
+      if (pane && !pane.classList.contains('active')) return
+      const d = ev.detail
+      if (d.op === 'viewMode') setView(d.mode === 'form' ? 'form' : d.mode === 'tree' ? 'tree' : 'grid')
+      else setCellFmt(d.fmt as CellFmt)
+    }
+    window.addEventListener('gewudb:grid-op', h as EventListener)
+    return () => window.removeEventListener('gewudb:grid-op', h as EventListener)
+  }, [])
+
+  const isMongo = conn?.type === 'mongodb'
+  const rows = data?.rows || []
+  const safeIndex = Math.min(formRow, Math.max(0, rows.length - 1))
+  const current = rows[safeIndex]
+
+  const formNav = (dir: -1 | 1) => {
+    const next = safeIndex + dir
+    if (next < 0) return
+    if (next >= rows.length) {
+      if (data && page * pageSize < data.total) { setPage(p => p + 1); setFormRow(0) }
+      return
+    }
+    setFormRow(next)
+  }
+
+  const columns = useMemo(() => data?.columns || [], [data])
+
+  /* —— 筛选面板（对齐 Navicat：准则行 + 括号行 + 行尾 ＋/( )+ + 上移/下移/应用） —— */
+  const fieldNames = useMemo(() => (columns.length ? columns : (tm?.columns.map(c => c.name) || [])), [columns, tm])
+  const filteredFields = useMemo(
+    () => applied
+      .filter(c => rowKind(c) === 'cond' && c.enabled !== false && c.field && (!opNeedsValue(c.op) || !!c.value))
+      .map(c => c.field),
+    [applied]
+  )
+  /** 每行缩进层级（括号行与它的子行差一级） */
+  const depths = useMemo(() => filterDepths(conds), [conds])
+  /**
+   * 控件宽度：Navicat 的字段 / 运算符是「贴着文字排」的（id 后面紧跟 =，telephone 后面紧跟开头是），
+   * 不做列对齐，值框起点因此各不相同。select 的固有宽度取最长 option，必须按当前值算宽。
+   */
+  const fitW = (s: string, min: number, max: number) => {
+    const w = [...(s || '')].reduce((acc, ch) => acc + (/[\u4e00-\u9fa5]/.test(ch) ? 12.5 : 6.9), 0)
+    return Math.min(max, Math.max(min, Math.round(w) + 16))
+  }
+  const patchCond = (i: number, patch: Partial<FilterCondition>) => {
+    setConds(list => list.map((c, j) => (j === i ? { ...c, ...patch } : c)))
+    setFilterDirty(true)
+  }
+  /** 勾选/取消勾选一行：括号行连带整组，与 Navicat 的「整组停用」一致 */
+  const toggleCond = (i: number, on: boolean) => {
+    const [s, e] = groupRange(conds, i)
+    setConds(list => list.map((c, j) => (j >= s && j <= e ? { ...c, enabled: on } : c)))
+    setFilterDirty(true)
+  }
+  /** 该行前面最近一条普通准则的字段（用来推算「下一个字段」） */
+  const prevField = (i: number) => {
+    for (let j = Math.min(i, conds.length - 1); j >= 0; j--) if (rowKind(conds[j]) === 'cond' && conds[j].field) return conds[j].field
+    return undefined
+  }
+  /** 字段列表里的下一个字段（到末尾回到第一个），点 ＋ 时自动选中它 */
+  const nextField = (after?: string) => {
+    if (!fieldNames.length) return ''
+    const i = after ? fieldNames.indexOf(after) : -1
+    return i >= 0 && i + 1 < fieldNames.length ? fieldNames[i + 1] : fieldNames[0]
+  }
+  /**
+   * 「建议值」下拉（对齐 Navicat：点开值框弹出该列已有值，可搜索、勾选，确定后回填）。
+   * pos 是相对筛选面板的定位；一次只开一个，关闭即清空。
+   */
+  const [sug, setSug] = useState<{ i: number; field: string; x: number; y: number; w: number } | null>(null)
+  const [sugVals, setSugVals] = useState<string[]>([])
+  const [sugSel, setSugSel] = useState<string[]>([])
+  const [sugText, setSugText] = useState('')
+  const [sugQ, setSugQ] = useState('')
+  const [sugLoading, setSugLoading] = useState(false)
+
+  /** 打开建议值：定位到值框下方，并拉取该列去重值（同一字段只拉一次） */
+  const openSug = async (i: number, field: string, el: HTMLInputElement) => {
+    const bar = filterRef.current
+    if (!bar || !field) return
+    const r = el.getBoundingClientRect()
+    const br = bar.getBoundingClientRect()
+    setSug({ i, field, x: Math.max(0, r.left - br.left), y: r.bottom - br.top + 2, w: Math.max(240, Math.round(r.width)) })
+    setSugQ('')
+    const cur = String(conds[i]?.value || '')
+    setSugSel(cur ? cur.split(',').map(s => s.trim()).filter(Boolean) : [])
+    setSugText(cur)
+    if (sug?.field === field && sugVals.length) return
+    setSugVals([])
+    setSugLoading(true)
+    try {
+      const vals = await window.api.data.distinct(connId, database, table, field)
+      setSugVals(vals)
+    } catch {
+      setSugVals([])
+    } finally {
+      setSugLoading(false)
+    }
+  }
+
+  /**
+   * 确定：回填值。文本框是权威来源（Navicat 建议值顶部就是这个可编辑的值框），
+   * 勾选只是往文本框里追加/移除；只有「=」这类取值域运算符才按值的个数切到「在列表」（多值，逗号分隔）。
+   */
+  const applySug = () => {
+    if (!sug) return
+    const text = sugText.trim()
+    const vals = text ? text.split(',').map(s => s.trim()).filter(Boolean) : []
+    const cur = conds[sug.i]
+    if (cur && (cur.op === '=' || cur.op === 'in')) {
+      patchCond(sug.i, { op: vals.length > 1 ? 'in' : '=', value: text })
+    } else {
+      patchCond(sug.i, { value: text })
+    }
+    setSug(null)
+  }
+
+  /** 勾选某个建议值：与顶部文本框保持同步（多值用「, 」拼接，与 Navicat 一致） */
+  const toggleSugVal = (v: string, on: boolean) => {
+    const next = on ? [...sugSel, v] : sugSel.filter(x => x !== v)
+    setSugSel(next)
+    setSugText(next.join(', '))
+  }
+
+  /** 点面板其它位置 / Esc 关闭建议值 */
+  useEffect(() => {
+    if (!sug) return
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as HTMLElement | null
+      if (el?.closest('.flt-sug') || el?.closest('.flt-val')) return
+      setSug(null)
+    }
+    document.addEventListener('pointerdown', onDown, true)
+    return () => document.removeEventListener('pointerdown', onDown, true)
+  }, [sug])
+
+  /** 在第 i 行之后插入一条准则（字段自动取下一个；默认运算符与 Navicat 一致取「=」，主键行就是 id = ?） */
+  const addCond = (after: number) => {
+    const row: FilterCondition = { kind: 'cond', field: nextField(prevField(after)), op: '=', value: '', join: 'and' }
+    const at = after + 1
+    setConds(list => { const next = [...list]; next.splice(at, 0, row); return next })
+    setActiveCond(at)
+    setFocusIdx(at)
+    setFilterDirty(true)
+  }
+  /** 在第 i 行之后插入一个括号组（`(` + 一条准则 + `)`） */
+  const addGroup = (after: number) => {
+    const rows: FilterCondition[] = [
+      { kind: 'open', field: '', op: '=', join: 'and' },
+      { kind: 'cond', field: nextField(prevField(after)), op: '=', value: '', join: 'and' },
+      { kind: 'close', field: '', op: '=', join: 'and' }
+    ]
+    const at = after + 1
+    setConds(list => { const next = [...list]; next.splice(at, 0, ...rows); return next })
+    setActiveCond(at + 1)
+    setFocusIdx(at + 1)
+    setFilterDirty(true)
+  }
+  /**
+   * 删除一行。括号行按「取消括号」处理：去掉 `(` 和 `)`，中间的行保留并上升到上一层，
+   * 这样任何时候都不会出现落单的括号。
+   */
+  const delCond = (i: number) => {
+    const k = rowKind(conds[i])
+    let next: FilterCondition[]
+    if (k === 'open') {
+      const end = matchClose(conds, i)
+      next = end < 0
+        ? conds.filter((_, j) => j !== i)
+        : conds.filter((_, j) => j !== i && j !== end)
+    } else if (k === 'close') {
+      const start = matchOpen(conds, i)
+      next = start < 0
+        ? conds.filter((_, j) => j !== i)
+        : conds.filter((_, j) => j !== i && j !== start)
+    } else {
+      next = conds.filter((_, j) => j !== i)
+    }
+    setConds(next)
+    setActiveCond(v => Math.min(Math.max(0, next.length - 1), i <= v ? v - 1 : v))
+    setFilterDirty(true)
+  }
+  const moveCond = (dir: -1 | 1) => {
+    const j = activeCond + dir
+    if (j < 0 || j >= conds.length) return
+    setConds(list => { const next = [...list]; [next[activeCond], next[j]] = [next[j], next[activeCond]]; return next })
+    setActiveCond(j)
+    setFilterDirty(true)
+  }
+  /** 应用准则：查询照旧，括号结构由主进程按方言还原 */
+  const applyConds = () => {
+    setApplied(conds.map(c => ({ ...c })))
+    setFilterDirty(false)
+    setPage(1)
+  }
+  const clearConds = () => { setConds([]); setApplied([]); setFilterDirty(false); setPage(1) }
+
+  /** 新增行后把焦点交给它的值输入框（字段已自动选好，可以直接输值） */
+  useEffect(() => {
+    if (focusIdx == null) return
+    const row = filterRef.current?.querySelector<HTMLElement>(`.flt-row[data-i="${focusIdx}"]`)
+    const target = row?.querySelector<HTMLInputElement>('.flt-val:not(:disabled)') || row?.querySelector<HTMLSelectElement>('.flt-field')
+    target?.focus()
+    setFocusIdx(null)
+  }, [focusIdx, conds])
+
+  /* —— 面板高度拖拽（Navicat：筛选面板与结果网格之间的分隔线可上下拖） —— */
+  const onRezDown = (e: React.PointerEvent) => {
+    const el = filterRef.current
+    if (!el) return
+    dragRef.current = { y: e.clientY, h: el.getBoundingClientRect().height }
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
+    e.preventDefault()
+  }
+  const onRezMove = (e: React.PointerEvent) => {
+    const d = dragRef.current
+    if (!d) return
+    const host = filterRef.current?.parentElement?.getBoundingClientRect().height || 640
+    const max = Math.max(96, host - 120)
+    setFilterH(Math.round(Math.min(max, Math.max(64, d.h + (e.clientY - d.y)))))
+  }
+  const onRezUp = (e: React.PointerEvent) => {
+    dragRef.current = null
+    try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId) } catch { /* 忽略 */ }
+  }
+
+  /** 该行与下一行之间是否显示 and/or（括号行、本层最后一行不显示） */
+  const showJoin = (i: number) => nextSibling(conds, i, depths) >= 0
+  /** 行尾 ＋ / ( )+ 是否常显（Navicat 每层最后一行常显，其余行悬停显示） */
+  const showPlus = (i: number) => isLastOfLevel(conds, i, depths)
+
+  /** 运算符在界面上的显示文字（符号直接用，其余走 i18n） */
+  /** 运算符显示名：与 Navicat 中文版一致（在列表 / 不在列表 就是 IN / NOT IN） */
+  const opLabel = (op: FilterOp) =>
+    op === 'contains' ? t('包含') : op === 'notContains' ? t('不包含')
+      : op === 'startsWith' ? t('开头是') : op === 'endsWith' ? t('结尾是')
+        : op === 'in' ? t('在列表') : op === 'notIn' ? t('不在列表')
+          : op === 'isNull' ? t('为空') : op === 'isNotNull' ? t('不为空') : op
+
+  /* —— 表单视图：值编辑（Navicat 表单可直接改值后提交） —— */
+  // MongoDB 集合同样可改：定位键是 _id（tableMeta 里已声明 primaryKeys=['_id']），
+  // 主进程按 _id 还原成 ObjectId 后 $set，之前这里一刀切禁用，集合在表单视图里只能看不能改。
+  const editable = !!current
+  /** _id 是文档身份，不参与编辑（改了等于换一条记录），表单里只读 */
+  const lockedField = (c: string) => isMongo && c === '_id'
+  useEffect(() => {
+    if (!current) { setFormDraft({}); return }
+    const d: Record<string, string> = {}
+    for (const c of columns) {
+      const v = current[c]
+      d[c] = v === null || v === undefined ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v))
+    }
+    setFormDraft(d)
+  }, [current, columns])
+
+  const commitField = async (col: string) => {
+    if (!current || !editable || lockedField(col)) return
+    if (!tm?.primaryKeys?.length) { toast(t('该表没有主键，无法安全定位行；请在表设计器中设置主键后再编辑'), 'err'); return }
+    const raw = formDraft[col]
+    const old = current[col]
+    const oldText = old === null || old === undefined ? '' : (typeof old === 'object' ? JSON.stringify(old) : String(old))
+    if (raw === oldText) return
+    const key: any = {}
+    const pks = tm.primaryKeys
+    for (const k of pks) key[k] = current[k]
+    const value = old === null && raw === '' ? null : raw
+    const res = await window.api.data.update(connId, database, table, key, { [col]: value })
+    toast(m(res.message), res.ok ? 'ok' : 'err')
+    if (res.ok) void load()
+  }
+
+  const addRecord = async () => {
+    if (isMongo) { toast(t('集合请使用网格视图新增文档'), 'info'); return }
+    const row: Record<string, any> = {}
+    for (const c of columns) row[c] = null
+    const r = await window.api.data.insert(connId, database, table, row)
+    toast(m(r.message), r.ok ? 'ok' : 'err')
+    if (r.ok) { await load() }
+  }
+
+  const deleteRecord = async () => {
+    if (!current) return
+    if (!tm?.primaryKeys?.length) { toast(t('该表没有主键，无法安全定位行；请在表设计器中设置主键后再删除'), 'err'); return }
+    const key: any = {}
+    const pks = tm.primaryKeys
+    for (const k of pks) key[k] = current[k]
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定删除这一行吗？')) }))) return
+    const r = await window.api.data.remove(connId, database, table, key)
+    toast(m(r.message), r.ok ? 'ok' : 'err')
+    if (r.ok) { setFormRow(0); await load() }
+  }
+
+  /* —— 单元格查看器内容 —— */
+  const cellValue = active ? rows[active.row]?.[active.col] : undefined
+  const cellText = (() => {
+    if (cellValue === null || cellValue === undefined) return ''
+    if (typeof cellValue === 'object') return JSON.stringify(cellValue, null, 2)
+    return String(cellValue)
+  })()
+
+  const hexDump = (s: string) => {
+    // 按 UTF-8 字节做 16 字节一行的十六进制转储
+    const bytes = Array.from(new TextEncoder().encode(s))
+    const lines: string[] = []
+    for (let i = 0; i < bytes.length; i += 16) {
+      const chunk = bytes.slice(i, i + 16)
+      const hex = chunk.map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ')
+      const ascii = chunk.map(b => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('')
+      lines.push(`${i.toString(16).padStart(8, '0')}  ${hex.padEnd(47, ' ')}  ${ascii}`)
+    }
+    return lines.join('\n')
+  }
+
+  const isImageValue = /^data:image\//.test(cellText) || /^https?:\/\/\S+\.(png|jpe?g|gif|webp|bmp|svg)(\?\S*)?$/i.test(cellText.trim())
+  const isWebValue = /^https?:\/\//i.test(cellText.trim())
+
+  const renderCellViewer = () => {
+    if (!active) return <div className="cv-empty">{t('在上方选择一个单元格以查看内容')}</div>
+    if (cellValue === null || cellValue === undefined) return <div className="cv-empty">{t('NULL')}</div>
+    if (cellFmt === 'hex') return <pre className="cv-pre">{hexDump(cellText)}</pre>
+    if (cellFmt === 'image') {
+      return isImageValue
+        ? <div className="cv-img"><img src={cellText.trim()} alt={active.col} /></div>
+        : <div className="cv-empty">{t('该值不是图像（支持 data URI 或图片 URL）')}</div>
+    }
+    if (cellFmt === 'web') {
+      return isWebValue
+        ? <iframe className="cv-frame" src={cellText.trim()} title={active.col} sandbox="" referrerPolicy="no-referrer" />
+        : <div className="cv-empty">{t('该值不是网址')}</div>
+    }
+    return <pre className="cv-pre">{cellText}</pre>
+  }
+
+  const fmtItems = (): ContextMenuItem[] => ([
+    { id: 'fmt.text', label: t('文本'), checked: cellFmt === 'text', onClick: () => { setCellFmt('text'); setCellPanel(true) } },
+    { id: 'fmt.hex', label: t('十六进制'), checked: cellFmt === 'hex', onClick: () => { setCellFmt('hex'); setCellPanel(true) } },
+    { id: 'fmt.image', label: t('图像'), checked: cellFmt === 'image', onClick: () => { setCellFmt('image'); setCellPanel(true) } },
+    { id: 'fmt.web', label: t('网页'), checked: cellFmt === 'web', onClick: () => { setCellFmt('web'); setCellPanel(true) } }
+  ])
+
+  /* —— 排序面板（多字段）：数组顺序即 ORDER BY 的先后 —— */
+  const sortFieldOptions = () => (columns.length ? columns : (tm?.columns.map(c => c.name) || []))
+
+  const toggleSortPop = (e: React.MouseEvent) => {
+    if (sortOpen) { setSortOpen(false); return }
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    // 面板较宽，右边缘超出窗口时左移，别被裁掉
+    const w = 420
+    // 面板左边缘往左让出「内边距 + 序号列 + 列间距」，让字段下拉框正好落在「排序」按钮正下方
+    const fieldIndent = 1 + 8 + 18 + 6
+    setSortPos({ x: Math.max(6, Math.min(r.left - fieldIndent, window.innerWidth - w - 8)), y: r.bottom + 2 })
+    setSortOpen(true)
+  }
+  const addSort = () => {
+    const used = new Set(sorts.map(s => s.field))
+    const free = sortFieldOptions().find(c => !used.has(c))
+    if (!free) return
+    setSorts([...sorts, { field: free, order: 'asc' }])
+    setPage(1)
+  }
+  const patchSort = (i: number, patch: Partial<SortKey>) => {
+    setSorts(sorts.map((s, k) => (k === i ? { ...s, ...patch } : s)))
+    setPage(1)
+  }
+  const removeSort = (i: number) => { setSorts(sorts.filter((_, k) => k !== i)); setPage(1) }
+  const moveSort = (i: number, d: -1 | 1) => {
+    const to = i + d
+    if (to < 0 || to >= sorts.length) return
+    const next = sorts.slice()
+    const [x] = next.splice(i, 1)
+    next.splice(to, 0, x)
+    setSorts(next); setPage(1)
+  }
+
+  // 面板开着时：点外面 / Esc 关闭（按钮自己负责开合）
+  useEffect(() => {
+    if (!sortOpen) return
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node
+      if (sortPopRef.current?.contains(t) || sortBtnRef.current?.contains(t)) return
+      setSortOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setSortOpen(false) }
+    const id = window.setTimeout(() => document.addEventListener('mousedown', onDown, true), 0)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      window.clearTimeout(id)
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [sortOpen])
+
+  const openMenuAt = (e: React.MouseEvent, setter: (v: { x: number; y: number } | null) => void) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    setter({ x: r.left, y: r.bottom + 2 })
+  }
+
+  /* —— 底部记录栏（网格 / 表单共用，样式对齐 Navicat） —— */
+  const total = Number(data?.total || 0)
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  const firstOfPage = total ? (page - 1) * pageSize + 1 : 0
+  const lastOfPage = Math.min(page * pageSize, total)
+
+  const viewToggle = (
+    <div className="view-toggle">
+      <button className={`vt-btn ${view === 'grid' ? 'on' : ''}`} title={t('网格视图')} onClick={() => setView('grid')}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M3 15h18M9 9v11M15 9v11" /></svg>
+      </button>
+      <button className={`vt-btn ${view === 'form' ? 'on' : ''}`} title={t('表单视图')} onClick={() => setView('form')}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>
+      </button>
+    </div>
+  )
+
+  /* —— 单元格查看器（Navicat：网格与底部栏之间） —— */
+  const cellViewer = cellPanel ? <div className="cell-viewer">
+    <div className="cv-head">
+      <span className="cv-col">{active ? active.col : t('（未选择单元格）')}</span>
+      <span className="cv-fmt" role="button" title={t('单元格显示格式')} onClick={e => openMenuAt(e, setFmtMenu)}>{
+        cellFmt === 'text' ? t('文本') : cellFmt === 'hex' ? t('十六进制') : cellFmt === 'image' ? t('图像') : t('网页')
+      }<span className="cv-fmt-dd">▾</span></span>
+      <div style={{ flex: 1 }} />
+      <button className="btn ghost" style={{ fontSize: 11, padding: '2px 7px' }} onClick={() => void copyToClipboard(cellText, t('已复制到剪贴板'))}>{t('复制')}</button>
+      <button className="btn ghost icon" title={t('关闭')} onClick={() => setCellPanel(false)}><Icon name="close" size={12} /></button>
+    </div>
+    <div className="cv-body">{renderCellViewer()}</div>
+  </div> : null
+
+  return (
+    <div className="query-body tdata" ref={rootRef}>
+      {/* 工具栏：与 Navicat 表数据窗口一致（文本▾ / 筛选 / 排序 / 导入 / 导出 / 数据生成） */}
+      <div className="tdata-bar">
+        <button className={`tb-btn ${filterOpen || applied.length ? 'on' : ''} ${filterOpen ? 'open' : ''}`} onClick={() => setFilterOpen(v => !v)} title={t('筛选')}>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" /></svg>
+          {t('筛选')}<span className="tb-dd">▾</span>
+        </button>
+        <button ref={sortBtnRef} className={`tb-btn ${sorts.length ? 'on' : ''} ${sortOpen ? 'open' : ''}`}
+          onClick={toggleSortPop}
+          title={sorts.length ? t('排序：{f}', { f: sorts.map(s => `${s.field} ${s.order === 'asc' ? '↑' : '↓'}`).join(', ') }) : t('排序')}>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M7 4v16M4 7l3-3 3 3M17 20V4M14 17l3 3 3-3" /></svg>
+          {t('排序')}<span className="tb-dd">▾</span>
+        </button>
+        <div className="tb-sep" />
+        <button className="tb-btn" onClick={() => void exportTable()}><Icon name="download" size={13} /> {t('导出')}</button>
+        <div style={{ flex: 1 }} />
+        {loading && <span className="spinner" />}
+        <span className="tb-hint">{loading && !columns.length ? t('读取中…') : t('{n} 列', { n: columns.length })}</span>
+      </div>
+
+      {/* 筛选面板（点击「筛选」展开，结构对齐 Navicat：每行 勾选 / 字段 / 运算符 / 值 / and-or，
+          每层最后一行的行尾是 ＋ 与 ( )+，下方 ↑ ↓ ✓ 应用 与「已编辑准则」提示；
+          面板底边可上下拖拽调整高度） */}
+      {filterOpen && <div className={`tdata-filterbar ${filterH ? 'fixed' : ''}`} ref={filterRef}
+        style={filterH ? { height: filterH } : undefined}>
+        <div className="flt-rows">
+        {conds.map((c, i) => {
+          const k = rowKind(c)
+          const depth = depths[i] || 0
+          return <div key={i} data-i={i} className={`flt-row ${activeCond === i ? 'on' : ''} ${showPlus(i) ? 'last' : ''}`}
+            style={{ paddingLeft: 8 + depth * 18 }}
+            onMouseDown={() => setActiveCond(i)}>
+            <input type="checkbox" className="flt-chk" checked={c.enabled !== false}
+              onChange={e => toggleCond(i, e.target.checked)} title={t('启用/停用该准则')} />
+            {k === 'cond' ? <>
+              <select className="flt-field" value={c.field} title={c.field}
+                style={{ width: fitW(c.field, 34, 190) }}
+                onChange={e => patchCond(i, { field: e.target.value })}>
+                {(fieldNames.includes(c.field) || !c.field ? fieldNames : [c.field, ...fieldNames]).map(f => <option key={f} value={f}>{f}</option>)}
+              </select>
+              <select className="flt-op" value={c.op} title={opLabel(c.op)}
+                style={{ width: fitW(opLabel(c.op), 26, 88) }}
+                onChange={e => patchCond(i, { op: e.target.value as FilterOp })}>
+                {FILTER_OPS.map(o => <option key={o} value={o}>{opLabel(o)}</option>)}
+              </select>
+              {opNeedsValue(c.op)
+                ? <input className={`flt-val ${sug?.i === i ? 'open' : ''}`} placeholder="<?>" value={c.value || ''}
+                  style={{ width: fitW(c.value || '<?>', 34, 3000) }}
+                  onChange={e => patchCond(i, { value: e.target.value })}
+                  onClick={e => { const el = e.currentTarget; if (sug?.i === i) setSug(null); else void openSug(i, c.field, el) }}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') { setSug(null); applyConds() }
+                    else if (e.key === 'Escape') setSug(null)
+                    else if (e.key === 'ArrowDown') { e.preventDefault(); void openSug(i, c.field, e.currentTarget) }
+                  }} />
+                : <input className="flt-val" placeholder="" value="" disabled style={{ width: 34 }} />}
+            </> : <span className={`flt-paren ${k}`}>{k === 'open' ? '(' : ')'}</span>}
+            {showJoin(i) && <select className="flt-join" value={c.join || 'and'} onChange={e => patchCond(i, { join: e.target.value as 'and' | 'or' })}>
+              <option value="and">and</option>
+              <option value="or">or</option>
+            </select>}
+            <span className="flt-btns">
+              <button className="flt-mini" title={t('添加准则')} onClick={() => addCond(i)}>+</button>
+              <button className="flt-mini wide" title={t('添加括号组')} onClick={() => addGroup(i)}>( )+</button>
+              <button className="flt-mini" title={k === 'cond' ? t('删除准则') : t('移除括号')} onClick={() => delCond(i)}>−</button>
+            </span>
+          </div>
+        })}
+
+        {!conds.length && <div className="flt-row flt-empty">
+          <button className="flt-mini" title={t('添加准则')} onClick={() => addCond(-1)}>+</button>
+          <button className="flt-mini wide" title={t('添加括号组')} onClick={() => addGroup(-1)}>( )+</button>
+          <span className="flt-hint">{t('点击')}<b className="flt-plus">"+"</b>{t('以添加筛选准则')}</span>
+        </div>}
+        </div>
+
+        {/* 「建议值」下拉：点值框弹出该列已有值（对齐 Navicat 的取值面板），可搜索、勾选后回填 */}
+        {sug && (() => {
+          const kw = sugQ.trim().toLowerCase()
+          const list = kw ? sugVals.filter(v => v.toLowerCase().includes(kw)) : sugVals
+          return <div className="flt-sug" style={{ left: sug.x, top: sug.y, width: sug.w }}>
+            {/* Navicat 建议值面板顶部是一个「当前值」输入框：可以直接改，也可以由下面勾选回填 */}
+            <div className="flt-sug-val">
+              <input value={sugText} onChange={e => setSugText(e.target.value)}
+                placeholder="<?>" spellCheck={false}
+                onKeyDown={e => { if (e.key === 'Enter') applySug(); else if (e.key === 'Escape') setSug(null) }} />
+            </div>
+            <div className="flt-sug-title">{t('建议值:')}</div>
+            <div className="flt-sug-list">
+              {sugLoading && <div className="flt-sug-empty"><span className="spinner" /> {t('正在读取…')}</div>}
+              {!sugLoading && !list.length && <div className="flt-sug-empty">{sugVals.length ? t('没有匹配的值') : t('该列没有可选值')}</div>}
+              {!sugLoading && list.map(v => <label key={v} className="flt-sug-item" title={v}>
+                <input type="checkbox" checked={sugSel.includes(v)}
+                  onChange={e => toggleSugVal(v, e.target.checked)} />
+                <span>{v}</span>
+              </label>)}
+            </div>
+            <div className="flt-sug-search">
+              <Icon name="search" size={12} />
+              <input value={sugQ} onChange={e => setSugQ(e.target.value)} placeholder={t('搜索')}
+                onKeyDown={e => { if (e.key === 'Enter') applySug(); else if (e.key === 'Escape') setSug(null) }} />
+              {!!sugQ && <button className="flt-sug-x" title={t('清除')} onClick={() => setSugQ('')}>×</button>}
+            </div>
+            <div className="flt-sug-actions">
+              <button className="btn primary" onClick={applySug}>{t('确定')}</button>
+              <button className="btn" onClick={() => setSug(null)}>{t('取消')}</button>
+            </div>
+          </div>
+        })()}
+
+        <div className="flt-actions">
+          <button className="flt-mini" disabled={activeCond <= 0} title={t('上移准则')} onClick={() => moveCond(-1)}>↑</button>
+          <button className="flt-mini" disabled={activeCond >= conds.length - 1} title={t('下移准则')} onClick={() => moveCond(1)}>↓</button>
+          <button className="flt-apply" onClick={applyConds}><Icon name="check" size={12} color="var(--green)" />{t('应用')}</button>
+          <span className="flt-status">{filterDirty ? t('已编辑准则') : applied.length ? t('共 {n} 条准则', { n: applied.length }) : ''}</span>
+          <div style={{ flex: 1 }} />
+          {isMongo && <button className={`flt-link ${mongoMode ? 'on' : ''}`} onClick={() => setMongoMode(v => !v)}>{t('JSON 筛选')}</button>}
+          {!!applied.length && <button className="flt-link" onClick={clearConds}>{t('清除筛选')}</button>}
+        </div>
+        <div className="flt-resizer" title={t('拖拽调整筛选面板高度')}
+          onPointerDown={onRezDown} onPointerMove={onRezMove} onPointerUp={onRezUp} onPointerCancel={onRezUp} />
+      </div>}
+
+      {mongoMode && <div className="tdata-filter">
+        <input className="input" style={{ flex: 1, fontFamily: 'var(--mono)' }} placeholder={'{"status": "active"}'} value={mongoFilter} onChange={e => setMongoFilter(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { setPage(1); void load() } }} />
+        <button className="btn primary" onClick={() => { setPage(1); void load() }}>{t('应用')}</button>
+      </div>}
+
+      {error && <div className="msg err" style={{ margin: '8px 10px' }}><b>{t('加载失败：')}</b>{error}</div>}
+
+      <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+        {data && view === 'grid' && <DataGrid columns={data.columns} rows={data.rows} ctx={{ connId, database, table }}
+          stageEdits virtual
+          total={data.total} page={page} pageSize={pageSize} sorts={sorts}
+          filterFields={filteredFields}
+          view="grid" onView={v => setView(v)} bottomSlot={cellViewer}
+          onActiveCell={c => setActive(c)}
+          onViewCell={() => setCellPanel(true)}
+          onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => void load()} />}
+
+        {data && view === 'tree' && <DocTreeView rows={data.rows} />}
+
+        {data && view === 'form' && <div className="form-view">
+          <div className="form-view-body">
+            {!current && <div className="msg" style={{ margin: 12 }}>{t('没有数据')}</div>}
+            {current && columns.map(c => {
+              const v = current[c]
+              const isNull = v === null || v === undefined
+              const val = formDraft[c] ?? ''
+              const multi = val.length > 80 || val.includes('\n')
+              return <div className="form-field" key={c}>
+                <div className="ff-label" title={c}>
+                  {c}{tm?.primaryKeys?.includes(c) ? <Icon name="key" size={10} color="var(--amber)" /> : null}
+                </div>
+                <div className="ff-box">
+                  {multi
+                    ? <textarea className="ff-input mono" rows={Math.min(6, Math.max(2, val.split('\n').length))} value={val} readOnly={!editable || lockedField(c)}
+                      onChange={e => setFormDraft(d => ({ ...d, [c]: e.target.value }))} onBlur={() => void commitField(c)} />
+                    : <input className={`ff-input ${isNull ? 'null' : ''}`} value={isNull && val === '' ? '' : val} placeholder={isNull ? 'NULL' : ''} readOnly={!editable || lockedField(c)}
+                      onChange={e => setFormDraft(d => ({ ...d, [c]: e.target.value }))} onBlur={() => void commitField(c)}
+                      onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} />}
+                </div>
+              </div>
+            })}
+          </div>
+          {/* 表单视图底部栏：记录操作 + 导航 + 视图切换（对应 Navicat 表单视图底栏） */}
+          <div className="rec-nav">
+            <button className="btn ghost icon" title={t('添加记录 ＋')} onClick={() => void addRecord()}>＋</button>
+            <button className="btn ghost icon" title={t('删除记录 −')} disabled={!current} onClick={() => void deleteRecord()}>−</button>
+            <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={() => void load()}>⟳</button>
+            <span className="mtb-sep" />
+            <button className="btn ghost icon" disabled={page <= 1 && safeIndex === 0} onClick={() => { if (safeIndex === 0 && page > 1) { setPage(p => p - 1); setFormRow(pageSize - 1) } else formNav(-1) }} title={t('上一条记录')}>◀</button>
+            <span className="rec-pos">{t('第 {i} 条记录（共 {n} 条）', { i: (firstOfPage + safeIndex).toLocaleString(), n: total.toLocaleString() })}</span>
+            <button className="btn ghost icon" disabled={page >= totalPages && safeIndex >= rows.length - 1} onClick={() => formNav(1)} title={t('下一条记录')}>▶</button>
+            <span className="rec-pages">{t('第 {p} / {pages} 页', { p: page, pages: totalPages })}</span>
+            <div style={{ flex: 1 }} />
+            <button className="btn ghost icon" disabled={page <= 1} onClick={() => { setPage(1); setFormRow(0) }} title={t('首记录')}>⏮</button>
+            <button className="btn ghost icon" disabled={page >= totalPages} onClick={() => { setPage(totalPages); setFormRow(0) }} title={t('末记录')}>⏭</button>
+            {viewToggle}
+          </div>
+        </div>}
+      </div>
+
+      {/* 单元格查看器已作为 bottomSlot 渲染在网格与底栏之间（Navicat 位置） */}
+
+      {fmtMenu && <ContextMenu x={fmtMenu.x} y={fmtMenu.y} items={fmtItems()} onClose={() => setFmtMenu(null)} />}
+      {/* 排序面板：多字段，行顺序即优先级（对齐 Navicat 的排序向导） */}
+      {sortOpen && <div className="sort-pop" ref={sortPopRef} style={{ left: sortPos.x, top: sortPos.y }}>
+        <div className="sort-rows">
+          {!sorts.length && <div className="sort-empty">{t('尚未设置排序字段')}</div>}
+          {sorts.map((s, i) => {
+            const usedByOthers = new Set(sorts.filter((_, k) => k !== i).map(x => x.field))
+            return <div className="sort-row" key={`${s.field}-${i}`}>
+              <span className="sort-idx">{i + 1}</span>
+              <select className="sort-sel sort-field" value={s.field} onChange={e => patchSort(i, { field: e.target.value })}>
+                {sortFieldOptions().filter(c => c === s.field || !usedByOthers.has(c)).map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+              <select className="sort-sel order" value={s.order} onChange={e => patchSort(i, { order: e.target.value as 'asc' | 'desc' })}>
+                <option value="asc">{t('升序')}</option>
+                <option value="desc">{t('降序')}</option>
+              </select>
+              <button className="sort-mini" disabled={i === 0} title={t('上移')} onClick={() => moveSort(i, -1)}>↑</button>
+              <button className="sort-mini" disabled={i === sorts.length - 1} title={t('下移')} onClick={() => moveSort(i, 1)}>↓</button>
+              <button className="sort-mini danger" title={t('移除')} onClick={() => removeSort(i)}><Icon name="close" size={11} /></button>
+            </div>
+          })}
+        </div>
+        <div className="sort-foot">
+          <button className="btn ghost" disabled={sorts.length >= sortFieldOptions().length || !sortFieldOptions().length} onClick={addSort}>{t('＋ 添加字段')}</button>
+          <div style={{ flex: 1 }} />
+          <button className="btn ghost" disabled={!sorts.length} onClick={() => { setSorts([]); setPage(1) }}>{t('移除全部')}</button>
+        </div>
+      </div>}
+    </div>
+  )
+
+  async function exportTable() {
+    const path = await window.api.file.savePath(`${table}.xlsx`, [
+      { name: tPlain('Excel 工作簿'), extensions: ['xlsx'] }, { name: 'CSV', extensions: ['csv'] },
+      { name: 'JSON', extensions: ['json'] }, { name: 'XML', extensions: ['xml'] }, { name: 'TSV', extensions: ['tsv'] }
+    ])
+    if (!path) return
+    const lower = path.toLowerCase()
+    const format = lower.endsWith('.csv') ? 'csv' : lower.endsWith('.json') ? 'json' : lower.endsWith('.xml') ? 'xml' : (lower.endsWith('.tsv') ? 'tsv' : 'xlsx')
+    const r = await window.api.job.start({
+      kind: 'export', name: tPlain('导出 {table}', { table }), sourceConnId: connId, sourceDatabase: database, sourceTable: table, filePath: path, format
+    })
+    toast(tPlain('导出任务已启动（{id}）', { id: r }), 'info')
+  }
+}
+
+/**
+ * 把筛选准则渲染成可读的 WHERE 片段（仅用于状态栏回显 SQL，与 Navicat 底部语句栏一致）。
+ * 真正的参数化 SQL 由主进程按数据库方言生成；这里复用同一套括号树，保证括号位置一致。
+ */
+function condsToSql(conds: FilterCondition[], q: (s: string) => string): string {
+  const sql = treeToSql(buildFilterTree(conds), {
+    quote: q,
+    like: 'LIKE',
+    value: (v: any) => `'${String(v ?? '').replaceAll("'", "''")}'`
+  })
+  return sql ? ' WHERE ' + sql : ''
+}

@@ -1,0 +1,1459 @@
+﻿import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol } from 'electron'
+import { log, logFile } from './services/log'
+import { join, extname, resolve as resolvePath, relative, isAbsolute, sep } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { existsSync, realpathSync, readFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { createAdapter, type BaseAdapter } from './db'
+import { store, dataDir } from './services/store'
+import { storagePaths, ensureStorage, checkDir, copyDataTo, setDataRoot, dirSize, logsDir, sqlDir, tempDir, backupRoot } from './services/paths'
+import { JobEngine, previewSync } from './services/jobs'
+import { openTunnel, tunnelTarget, rewriteMongoUri, type Tunnel } from './services/tunnel'
+import { openHttpTunnel, type HttpTunnel } from './services/httpTunnel'
+import { writeRowsToFile, type ExportFormat } from './services/exporters'
+import { smartSplit, splitStatements, quoteIdent } from './db/base'
+import { compareStructures } from './services/structure'
+import { createContext, generateRows, loadForeignRefs, recommendAll } from './services/generators'
+import { inspectBackup } from './services/restore'
+import { readBackupBody } from './services/nb3'
+import { listBackups, backupPath, readBackup, deleteBackup, revealBackupDir, nextBackupName, renameBackup, duplicateBackup, copyBackupTo } from './services/backup'
+import { detectTools, physicalBackup } from './services/physical'
+import { readTableFile } from './services/tabular'
+import type {
+  ConnectionConfig, QueryResult, HistoryEntry, AppSettings, DataQueryOptions, JobConfig,
+  ColumnDef, TableDesignPlan, GeneratorConfig, GeneratorProfile,
+  IndexMeta, ForeignKeyMeta, SyncOptions, TransferProfile, TablePref, BackupOptions, RestoreStartOptions
+} from '../shared/types'
+import { bi, tr } from '../shared/i18n'
+
+/**
+ * 渲染层用自定义协议加载：`gewudb://app/index.html`。
+ *
+ * 为什么不用 file://：Chromium 禁止在 file:// 下执行 ES module，渲染层直接白屏。
+ * 为什么不用 127.0.0.1 随机端口：origin 带端口号，每次启动都不同
+ * （这版 http://127.0.0.1:59087、下次 :61823），而 localStorage 按 origin 隔离，
+ * 于是侧栏宽度、编辑区比例、结果分页、收藏、最近查询每次启动全部读不到，
+ * 等于这些偏好从来没有被保存过。scheme 固定后 origin 恒为 gewudb://app。
+ *
+ * 特权注册必须在 app ready 之前完成：
+ * standard 让它拥有正常的 origin 与相对路径解析，secure 让它算安全上下文
+ * （剪贴板、crypto.subtle、service worker 都需要）。
+ */
+const RENDERER_SCHEME = 'gewudb'
+const RENDERER_ORIGIN = `${RENDERER_SCHEME}://app`
+protocol.registerSchemesAsPrivileged([{
+  scheme: RENDERER_SCHEME,
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+}])
+
+const adapters = new Map<string, BaseAdapter>()
+const tunnels = new Map<string, Tunnel | HttpTunnel>()
+/**
+ * 查询标签专属会话：key = `${connId}::${tabId}`。
+ * 元数据/对象管理继续用共享的 `adapters`，只有「查询窗口执行 SQL」走独立物理连接，
+ * 这样标签 A 的 BEGIN/ROLLBACK/USE/#temp/@变量 不会串到标签 B（W10-4）。
+ */
+const sessionAdapters = new Map<string, BaseAdapter>()
+const sessionConnecting = new Map<string, Promise<BaseAdapter>>()
+/** runId → 该次查询所属连接与标签，保证「停止」只取消对应标签的那一次执行 */
+const runOwners = new Map<string, { connId: string; tabId?: string }>()
+/**
+ * 每个「查询会话」上正在执行 + 排队的查询数。
+ *
+ * 注意：W10-4 之后每个查询标签有自己的物理连接，所以排队范围不能再按 connId 算，
+ * 否则两个标签并行执行时，后发的那个会被错误提示「排队中」（实际两边都在跑）。
+ * 有 tabId 时以 `connId::tabId` 为界；旧调用没有 tabId 才退回按 connId 统计。
+ */
+const sessionInflight = new Map<string, number>()
+/**
+ * 已被用户点「停止」的 runId。
+ * 多语句脚本是一条一条发的：adapter.cancel() 只能打断当前这条，
+ * 循环必须自己看这个标记，否则「停止」之后剩下的语句还会继续执行（DELETE 类脚本尤其危险）。
+ */
+const cancelledRuns = new Set<string>()
+const runScope = (connId: string, tabId?: string): string => tabId ? `${connId}::${tabId}` : connId
+const jobs = new JobEngine()
+
+/** 托盘图标（内置 32x32 PNG，避免额外二进制资源） */
+const TRAY_ICON_B64 = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAB/ElEQVR42u2XzUrDQBSFs+hubLVTq9gfmrZYaysWjRu1WvAHIii4KChY30B8AleuBPEVpODGN8jCreCygi/grgvBvoAwcoZMSJobqCCJQgNnM9/NvWcmd8KMprkexvUY43qHcd1iXB8wrotf0sDOidwxjXoY16uM671fLBok1KhSxfshFFfqOybsZe+FWNy9EjHN/i4iInU0uzk8IG+cic2LZ7F1+eLIOH8UE9NlyavmtYdBGANDDGLdDLmQkzBgaVS344WjO+FTptGW/PD2y8cwBoYY6l3kpHaHRi0NXFNJciunklMMAkMMxZCTqjU2QBpAE1HfOFVsSr539e7jGANDDNUjyDmyAXQymgmzUVLFocnMsodBGFMcsW6GXGoHjWQgTJEGZouromKYorJ24KjU2BVxexb5xaaHQRgDQwxiPdwwZc6RDRSWWr4CEM/WJKcYBIYYiiHn2MD/MRB5E0a+DVmqKJKZmlxOpcTMvMMxSzeD4q4fTaK2IZI7bUdTrWPB0j/4EWUX1v3f0TAdE74ltj+RKl56/RClt0+P5m7uw2lCzHi4OJR7eBobCDTgO5IV6ttkATSmNDC0RVWPgKHhSANdK/BI5juU8mxdmsBKKKExsTvUf8LNIGefp8uy4TBjR11LJPdPAg+lkR/Lo72YRH41+xOX0yiv598lNeBNis3wAQAAAABJRU5ErkJggg=='
+let tray: Tray | null = null
+let mainWindow: BrowserWindow | null = null
+let isQuitting = false
+/**
+ * 退出前的未保存检查流程（对齐 Navicat）：
+ * - `quitAsked`：已经请渲染层问过一次，正等用户回答，别重复弹
+ * - `quitConfirmed`：用户已确认（或本就没有未保存内容），下一次 before-quit 直接放行
+ * 渲染层不可用（窗口已销毁 / 加载失败）时不拦，否则应用会永远退不掉。
+ */
+let quitAsked = false
+let quitConfirmed = false
+
+/** 系统通知（失败告警） */
+function notify(title: string, body: string): void {
+  try {
+    if (!Notification.isSupported()) return
+    new Notification({ title, body, silent: false }).show()
+  } catch (e) { log.warn('index', e); /* ignore */ }
+  if (tray) tray.setToolTip(`GewuDB\n${title}\n${body}`)
+}
+
+/** 记录作业历史到内存（供 UI 展示） */
+const jobHistory: Array<{ id: string; kind: any; name: string; at: number; success: boolean; message: string; filePath?: string }> = []
+jobs.onProgress(p => {
+  // 实时推送进度到渲染进程
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (!w.isDestroyed()) w.webContents.send('job:progress', p)
+  }
+  if (p.done) {
+    jobHistory.unshift({ id: p.jobId, kind: p.kind, name: p.phase, at: Date.now(), success: !p.error, message: p.error || p.message })
+    if (jobHistory.length > 100) jobHistory.pop()
+  }
+})
+
+function getAdapter(connId: string): BaseAdapter | null {
+  return adapters.get(connId) || null
+}
+
+// ---------- 安全：文件白名单----------
+/** 用户通过 file:openPath / file:savePath 显式授权过的文件路径 */
+const grantedPaths = new Set<string>()
+function grantPath(p: string): string {
+  // 文件还不存在时 realpath 必然失败，属正常回落，不写日志（否则每次新建备份都刷一条）
+  try { grantedPaths.add(resolvePath(realpathSync(p))) } catch { grantedPaths.add(resolvePath(p)) }
+  return p
+}
+function insideDir(target: string, dir: string): boolean {
+  const rel = relative(resolvePath(dir), resolvePath(target))
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
+}
+/** 只接受「用户选取过的文件」或「应用数据目录内的文件」，拒绝任意绝对路径 */
+function safePath(filePath: string): string {
+  if (typeof filePath !== 'string' || !filePath.trim()) throw new Error('无效的文件路径')
+  let abs: string
+  // 目标文件可能尚未创建，realpath 失败时回落到字面路径，不写日志
+  try { abs = resolvePath(realpathSync(filePath)) } catch { abs = resolvePath(filePath) }
+  if (grantedPaths.has(abs) || insideDir(abs, dataDir())) return abs
+  throw new Error('禁止访问未授权的文件路径')
+}
+
+/** IPC 来源校验：只接受本应用渲染进程 */
+function ownSender(e: Electron.IpcMainInvokeEvent): boolean {
+  try {
+    const url = e.senderFrame?.url || ''
+    return url.startsWith(`${RENDERER_ORIGIN}/`) || url === RENDERER_ORIGIN || url.startsWith('http://127.0.0.1:') || url.startsWith('http://localhost:') || url === 'about:blank'
+  } catch (e) { log.warn('index', e); return false }
+}
+function requireOwn(e: Electron.IpcMainInvokeEvent): void {
+  if (!ownSender(e)) throw new Error('拒绝来源不明的调用')
+}
+
+/**
+ * 统一注册入口：所有 IPC 一律先校验来源，避免逐个 handler 漏加。
+ * 与 ipcMain.handle 签名一致，注册处无需改动。
+ */
+/**
+ * 用户级错误：内容和显示保持一致（Message 就是给用户看的），
+ * 但带一个标记，让 IPC 包装器知道「这不是应用故障，不必落整段堆栈」。
+ */
+function userError(msg: string): Error & { userFacing?: boolean } {
+  const e = new Error(msg) as Error & { userFacing?: boolean }
+  e.userFacing = true
+  return e
+}
+
+function handle(channel: string, listener: (e: Electron.IpcMainInvokeEvent, ...args: any[]) => any): void {
+  ipcMain.handle(channel, async (e, ...args) => {
+    requireOwn(e)
+    try {
+      return await listener(e, ...args)
+    } catch (err: any) {
+      // 统一记录：handler 抛错写入日志，避免界面闪一下就无从排查
+      // 用户级错误（SQL 写错这类）只记一行，避免正常使用时日志被堆栈刷满
+      if (err?.userFacing) log.warn(`ipc:${channel}`, tr('zh', err.message))
+      else log.error(`ipc:${channel}`, err)
+      throw err
+    }
+  })
+}
+
+/** 作业写文件同样只允许「用户选过的路径」或「应用数据目录」 */
+function guardJobPath(cfg: JobConfig): JobConfig {
+  if (!cfg?.filePath) return cfg
+  return { ...cfg, filePath: safePath(cfg.filePath) }
+}
+
+/**
+ * 解析出真正可连的配置（SSH / HTTP 隧道改写）。
+ * 隧道按 tunnelKey 复用：同一连接的多个查询标签各建一条物理会话，但共用一条隧道，
+ * 不能让后建的会话把前一条隧道 close 掉（W10-4 会话隔离）。
+ */
+async function effectiveConfig(cfg: ConnectionConfig, tunnelKey?: string): Promise<ConnectionConfig> {
+  const viaTunnel = (localPort: number): ConnectionConfig =>
+    cfg.type === 'mongodb' && cfg.host.includes('://')
+      ? { ...cfg, host: rewriteMongoUri(cfg.host, '127.0.0.1', localPort), port: localPort }
+      : { ...cfg, host: '127.0.0.1', port: localPort }
+  // 优先 SSH；未开 SSH 时走 HTTP 隧道（两者都是本机端口转发，适配器无感）
+  const cfgTunnel = cfg.ssh?.enabled && cfg.ssh.host ? cfg.ssh : (cfg.http?.enabled && cfg.http.url ? cfg.http : null)
+  if (!cfgTunnel) return cfg
+  const existing = tunnelKey ? tunnels.get(tunnelKey) : undefined
+  if (existing) return viaTunnel(existing.localPort)
+  const target = tunnelTarget(cfg)
+  const tunnel = cfg.ssh?.enabled && cfg.ssh.host
+    ? await openTunnel(cfg.ssh, target.host, target.port)
+    : await openHttpTunnel(cfg.http!, target.host, target.port)
+  if (tunnelKey) tunnels.set(tunnelKey, tunnel)
+  return viaTunnel(tunnel.localPort)
+}
+
+/** 按连接配置构造适配器（含 SSH 隧道改写与设置下发） */
+async function buildAdapter(cfg: ConnectionConfig, tunnelKey?: string): Promise<BaseAdapter> {
+  const a = createAdapter(await effectiveConfig(cfg, tunnelKey))
+  a.setMaxRows(store.settings().maxRows)
+  return a
+}
+
+function closeTunnel(connId: string): void {
+  const t = tunnels.get(connId)
+  if (t) { t.close(); tunnels.delete(connId) }
+}
+
+/** 正在建立连接的 in-flight Promise，避免并发 IPC 各自建连、互相关闭隧道 */
+const connecting = new Map<string, Promise<BaseAdapter>>()
+async function ensureConnected(connId: string): Promise<BaseAdapter> {
+  const inflight = connecting.get(connId)
+  if (inflight) return inflight
+  const task = (async () => {
+    const existing = adapters.get(connId)
+    if (existing && await existing.ping().catch(() => false)) return existing
+    if (existing) { await existing.close().catch(() => {}); adapters.delete(connId); closeTunnel(connId) }
+    const cfg = store.listConnections().find(c => c.id === connId)
+    if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
+    if (cfg.credentialLost) throw new Error(bi('该连接已保存的密码无法解密（本机凭据密钥已更换或丢失），请打开「编辑连接」重新输入密码并保存后再连接', 'The saved password for this connection can no longer be decrypted (the local credential key changed). Open "Edit Connection", re-enter the password and save.'))
+    const a = await buildAdapter(cfg, connId)
+    try {
+      await a.connect()
+    } catch (e) {
+      closeTunnel(connId)
+      throw e
+    }
+    adapters.set(connId, a)
+    return a
+  })()
+  connecting.set(connId, task)
+  try { return await task } finally { connecting.delete(connId) }
+}
+
+/**
+ * 取某个查询标签的专属会话（W10-4）。
+ * 先确保连接本身可用并建好隧道，再为该标签单独建一条物理连接；
+ * 隧道按 connId 复用，不会为每个标签各开一条。
+ */
+async function ensureSession(connId: string, tabId: string): Promise<BaseAdapter> {
+  await ensureConnected(connId)
+  const key = `${connId}::${tabId}`
+  const live = sessionAdapters.get(key)
+  if (live && await live.ping().catch(() => false)) return live
+  if (live) { await live.close().catch(() => {}); sessionAdapters.delete(key) }
+  const inflight = sessionConnecting.get(key)
+  if (inflight) return inflight
+  const cfg = store.listConnections().find(c => c.id === connId)
+  if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
+  const task = (async () => {
+    const a = await buildAdapter(cfg, connId)
+    await a.connect()
+    sessionAdapters.set(key, a)
+    return a
+  })()
+  sessionConnecting.set(key, task)
+  try { return await task } finally { sessionConnecting.delete(key) }
+}
+
+/** 标签关闭时释放它的专属会话 */
+function closeSession(connId: string, tabId: string): void {
+  const key = `${connId}::${tabId}`
+  const a = sessionAdapters.get(key)
+  if (!a) return
+  sessionAdapters.delete(key)
+  void a.close().catch((e: any) => log.warn('index', e))
+}
+
+/** 连接断开/删除时释放该连接下所有标签会话 */
+function closeSessionsOfConn(connId: string): void {
+  const prefix = `${connId}::`
+  for (const [key, a] of sessionAdapters) {
+    if (!key.startsWith(prefix)) continue
+    sessionAdapters.delete(key)
+    void a.close().catch((e: any) => log.warn('index', e))
+  }
+}
+
+/** 设置变更时把新的 maxRows 下发给所有已建立的适配器 */
+function applySettingsToAdapters(s: AppSettings): void {
+  for (const a of adapters.values()) a.setMaxRows(s.maxRows)
+  for (const a of sessionAdapters.values()) a.setMaxRows(s.maxRows)
+}
+
+function registerIpc(): void {
+  // ---------- 连接 ----------
+  // 渲染层只能拿到脱敏副本；主进程内部（connect / query / job）仍用解密后的完整配置
+  handle('connections:list', e => { requireOwn(e); return store.listConnectionsRedacted() })
+  handle('connections:save', (e, cfg: ConnectionConfig) => { requireOwn(e); return store.saveConnection(cfg) })
+  handle('connections:remove', (_e, id: string) => {
+    const a = adapters.get(id)
+    if (a) { void a.close(); adapters.delete(id) }
+    closeSessionsOfConn(id)
+    closeTunnel(id)
+    // 查询目录按「连接名」建，必须先按还存在的连接算出目录名再删连接，否则算出来的是连接 id
+    store.removeQueriesOfConn(id)
+    store.removeConnection(id)
+  })
+  handle('connections:test', async (e, cfg: ConnectionConfig) => {
+    requireOwn(e)
+    let a: BaseAdapter | null = null
+    const testKey = '__test__' + randomUUID()
+    // 编辑已有连接时渲染层只拿到掩码，这里还原为真实口令再测试
+    cfg = store.resolveSecrets(cfg)
+    if (cfg.credentialLost) {
+      return {
+        ok: false,
+        message: bi('已保存的密码无法解密（本机凭据密钥已更换或丢失），请重新输入密码后再测试', 'The saved password can no longer be decrypted (the local credential key changed). Enter the password again.')
+      }
+    }
+    type TestResult = { ok: boolean; message: string; version?: string }
+    // 各驱动底层连接超时普遍是 15 秒，但「测试连接」必须在 3 秒内给出结果。
+    // work 负责真正连接并在结束时释放连接/隧道；timeout 只负责按时返回。
+    const work = (async (): Promise<TestResult> => {
+      try {
+        a = await buildAdapter(cfg, testKey)
+        await a.connect()
+        const dbs = await a.listDatabases()
+        const ver = await a.query('SELECT VERSION() AS v').catch(() => null)
+        const version = ver?.rows?.[0]?.v ? String(ver.rows[0].v) : undefined
+        return { ok: true, message: bi(`连接成功，发现 ${dbs.length} 个数据库`, `Connected, ${dbs.length} database(s) found`), version }
+      } catch (err: any) {
+        return { ok: false, message: err?.message || String(err) }
+      } finally {
+        // 即使 race 先返回超时，work 结束后仍会走到这里释放资源
+        try { await a?.close() } catch (e) { log.warn('index', e); /* ignore */ }
+        closeTunnel(testKey)
+      }
+    })()
+    const timeout = new Promise<TestResult>(resolve => {
+      const timer = setTimeout(() => resolve({
+        ok: false,
+        message: bi('连接超时（3 秒）：服务器无响应或地址/端口不可达', 'Connection timed out (3s): server not responding or host/port unreachable')
+      }), 2900)
+      void work.then(() => clearTimeout(timer))
+    })
+    return Promise.race([work, timeout])
+  })
+  handle('connections:connect', async (_e, id: string) => {
+    try { await ensureConnected(id); return { ok: true, message: bi('已连接', 'Connected') } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('connections:disconnect', async (_e, id: string) => {
+    const a = adapters.get(id)
+    if (a) { await a.close().catch(() => {}); adapters.delete(id) }
+    closeSessionsOfConn(id)
+    closeTunnel(id)
+  })
+  handle('connections:connectedIds', () => [...adapters.keys()])
+  // 导出连接：仅在用户显式导出时给真实凭证（列表接口只给掩码）
+  handle('connections:secrets', (e, ids: string[]) => {
+    requireOwn(e)
+    const want = new Set(Array.isArray(ids) ? ids : [])
+    return store.listConnections().filter(c => want.has(c.id))
+  })
+
+  // ---------- 元数据 ----------
+  handle('meta:databases', async (_e, id: string) => (await ensureConnected(id)).listDatabases())
+  handle('meta:objects', async (_e, id: string, database: string) => (await ensureConnected(id)).listObjects(database))
+  handle('meta:tableMeta', async (_e, id: string, database: string, table: string) => (await ensureConnected(id)).tableMeta(database, table))
+  // 表名 → 库名（未绑定默认库时补全字段用，一条系统表查询替代扫描全部库）
+  handle('meta:locateTable', async (_e, id: string, table: string) => (await ensureConnected(id)).locateTable(table))
+  // 全库表名索引（编辑器补全的数据源，一次查询替代逐库拉对象）
+  handle('meta:tableIndex', async (_e, id: string) => (await ensureConnected(id)).tableIndex())
+
+  // ---------- 对象管理（DDL，供右键菜单使用） ----------
+  handle('object:createDatabase', async (_e, id: string, name: string, charset?: string, collation?: string) => {
+    try {
+      const conn = store.listConnections().find(c => c.id === id)
+      // Navicat「新建数据库」的字符集 / 排序规则：仅 MySQL 系支持，作为 CREATE DATABASE 子句带上。
+      const canSetCharset = conn?.type === 'mysql' || conn?.type === 'mariadb'
+      if (canSetCharset && (charset || collation)) {
+        if (!/^[A-Za-z0-9_]+$/.test(charset || '') || !/^[A-Za-z0-9_]+$/.test(collation || ''))
+          return { ok: false, message: bi('字符集或排序规则格式不合法', 'Invalid charset or collation') }
+        const sql = `CREATE DATABASE ${quoteIdent(name, '`')} CHARACTER SET ${charset} COLLATE ${collation}`
+        await (await ensureConnected(id)).query(sql)
+        return { ok: true, message: bi('已新建数据库', 'Database created'), sql }
+      }
+      await (await ensureConnected(id)).createDatabase(name)
+      return { ok: true, message: bi('已新建数据库', 'Database created') }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  /** 新建数据库的字符集 / 排序规则候选项（Navicat「新建数据库」对话框） */
+  handle('object:charsetOptions', async (_e, id: string) => {
+    try {
+      const conn = store.listConnections().find(c => c.id === id)
+      if (conn?.type !== 'mysql' && conn?.type !== 'mariadb')
+        return { ok: false, message: bi('当前数据库类型不支持指定字符集', 'Charset is not supported for this database type') }
+      const ad = await ensureConnected(id)
+      const cs = await ad.query('SHOW CHARACTER SET')
+      const co = await ad.query('SHOW COLLATION')
+      const dv = await ad.query("SHOW VARIABLES WHERE Variable_name IN ('character_set_server','collation_server')")
+      const vars: Record<string, string> = {}
+      for (const r of dv.rows) vars[String((r as any).Variable_name)] = String((r as any).Value || '')
+      const charsets = cs.rows.map((r: any) => String(r.Charset)).filter(Boolean)
+      const collations: Record<string, string[]> = {}
+      for (const r of co.rows) {
+        const k = String((r as any).Charset || '')
+        if (!k) continue
+        ;(collations[k] ||= []).push(String((r as any).Collation))
+      }
+      const charset = vars.character_set_server || 'utf8mb4'
+      const collation = vars.collation_server && (collations[charset] || []).includes(vars.collation_server)
+        ? vars.collation_server : (collations[charset] || [])[0] || ''
+      return { ok: true, message: bi('已读取字符集列表', 'Charsets loaded'), charsets, collations, charset, collation }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:dropDatabase', async (_e, id: string, name: string) => {
+    try { await (await ensureConnected(id)).dropDatabase(name); return { ok: true, message: bi('已删除数据库', 'Database dropped') } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  /** 编辑数据库：读取当前字符集/排序规则及候选项（对齐 Navicat「编辑数据库」属性页） */
+  handle('object:databaseInfo', async (_e, id: string, database: string) => {
+    try {
+      const conn = store.listConnections().find(c => c.id === id)
+      if (conn?.type !== 'mysql' && conn?.type !== 'mariadb')
+        return { ok: false, message: bi('当前数据库类型不支持编辑数据库属性', 'Editing database properties is not supported for this database type') }
+      const ad = await ensureConnected(id)
+      const info = await ad.query(
+        `SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '${database.replace(/'/g, "''")}'`
+      )
+      const cs = await ad.query('SHOW CHARACTER SET')
+      const co = await ad.query('SHOW COLLATION')
+      const charsets = cs.rows.map((r: any) => String(r.Charset)).filter(Boolean)
+      const collations: Record<string, string[]> = {}
+      for (const r of co.rows) {
+        const k = String((r as any).Charset || '')
+        if (!k) continue
+        ;(collations[k] ||= []).push(String((r as any).Collation))
+      }
+      const row: any = info.rows[0] || {}
+      return {
+        ok: true, message: bi('已读取数据库属性', 'Database properties loaded'),
+        charset: String(row.charset || ''), collation: String(row.collation || ''), charsets, collations
+      }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:alterDatabase', async (_e, id: string, database: string, charset: string, collation: string) => {
+    if (!/^[A-Za-z0-9_]+$/.test(charset) || !/^[A-Za-z0-9_]+$/.test(collation))
+      return { ok: false, message: bi('字符集或排序规则格式不合法', 'Invalid charset or collation') }
+    try {
+      const conn = store.listConnections().find(c => c.id === id)
+      if (conn?.type !== 'mysql' && conn?.type !== 'mariadb')
+        return { ok: false, message: bi('当前数据库类型不支持编辑数据库属性', 'Editing database properties is not supported for this database type') }
+      const sql = `ALTER DATABASE ${quoteIdent(database, '`')} CHARACTER SET ${charset} COLLATE ${collation}`
+      await (await ensureConnected(id)).query(sql)
+      return { ok: true, message: bi('已修改数据库属性', 'Database properties updated'), sql }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:createObject', async (_e, id: string, database: string, kind: string, name: string) => {
+    try { await (await ensureConnected(id)).createObject(database, kind, name); return { ok: true, message: bi('已新建对象', 'Object created') } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:dropObject', async (_e, id: string, database: string, kind: string, name: string) => {
+    try { await (await ensureConnected(id)).dropObject(database, kind, name); return { ok: true, message: bi('已删除对象', 'Object dropped') } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:renameObject', async (_e, id: string, database: string, kind: string, oldName: string, newName: string) => {
+    try { await (await ensureConnected(id)).renameObject(database, kind, oldName, newName); return { ok: true, message: bi('已重命名', 'Renamed') } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:truncateObject', async (_e, id: string, database: string, kind: string, name: string) => {
+    try { await (await ensureConnected(id)).truncateObject(database, kind, name); return { ok: true, message: bi('已清空数据', 'Data truncated') } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  // —— 表设计器 ——
+  handle('object:createTable', async (_e, id: string, database: string, table: string, columns: ColumnDef[]) => {
+    try {
+      const a = await ensureConnected(id)
+      const sql = await a.createTableWithColumns(database, table, columns)
+      return { ok: true, message: bi('已创建数据表', 'Table created'), sql }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:alterTable', async (_e, id: string, database: string, table: string, plan: TableDesignPlan) => {
+    try {
+      const a = await ensureConnected(id)
+      const sql = await a.alterTable(database, table, plan)
+      return { ok: true, message: sql.length ? bi(`已执行 ${sql.length} 条结构变更`, `${sql.length} structure change(s) applied`) : bi('表结构无变化', 'No structure changes'), sql }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:definition', async (_e, id: string, database: string, kind: string, name: string) => {
+    try {
+      const ddl = await (await ensureConnected(id)).objectDefinition(database, kind, name)
+      return { ok: true, message: bi('已读取定义', 'Definition loaded'), ddl }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  // ---------- 结构同步 ----------
+  handle('structure:compare', async (_e, payload: {
+    sourceConnId: string; sourceDatabase: string; targetConnId: string; targetDatabase: string; tables?: string[]
+  }) => {
+    const srcCfg = store.listConnections().find(c => c.id === payload.sourceConnId)
+    const dstCfg = store.listConnections().find(c => c.id === payload.targetConnId)
+    if (!srcCfg || !dstCfg) return { ok: false, message: bi('连接已被删除，请重新选择', 'Connection was removed; please select again') }
+    const src = await ensureConnected(payload.sourceConnId)
+    const dst = await ensureConnected(payload.targetConnId)
+    return compareStructures(src, dst, payload, srcCfg.type, dstCfg.type)
+  })
+
+  // ---------- 数据生成 ----------
+  handle('generator:recommend', async (_e, id: string, database: string, table: string) => {
+    const cfg = store.listConnections().find(c => c.id === id)
+    if (!cfg) return []
+    const a = await ensureConnected(id)
+    const meta = await a.tableMeta(database, table)
+    return recommendAll(meta.columns, cfg.type, meta.primaryKeys)
+  })
+  handle('generator:preview', async (_e, id: string, database: string, table: string, configs: GeneratorConfig[], rows: number) => {
+    const a = await ensureConnected(id)
+    const ctx = createContext()
+    await loadForeignRefs(a, database, configs || [], ctx)
+    const count = Math.min(50, Math.max(1, Number(rows) || 10))
+    const data = generateRows(count, configs || [], ctx)
+    return { columns: Object.keys(data[0] || {}), rows: data }
+  })
+
+  // ---------- 查询 ----------
+  handle('query:run', async (e, id: string, sql: string, database?: string, runId?: string, tabId?: string) => {
+    requireOwn(e)
+    const cfg = store.listConnections().find(c => c.id === id)
+    const started = Date.now()
+    if (runId) runOwners.set(runId, { connId: id, tabId })
+    // 排队提示：只在同一个查询会话内判断。不同标签各自有独立会话，不应互相报「排队中」。
+    const scope = runScope(id, tabId)
+    const ahead = sessionInflight.get(scope) || 0
+    sessionInflight.set(scope, ahead + 1)
+    if (ahead > 0) {
+      try {
+        if (!e.sender.isDestroyed()) e.sender.send('query:queued', { connId: id, runId: runId || '', position: ahead })
+      } catch (e) { log.warn('index', e); /* 窗口已关闭 */ }
+    }
+    const writeHistory = (ok: boolean, rowCount: number, durationMs: number, error?: string, affectedRows?: number) => {
+      // 「保存历史」关掉后不再落盘（DBX 的开关行为）
+      if (store.settings().historyEnabled === false) return
+      store.addHistory({
+        id: randomUUID(), connId: id, connName: cfg?.name || id, sql, at: Date.now(),
+        durationMs, success: ok, rowCount, error, database, affectedRows
+      } as HistoryEntry)
+    }
+    // 实时进度：边取行边推给渲染端（运行时间 / 已取行数），停止时主进程仍会返回半截结果
+    const onProgress = (p: { rows: number; elapsedMs: number; columns: string[] }) => {
+      try {
+        if (!e.sender.isDestroyed()) e.sender.send('query:progress', { connId: id, runId: runId || '', ...p })
+      } catch (e) { log.warn('index', e); /* 窗口已关闭 */ }
+    }
+    /**
+     * 逐条语句的执行过程（Navicat 的「信息」页是边跑边追加的）。
+     * 脚本一跑几十条时，只等最后那次汇总返回会让用户以为卡死 —— 每开始一条、
+     * 每完成一条各推一次，渲染端实时往「信息」表里加行。
+     */
+    const sendStmt = (payload: Record<string, unknown>) => {
+      try {
+        if (!e.sender.isDestroyed()) e.sender.send('query:stmt', { connId: id, runId: runId || '', ...payload })
+      } catch (err) { log.warn('index', err); /* 窗口已关闭 */ }
+    }
+    /**
+     * 有流式实现的适配器走流式（MySQL/MariaDB），其余回落到一次性查询。
+     * db 显式传入：多语句脚本里只有第一条带工具栏库，后续不再 `USE`，
+     * 否则脚本自己的 `USE mysql;` 会被工具栏库覆盖，后面的语句跑错库。
+     */
+    const runOne = async (adapter: any, text: string, db?: string): Promise<QueryResult> =>
+      typeof adapter.queryStream === 'function'
+        ? adapter.queryStream(text, db, onProgress)
+        : adapter.query(text, db)
+    try {
+      // 每个查询标签用独立物理会话：BEGIN/ROLLBACK/USE/#temp/@变量 互不干扰（W10-4）
+      const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
+      // 多语句：按引号感知切分后顺序执行（粘贴脚本、备份还原脚本常用）
+      if (cfg?.type === 'mongodb') {
+        const result = await a.query(sql, database)
+        writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
+        return result
+      }
+      // 按方言切分：MySQL 认 DELIMITER（存储过程/触发器）、SQL Server 认独占一行的 GO；
+      // 纯注释语句会被剔除（Navicat 同款，否则 `-- 说明` 这种脚本会报 Query was empty）
+      const statements = splitStatements(sql, cfg?.type)
+      if (!statements.length) {
+        const empty: QueryResult = {
+          columns: [], rows: [], rowCount: 0, affectedRows: 0, durationMs: Date.now() - started,
+          truncated: false, info: bi('没有可执行的语句', 'Nothing to execute'),
+          statements: 0, batches: [], resultSets: []
+        }
+        return empty
+      }
+      if (statements.length <= 1) {
+        // 用切分后的文本执行：脚本里可能带 DELIMITER / GO 这类客户端指令，原样发过去会报错
+        sendStmt({ begin: true, index: 0, total: 1, sql: statements[0] ?? sql })
+        const result = await runOne(a, statements[0] ?? sql, database)
+        writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
+        // 单条语句也带一行清单：Navicat 对单条 DELETE/UPDATE/INSERT 同样在「信息」页签
+        // 记一行 `Affected rows: N`，DDL 记 `OK`。默认停在哪个页签由渲染进程按有无结果集决定
+        const one = {
+          sql: statements[0] ?? sql,
+          ok: true,
+          status: 'ok' as const,
+          rowCount: result.rowCount,
+          affectedRows: result.affectedRows,
+          durationMs: result.durationMs ?? (Date.now() - started)
+        }
+        sendStmt({ index: 0, total: 1, batch: one })
+        return {
+          ...result,
+          statements: 1,
+          executed: 1,
+          batches: [one]
+        }
+      }
+      const batches: NonNullable<QueryResult['batches']> = []
+      const resultSets: NonNullable<QueryResult['resultSets']> = []
+      let last: QueryResult | null = null
+      let affected = 0
+      /** 已真正执行的条数（成功 + 失败），用于「已执行 M/N 条语句」 */
+      let executed = 0
+      const aborted = () => !!runId && cancelledRuns.has(runId)
+      /** 停止后剩下的语句补一行「未执行」，用户才知道脚本没跑完 */
+      const markSkipped = (from: number) => {
+        for (let i = from; i < statements.length; i++) {
+          batches.push({ sql: statements[i], ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
+        }
+      }
+      /** 记一条语句结果：既进最终结果，也立刻推给渲染端让「信息」表逐条长出来 */
+      const pushBatch = (b: NonNullable<QueryResult['batches']>[number]) => {
+        batches.push(b)
+        sendStmt({ index: batches.length - 1, total: statements.length, batch: b })
+      }
+      /** 同一条语句的结果被就地改过（例如「停止」把 ok 改成 cancelled）后重推一次 */
+      const resendBatch = (index: number) => {
+        sendStmt({ index, total: statements.length, batch: batches[index] })
+      }
+      /** 汇总成一次执行结果：耗时/受影响行数按整段累计，不再被最后一个结果集覆盖 */
+      const sumUp = (opts: { stopped?: boolean; error?: string }): QueryResult => {
+        const base: QueryResult = last
+          ? { ...last }
+          : { columns: [], rows: [], rowCount: 0, affectedRows: 0, durationMs: 0, truncated: false }
+        const done = batches.filter(b => b.status !== 'skipped').length
+        const dur = Date.now() - started
+        const info = opts.stopped
+          ? bi(`已停止：已执行 ${done}/${statements.length} 条语句`, `Stopped: ${done}/${statements.length} statement(s) executed`)
+          : done < statements.length
+            ? bi(`已执行 ${done}/${statements.length} 条语句`, `${done}/${statements.length} statement(s) executed`)
+            : bi(`已执行 ${done} 条语句`, `${done} statement(s) executed`)
+        return {
+          ...base,
+          affectedRows: affected,
+          durationMs: dur,
+          statements: statements.length,
+          executed: done,
+          batches,
+          resultSets,
+          info,
+          ...(opts.stopped ? { stopped: true, partial: true } : {}),
+          ...(opts.error ? { error: opts.error } : {})
+        }
+      }
+      for (let i = 0; i < statements.length; i++) {
+        // 用户点了「停止」：当前语句已被 adapter 收尾，后面的不再发往服务器
+        if (aborted()) { markSkipped(i); break }
+        const st = statements[i]
+        const t0 = Date.now()
+        // 先告诉渲染端「正在跑这一条」，界面上就能看到逐条推进，而不是一直空着
+        sendStmt({ begin: true, index: i, total: statements.length, sql: st })
+        try {
+          // 只有第一条带上工具栏选中的库；之后沿用会话当前库，脚本里的 USE 才生效
+          const r = await runOne(a, st, i === 0 ? database : undefined)
+          executed++
+          affected += r.affectedRows || 0
+          // 每条产生结果集的语句单独留一份（Navicat 里就是「结果 1 / 结果 2 …」多个页签）
+          if (r.columns.length || r.rows.length) { last = r; resultSets.push({ sql: st, result: r }) }
+          // affectedRows 与 rowCount 分开记：DML 只有受影响行数，SELECT 只有结果行数
+          pushBatch({
+            sql: st, ok: true, status: 'ok',
+            rowCount: r.rowCount, affectedRows: r.affectedRows, durationMs: Date.now() - t0
+          })
+          // 这一条是被「停止」打断后返回的半截结果：标成已取消，后面的语句不再执行
+          if (r.partial) {
+            batches[batches.length - 1].status = 'cancelled'
+            batches[batches.length - 1].ok = false
+            resendBatch(batches.length - 1)
+            markSkipped(i + 1)
+            const partial = sumUp({ stopped: true })
+            writeHistory(true, partial.rowCount, partial.durationMs, undefined, partial.affectedRows)
+            return partial
+          }
+          if (aborted()) { markSkipped(i + 1); const stopped = sumUp({ stopped: true }); writeHistory(true, stopped.rowCount, stopped.durationMs, undefined, stopped.affectedRows); return stopped }
+        } catch (err: any) {
+          const msg = err?.message || String(err)
+          // 停止导致连接断开（SQL Server / PG / Mongo 会直接断连）：这一条记「已取消」，
+          // 不能当成 SQL 报错标红，剩下的语句也要补成「未执行」
+          if (aborted() || /connection.*(closed|lost)|closed state|aborted|ER_QUERY_INTERRUPTED|Operation cancelled|已取消/i.test(msg)) {
+            pushBatch({ sql: st, ok: false, status: 'cancelled', rowCount: 0, durationMs: Date.now() - t0 })
+            markSkipped(i + 1)
+            const stopped = sumUp({ stopped: true })
+            writeHistory(true, stopped.rowCount, stopped.durationMs, undefined, stopped.affectedRows)
+            return stopped
+          }
+          pushBatch({ sql: st, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - t0, error: msg })
+          // 前 N-1 条已经提交：不再丢弃已完成的结果，保留「部分成功」并把错误随结果返回
+          // 剩下的语句也补成「未执行」行，用户一眼能看出脚本停在第几条、后面还有几条没跑
+          markSkipped(i + 1)
+          const partial = sumUp({ error: bi(`第 ${i + 1} 条语句执行失败：${msg}`, `Statement #${i + 1} failed: ${msg}`) })
+          writeHistory(false, partial.rowCount, partial.durationMs, partial.error, partial.affectedRows)
+          return partial
+        }
+      }
+      const result = sumUp({})
+      writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
+      return result
+    } catch (err: any) {
+      let msg = err?.message || String(err)
+      // 停止导致连接断开（非流式适配器）：不是 SQL 错误，按「已停止」返回
+      if (runId && cancelledRuns.has(runId)) {
+        writeHistory(true, 0, Date.now() - started, undefined, 0)
+        return {
+          columns: [], rows: [], rowCount: 0, affectedRows: 0, durationMs: Date.now() - started,
+          truncated: false, stopped: true, partial: true,
+          info: bi('已停止：已执行 0 条语句', 'Stopped: 0 statement(s) executed'),
+          statements: 0, executed: 0, batches: [], resultSets: []
+        } as QueryResult
+      }
+      // MySQL/MariaDB 的原始报错信息不够可操作，换成带指引的提示
+      if (/no database selected/i.test(msg)) {
+        msg = bi('未选择数据库：请在查询窗口左上角选择「连接」和「数据库」后再执行', 'No database selected: choose a Connection and Database at the top-left of the query window, then run again')
+        writeHistory(false, 0, Date.now() - started, msg, 0)
+        throw userError(msg)
+      }
+      // 带上错误码（MySQL 1064 / SQL Server 102 / PostgreSQL 42601…），与 Navicat 的报错格式一致
+      const code = err?.errno ?? err?.number ?? (typeof err?.code === 'string' && /^\d{5}$|^[0-9A-Z]{5}$/.test(err.code) ? err.code : null)
+      if (code != null && !msg.startsWith(String(code))) msg = `${code} - ${msg}`
+      writeHistory(false, 0, Date.now() - started, msg, 0)
+      // 用户级错误（SQL 语法错、对象不存在…）：界面和历史里都已经展示过，
+      // 标记一下，让 IPC 包装器只记一行 WARN 而不是整段堆栈把日志刷满
+      throw userError(msg)
+    } finally {
+      if (runId) { runOwners.delete(runId); cancelledRuns.delete(runId) }
+      const left = (sessionInflight.get(scope) || 1) - 1
+      if (left > 0) sessionInflight.set(scope, left)
+      else sessionInflight.delete(scope)
+    }
+  })
+  // 只取消 runId 对应的那一次查询（同连接多标签不再互相打断）
+  handle('query:cancel', async (e, id: string, runId?: string, tabId?: string) => {
+    requireOwn(e)
+    const owner = runId ? runOwners.get(runId) : null
+    if (runId && owner && owner.connId !== id) return
+    // 打上「已停止」标记：多语句循环下一步会看到它，不再把剩余语句发往服务器
+    if (runId) cancelledRuns.add(runId)
+    // 优先取消该标签的专属会话（无 runId 的强制停止也要命中标签会话）；
+    // 老调用既没 runId 也没 tabId 时才回落到共享适配器
+    const sid = tabId || owner?.tabId || ''
+    const key = sid ? `${id}::${sid}` : ''
+    const target = (key && sessionAdapters.get(key)) || getAdapter(id)
+    await target?.cancel()
+  })
+  // 标签关闭时释放它的专属会话（W10-4）
+  handle('query:closeSession', (e, id: string, tabId: string) => {
+    requireOwn(e)
+    closeSession(id, tabId)
+  })
+  /**
+   * 预热标签会话：标签拿到连接后先建好物理连接，
+   * 首次执行少了 ~1.5s 建连等待。连不上就静默失败，让用户点「执行」时看到真正的报错。
+   */
+  handle('query:warmSession', async (e, id: string, tabId: string) => {
+    requireOwn(e)
+    if (!id || !tabId) return false
+    try { await ensureSession(id, tabId); return true } catch { return false }
+  })
+  handle('query:history', (e, limit?: number) => { requireOwn(e); return store.history(limit ?? 300) })
+  handle('query:clearHistory', e => { requireOwn(e); store.clearHistory() })
+
+  // ---------- 已保存的查询（Navicat「查询」对象） ----------
+  handle('queries:list', (e, id: string, db: string) => { requireOwn(e); return store.queries(id, db) })
+  handle('queries:get', (e, id: string) => { requireOwn(e); return store.getQuery(id) })
+  handle('queries:save', (e, input: Parameters<typeof store.saveQuery>[0]) => { requireOwn(e); return store.saveQuery(input) })
+  handle('queries:rename', (e, id: string, name: string) => { requireOwn(e); return store.renameQuery(id, name) })
+  handle('queries:duplicate', (e, id: string) => { requireOwn(e); return store.duplicateQuery(id) })
+  handle('queries:remove', (e, id: string) => { requireOwn(e); store.removeQuery(id) })
+  handle('queries:groups', (e, id: string, db: string) => { requireOwn(e); return store.queryGroups(id, db) })
+  handle('queries:newGroup', (e, id: string, db: string, name?: string) => { requireOwn(e); return store.newQueryGroup(id, db, name) })
+  handle('queries:renameGroup', (e, id: string, db: string, from: string, name: string) => {
+    requireOwn(e); return store.renameQueryGroup(id, db, from, name)
+  })
+  handle('queries:removeGroup', (e, id: string, db: string, name: string, withQueries?: boolean) => {
+    requireOwn(e); return store.removeQueryGroup(id, db, name, !!withQueries)
+  })
+  handle('queries:moveToGroup', (e, id: string, group?: string) => { requireOwn(e); return store.moveQueryToGroup(id, group) })
+  // 查询就是一个 .sql 文件：右键「打开所在的文件夹」直接在资源管理器里选中它
+  handle('queries:reveal', (e, id: string) => { requireOwn(e); return store.revealQuery(id) })
+  handle('queries:openFolder', (e, id: string, db: string) => { requireOwn(e); return store.openQueryFolder(id, db) })
+
+  // ---------- 数据编辑 ----------
+  handle('data:page', async (_e, id: string, opts: DataQueryOptions) => (await ensureConnected(id)).page(opts))
+  handle('data:insert', async (_e, id: string, db: string, table: string, row: any) => (await ensureConnected(id)).insert(db, table, row))
+  handle('data:update', async (_e, id: string, db: string, table: string, key: any, row: any) => (await ensureConnected(id)).update(db, table, key, row))
+  handle('data:remove', async (_e, id: string, db: string, table: string, key: any) => (await ensureConnected(id)).remove(db, table, key))
+  // 筛选面板「建议值」：某列的去重值（点值框弹出的候选列表）
+  handle('data:distinct', async (_e, id: string, db: string, table: string, column: string) => (await ensureConnected(id)).distinctValues(db, table, column))
+  // ---------- 作业 ----------
+  handle('job:preflight', async (_e, cfg: JobConfig) => jobs.preflight(guardJobPath(cfg), getAdapter))
+  handle('job:start', (_e, cfg: JobConfig) => jobs.start(guardJobPath(cfg), getAdapter))
+  handle('job:progress', (_e, id: string) => jobs.progress(id))
+  handle('job:cancel', (_e, id: string) => jobs.cancel(id))
+  handle('job:list', () => jobHistory)
+  handle('job:structureResult', () => jobs.lastStructureResult)
+
+  // ---------- 导入字段映射 ----------
+  handle('mapping:inspect', async (e, filePath: string) => {
+    requireOwn(e)
+    const rows = readTableFile(safePath(filePath))
+    const columns = rows.length ? Object.keys(rows[0]) : []
+    return {
+      columns,
+      rows: rows.length,
+      format: (filePath.toLowerCase().split('.').pop() || ''),
+      samples: rows.slice(0, 5).map((r: any) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v === null || v === undefined ? null : (typeof v === 'object' ? JSON.stringify(v) : String(v).slice(0, 40))])))
+    }
+  })
+
+  // ---------- 导入导出配置 / 表视图偏好 ----------
+  handle('transfer:profiles', () => store.transferProfiles())
+  handle('transfer:saveProfile', (_e, p: TransferProfile) => { store.saveTransferProfile(p); return p })
+  handle('transfer:deleteProfile', (_e, id: string) => { store.removeTransferProfile(id) })
+  handle('prefs:get', (_e, key: string) => store.tablePref(key))
+  handle('prefs:set', (_e, key: string, p: TablePref) => { store.setTablePref(key, p) })
+  handle('file:writeText', async (e, filePath: string, content: string) => {
+    requireOwn(e)
+    try {
+      const { writeFileSync } = await import('node:fs')
+      writeFileSync(safePath(filePath), content, 'utf8')
+      return { ok: true, message: bi(`已写入 ${filePath}`, `Written to ${filePath}`) }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+
+  // ---------- 备份还原 ----------
+  handle('restore:inspect', async (e, filePath: string) => {
+    requireOwn(e)
+    try { return inspectBackup(safePath(filePath)) }
+    catch (err: any) {
+      if (String(err?.message) === 'FILE_NOT_FOUND') throw new Error(bi('文件不存在', 'File not found'))
+      throw new Error(bi(`无法读取备份文件：${err?.message || err}`, `Cannot read backup file: ${err?.message || err}`))
+    }
+  })
+
+  handle('restore:start', async (e, opts: RestoreStartOptions) => {
+    requireOwn(e)
+    if (!getAdapter(opts.connId)) throw new Error(bi('连接未建立，请先连接', 'Not connected; please connect first'))
+    const checked = safePath(opts.filePath)
+    const jobId = jobs.start({
+      kind: 'restore',
+      name: `${opts.db} · ${checked.split(/[\\/]/).pop()}`,
+      sourceConnId: opts.connId,
+      sourceDatabase: opts.db,
+      filePath: checked,
+      options: opts.options
+    }, getAdapter)
+    return { jobId, name: opts.filePath.split(/[\\/]/).pop() || '' }
+  })
+  handle('restore:pause', (_e, jobId: string) => jobs.pause(jobId))
+  handle('restore:resume', (_e, jobId: string) => jobs.resume(jobId))
+  handle('restore:cancel', (_e, jobId: string) => { jobs.cancel(jobId); return true })
+
+  // ---------- Navicat 风格备份库 ----------
+  /** 把向导里的选择原样带进作业配置（对象类型 / 自定义对象名 / 高级选项） */
+  const backupJobConfig = (opts: BackupOptions, filePath: string): JobConfig => ({
+    kind: 'backup',
+    name: `${opts.db} · ${filePath.split(/[\\/]/).pop()}`,
+    sourceConnId: opts.connId,
+    sourceDatabase: opts.db,
+    sourceTable: opts.table,
+    filePath,
+    options: {
+      comment: opts.comment || '',
+      objects: opts.objects || ['table', 'view', 'function', 'event'],
+      types: opts.types || { table: true, view: true, function: true, event: true },
+      tables: opts.tables,
+      views: opts.views,
+      functions: opts.functions,
+      events: opts.events,
+      lockAllTables: !!opts.lockAllTables,
+      singleTransaction: !!opts.singleTransaction,
+      structureOnly: !!opts.structureOnly,
+      dataOnly: !!opts.dataOnly
+    }
+  })
+
+  handle('backup:list', (_e, connId: string, db: string) => listBackups(connId, db))
+
+  handle('backup:tools', () => detectTools())
+  handle('backup:physical', async (e, opts: { connId: string; db: string; filePath?: string; serverPath?: string }) => {
+    requireOwn(e)
+    const conn = store.listConnections().find(c => c.id === opts.connId)
+    if (!conn) return { ok: false, message: bi('连接不存在', 'Connection not found') }
+    const ext = conn.type === 'mongodb' ? 'archive' : conn.type === 'mssql' ? 'bak' : conn.type === 'postgres' ? 'dump' : 'sql'
+    // 只允许备份目录（应用数据目录内）或用户显式选择过的路径
+    const file = opts.filePath?.trim() ? safePath(opts.filePath) : backupPath(opts.connId, opts.db, nextBackupName(ext))
+    return physicalBackup(conn, opts.db, file, opts.serverPath)
+  })
+
+  handle('backup:create', async (_e, opts: BackupOptions) => {
+    const conn = store.listConnections().find(c => c.id === opts.connId)
+    if (!conn) throw new Error(bi('连接不存在', 'Connection not found'))
+    // 「转储 SQL 文件」由用户显式选了落盘路径：写到那里（.sql 为纯文本脚本，.nb3 为容器）
+    if (opts.filePath?.trim()) {
+      const picked = safePath(opts.filePath)
+      const result = await jobs.runAndWait(guardJobPath(backupJobConfig(opts, picked)), getAdapter)
+      return { ...result, name: picked.split(/[\\/]/).pop(), filePath: picked }
+    }
+    // Navicat 的备份产物是单个 .nb3 文件（容器内含结构/数据/注释），这里保持一致
+    const stamp = nextBackupName('nb3')
+    let name = opts.fileName?.trim() || (opts.table ? `${opts.table}_${stamp.split('.')[0]}.nb3` : stamp)
+    if (!/\.[a-z0-9]+$/i.test(name)) name = `${name}.nb3`
+    const filePath = backupPath(opts.connId, opts.db, name)
+    const result = await jobs.runAndWait(backupJobConfig(opts, filePath), getAdapter)
+    return { ...result, name, filePath }
+  })
+
+  /** Navicat 式向导：立即返回 jobId，进度与 [BAK] 日志通过 job:progress 推送 */
+  handle('backup:start', async (_e, opts: BackupOptions) => {
+    const conn = store.listConnections().find(c => c.id === opts.connId)
+    if (!conn) throw new Error(bi('连接不存在', 'Connection not found'))
+    if (!getAdapter(opts.connId)) throw new Error(bi('连接未建立，请先连接', 'Not connected; please connect first'))
+    const stamp = nextBackupName('nb3')
+    let name = opts.fileName?.trim() || (opts.table ? `${opts.table}_${stamp.split('.')[0]}.nb3` : stamp)
+    if (!/\.[a-z0-9]+$/i.test(name)) name = `${name}.nb3`
+    const filePath = backupPath(opts.connId, opts.db, name)
+    const jobId = jobs.start(backupJobConfig(opts, filePath), getAdapter)
+    return { jobId, name, filePath }
+  })
+
+  handle('backup:pause', (_e, jobId: string) => jobs.pause(jobId))
+  handle('backup:resume', (_e, jobId: string) => jobs.resume(jobId))
+  handle('backup:cancel', (_e, jobId: string) => { jobs.cancel(jobId); return true })
+
+  handle('backup:read', (_e, connId: string, db: string, name: string) => readBackup(connId, db, name))
+  handle('backup:delete', (_e, connId: string, db: string, name: string) => { deleteBackup(connId, db, name); return true })
+  handle('backup:rename', (_e, connId: string, db: string, name: string, newName: string) => renameBackup(connId, db, name, newName))
+  handle('backup:duplicate', (_e, connId: string, db: string, name: string) => duplicateBackup(connId, db, name))
+  // Navicat 备份窗口的「复制 → 粘贴」：把备份文件复制到另一个数据库（可跨连接）
+  handle('backup:paste', (_e, srcConnId: string, srcDb: string, name: string, dstConnId: string, dstDb: string) =>
+    copyBackupTo(srcConnId, srcDb, name, dstConnId, dstDb))
+  // Navicat「提取 SQL 从…」：选一个备份文件，导成 .sql（不要求在备份目录内）
+  handle('backup:extractAny', async () => {
+    const picked = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow()!, {
+      title: bi('选择备份文件', 'Select Backup File'),
+      properties: ['openFile'],
+      filters: [
+        { name: bi('备份文件', 'Backup Files'), extensions: ['nb3', 'sql', 'json'] },
+        { name: bi('所有文件', 'All Files'), extensions: ['*'] }
+      ]
+    })
+    if (picked.canceled || !picked.filePaths.length) return { ok: false, cancelled: true }
+    const src = picked.filePaths[0]
+    const isJson = /\.(json|jsonl)$/i.test(src)
+    const base = src.replace(/^.*[\\/]/, '').replace(/\.(nb3|sql|json|jsonl)$/i, '')
+    const out = await dialog.showSaveDialog(BrowserWindow.getFocusedWindow()!, {
+      title: bi('提取 SQL 文件', 'Extract SQL File'),
+      defaultPath: join(sqlDir(), isJson ? `${base}.json` : `${base}.sql`),
+      filters: isJson
+        ? [{ name: 'JSON Lines', extensions: ['json', 'jsonl'] }]
+        : [{ name: 'SQL', extensions: ['sql'] }]
+    })
+    if (out.canceled || !out.filePath) return { ok: false, cancelled: true }
+    const { writeFileSync } = await import('node:fs')
+    writeFileSync(out.filePath, readBackupBody(src), 'utf8')
+    return { ok: true, path: out.filePath }
+  })
+  // Navicat「打开所在的文件夹...」：带文件名时在资源管理器里选中该备份，否则只打开目录
+  handle('backup:reveal', (_e, connId: string, db: string, name?: string) => {
+    const dir = revealBackupDir(connId, db)
+    if (name) {
+      const p = backupPath(connId, db, name)
+      if (existsSync(p)) { shell.showItemInFolder(p); return dir }
+    }
+    void shell.openPath(dir)
+    return dir
+  })
+  handle('backup:saveExtracted', async (_e, connId: string, db: string, name: string, format?: 'sql' | 'json') => {
+    const content = readBackup(connId, db, name)
+    const isJson = format ? format === 'json' : /\.json$/i.test(name)
+    const base = name.replace(/\.(nb3|sql|json)$/i, '')
+    const r = await dialog.showSaveDialog(BrowserWindow.getFocusedWindow()!, {
+      title: bi('提取 SQL 文件', 'Extract SQL File'),
+      defaultPath: join(sqlDir(), isJson ? `${base}.json` : `${base}.sql`),
+      filters: isJson
+        ? [{ name: 'JSON Lines', extensions: ['json', 'jsonl'] }, { name: bi('所有文件', 'All Files'), extensions: ['*'] }]
+        : [{ name: 'SQL', extensions: ['sql'] }, { name: bi('所有文件', 'All Files'), extensions: ['*'] }]
+    })
+    if (r.canceled || !r.filePath) return { ok: false }
+    const { writeFileSync } = await import('node:fs')
+    writeFileSync(r.filePath, content, 'utf8')
+    return { ok: true, path: r.filePath }
+  })
+
+  // ---------- 服务器信息 / 索引外键 / 执行计划 ----------
+  handle('object:createIndex', async (_e, id: string, db: string, table: string, index: IndexMeta) => {
+    try { const sql = await (await ensureConnected(id)).createIndex(db, table, index); return { ok: true, message: bi('索引已创建', 'Index created'), sql } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:dropIndex', async (_e, id: string, db: string, table: string, name: string) => {
+    try { const sql = await (await ensureConnected(id)).dropIndex(db, table, name); return { ok: true, message: bi('索引已删除', 'Index dropped'), sql } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:addForeignKey', async (_e, id: string, db: string, table: string, fk: ForeignKeyMeta) => {
+    try { const sql = await (await ensureConnected(id)).addForeignKey(db, table, fk); return { ok: true, message: bi('外键已创建', 'Foreign key created'), sql } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:dropForeignKey', async (_e, id: string, db: string, table: string, name: string) => {
+    try { const sql = await (await ensureConnected(id)).dropForeignKey(db, table, name); return { ok: true, message: bi('外键已删除', 'Foreign key dropped'), sql } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  // ---------- 检查约束 / 分区 ----------
+  handle('object:checks', async (_e, id: string, db: string, table: string) => {
+    try { return { ok: true, list: await (await ensureConnected(id)).listChecks(db, table) } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err), list: [] } }
+  })
+  handle('object:addCheck', async (_e, id: string, db: string, table: string, name: string, expr: string) => {
+    try { const sql = await (await ensureConnected(id)).addCheck(db, table, name, expr); return { ok: true, message: bi('检查约束已创建', 'Check constraint created'), sql } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:dropCheck', async (_e, id: string, db: string, table: string, name: string) => {
+    try { const sql = await (await ensureConnected(id)).dropCheck(db, table, name); return { ok: true, message: bi('检查约束已删除', 'Check constraint dropped'), sql } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  handle('object:partitions', async (_e, id: string, db: string, table: string) => {
+    try { return { ok: true, list: await (await ensureConnected(id)).listPartitions(db, table) } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err), list: [] } }
+  })
+  handle('object:setPartition', async (_e, id: string, db: string, table: string, sql: string) => {
+    try { const out = await (await ensureConnected(id)).setPartition(db, table, sql); return { ok: true, message: bi('分区已更新', 'Partition updated'), sql: out } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+
+  handle('object:dependencies', async (_e, id: string, db: string, table: string) => {
+    try { return { ok: true, deps: await (await ensureConnected(id)).dependencies(db, table) } }
+    catch (err: any) { return { ok: false, message: err?.message || String(err), deps: { referrers: [], references: [] } } }
+  })
+
+  // 复制表（右键「复制表」/ 树里 Ctrl+C + Ctrl+V）：结构 + 数据，可跨库（同一连接内）
+  handle('object:copyTable', async (_e, id: string, db: string, table: string, newName: string, withData: boolean, targetDb?: string) => {
+    try {
+      const sql = await (await ensureConnected(id)).copyTable(db, table, newName, withData, targetDb)
+      const where = targetDb && targetDb !== db ? `${targetDb}.` : ''
+      return { ok: true, message: bi(`表已复制为 ${where}${newName}`, `Table copied to ${where}${newName}`), sql }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+  // Navicat 表右键「维护」：检查/优化/分析/修复
+  handle('object:maintainTable', async (_e, id: string, db: string, table: string, op: string) => {
+    try {
+      const r = await (await ensureConnected(id)).maintainTable(db, table, op)
+      const label = { check: '检查', optimize: '优化', analyze: '分析', repair: '修复' }[op] || '维护'
+      return { ok: true, message: bi(`表${label}完成`, `Table ${op} completed`), sql: r.sql, lines: r.lines }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err), lines: [] } }
+  })
+  handle('server:users', async (_e, id: string) => {
+    try { return await (await ensureConnected(id)).users() }
+    catch (e) { log.warn('index', e); return [] }
+  })
+  handle('server:status', async (_e, id: string) => {
+    try { return await (await ensureConnected(id)).serverStatus() }
+    catch (e) { log.warn('index', e); return [] }
+  })
+  handle('query:explain', async (_e, id: string, sqlText: string, database?: string, tabId?: string) => {
+    const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
+    return a.explain(sqlText, database)
+  })
+
+  // ---------- 数据生成配置 / 同步预览 ----------
+  handle('generator:profiles', () => store.generatorProfiles())
+  handle('generator:saveProfile', (_e, p: GeneratorProfile) => { store.saveGeneratorProfile(p); return p })
+  handle('generator:deleteProfile', (_e, id: string) => { store.removeGeneratorProfile(id) })
+  handle('sync:preview', async (_e, payload: {
+    sourceConnId: string; sourceDatabase: string; sourceTable: string
+    targetConnId: string; targetDatabase: string; targetTable?: string; options?: SyncOptions
+  }) => {
+    const src = await ensureConnected(payload.sourceConnId)
+    const dst = await ensureConnected(payload.targetConnId)
+    return previewSync(src, dst, payload)
+  })
+
+  // ---------- 文件 ----------
+  handle('file:readText', async (e, filePath: string) => {
+    requireOwn(e)
+    try {
+      const { readFileSync } = await import('node:fs')
+      const buf = readFileSync(safePath(filePath))
+      // Navicat 17 (macOS) 导出的 .ncx 可能是 UTF-16 LE，按 BOM 判断编码
+      if (buf[0] === 0xff && buf[1] === 0xfe) return buf.slice(2).toString('utf16le')
+      if (buf[0] === 0xfe && buf[1] === 0xff) {
+        const swapped = Buffer.from(buf.slice(2))
+        swapped.swap16()
+        return swapped.toString('utf16le')
+      }
+      return buf.toString('utf8').replace(/^\uFEFF/, '')
+    } catch (err: any) {
+      // 路径未授权 / 文件不存在都明确报错，避免静默失败
+      const msg = err?.message || String(err)
+      if (msg.includes('禁止访问')) throw err
+      return null
+    }
+  })
+  handle('file:savePath', async (e, defaultName: string, filters?: any[]) => {
+    requireOwn(e)
+    const r = await dialog.showSaveDialog(BrowserWindow.getFocusedWindow()!, {
+      // 默认落到 <数据根目录>/sql，用户仍可改到任意位置
+      title: bi('选择保存位置', 'Choose save location'), defaultPath: isAbsolute(defaultName) ? defaultName : join(sqlDir(), defaultName),
+      filters: filters?.length ? filters : [{ name: bi('所有文件', 'All Files'), extensions: ['*'] }],
+      properties: ['createDirectory', 'showOverwriteConfirmation']
+    })
+    return r.canceled || !r.filePath ? null : grantPath(r.filePath)
+  })
+  handle('file:openPath', async (e, filters?: any[]) => {
+    requireOwn(e)
+    const r = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow()!, {
+      title: bi('选择文件', 'Choose file'),
+      filters: filters?.length ? filters : [{ name: bi('所有文件', 'All Files'), extensions: ['*'] }],
+      properties: ['openFile']
+    })
+    return r.canceled || !r.filePaths.length ? null : grantPath(r.filePaths[0])
+  })
+  handle('file:writeData', async (e, filePath: string, rows: any[], format: ExportFormat, tableName?: string) => {
+    requireOwn(e)
+    try {
+      writeRowsToFile(safePath(filePath), rows || [], format, tableName || 'result')
+      return { ok: true, message: bi(`已写入 ${(rows || []).length} 行到 ${filePath}`, `${(rows || []).length} row(s) written to ${filePath}`) }
+    } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
+  })
+
+  // ---------- 应用 ----------
+  handle('app:settings', () => store.settings())
+  handle('app:saveSettings', (e, s: AppSettings) => {
+    requireOwn(e)
+    // 白名单校验并 clamp 数值，避免篡改设置导致 OOM / 配置污染
+    const clean: AppSettings = { ...s }
+    if (clean.maxRows != null) clean.maxRows = Math.min(100000, Math.max(0, Math.floor(Number(clean.maxRows) || 5000)))
+    if (clean.pageSize != null) clean.pageSize = Math.min(10000, Math.max(1, Math.floor(Number(clean.pageSize) || 100)))
+    store.saveSettings(clean)
+    applySettingsToAdapters(store.settings())
+  })
+  handle('app:version', () => app.getVersion())
+  // 只放行 http/https，防止 file:// / cmd: 等协议拉起本地程序
+  handle('app:openExternal', async (e, url: string) => {
+    requireOwn(e)
+    let u: URL
+    try { u = new URL(url) } catch (e) { log.warn('index', e); throw new Error('无效的链接') }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('仅允许打开 http/https 链接')
+    if (u.username || u.password) throw new Error('链接不应包含用户名或密码')
+    await shell.openExternal(u.href)
+  })
+  handle('app:dataDir', () => dataDir())
+  // 打开日志目录 / 直接看 app.log（设置页「查看运行日志」）
+  handle('app:openLogDir', () => {
+    void shell.openPath(logsDir())
+    return logFile()
+  })
+  /* —— 存储位置（日志 / 备份 / 导出 SQL / 配置统一放一个可指定根目录） —— */
+  handle('app:storage', () => {
+    const p = storagePaths()
+    const sizeOf = (d: string) => { try { return dirSize(d) } catch { return 0 } }
+    return {
+      ...p,
+      logFile: logFile(),
+      sizes: {
+        config: sizeOf(p.config),
+        queries: sizeOf(p.queries),
+        logs: sizeOf(p.logs),
+        backups: sizeOf(p.backups),
+        sql: sizeOf(p.sql),
+        temp: sizeOf(p.temp)
+      }
+    }
+  })
+  handle('app:chooseDataRoot', async () => {
+    const r = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow()!, {
+      title: bi('选择数据目录', 'Choose Data Folder'),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    return r.canceled ? null : (r.filePaths[0] || null)
+  })
+  /**
+   * 应用新的根目录：校验 → 可选把现有数据复制过去 → 写指针。
+   * 真正生效要重启（配置、密钥、备份索引都在启动时按根目录解析）。
+   */
+  handle('app:applyDataRoot', (_e, dir: string | null, copy: boolean) => {
+    if (dir) {
+      const chk = checkDir(dir)
+      if (!chk.ok) return { ok: false, message: chk.message, copied: 0, failed: 0 }
+    }
+    let copied = 0, failed = 0
+    if (dir && copy) {
+      const r = copyDataTo(dir)
+      copied = r.copied; failed = r.failed
+    }
+    const res = setDataRoot(dir)
+    if (!res.ok) return { ok: false, message: res.message, copied, failed }
+    ensureStorage()
+    log.info('storage', `数据目录改为 ${dir || '(默认)'}，复制 ${copied} 个条目，失败 ${failed}`)
+    return { ok: true, message: '', copied, failed }
+  })
+  handle('app:openStorageDir', (_e, kind: 'root' | 'config' | 'queries' | 'logs' | 'backups' | 'sql' | 'temp') => {
+    const p = storagePaths()
+    const map = { root: p.root, config: p.config, queries: p.queries, logs: p.logs, backups: p.backups, sql: p.sql, temp: p.temp }
+    const dir = map[kind] || p.root
+    void shell.openPath(dir)
+    return dir
+  })
+  /** 有些改动（数据目录）必须重启进程才算数：用它做「应用并重启」。
+   *
+   *  不用 app.relaunch()：实测在 `electron .` 这种启动方式下它压根不 spawn 新进程
+   *  （新实例的 "DevTools listening" 都没出现，日志里只有旧进程），用户点完看到的是
+   *  「应用直接消失」。这里自己 spawn：带上 --relaunch 让新实例跳过单实例锁（此刻锁还
+   *  握在旧进程手里，正常启动会被 `if (!singleLock) app.quit()` 静默吞掉），
+   *  等它起来之后再 exit，避免两个窗口同时抢锁。
+   *  重启走 exit 而不过 before-quit，所以未保存内容由渲染层在调用前确认。 */
+  handle('app:relaunch', () => {
+    log.info('storage', '重启应用（数据目录变更）')
+    try {
+      const env = { ...process.env }
+      // ELECTRON_RUN_AS_NODE 存在（哪怕为空串）会让新进程以纯 Node 模式跑，起不来窗口
+      delete env.ELECTRON_RUN_AS_NODE
+      const child = spawn(process.execPath, [...process.argv.slice(1), '--relaunch'], {
+        cwd: process.cwd(),
+        detached: true,
+        stdio: 'ignore',
+        env
+      })
+      child.unref()
+    } catch (e: any) {
+      log.error('relaunch', e)
+      return { ok: false, message: e?.message || String(e) }
+    }
+    setTimeout(() => { isQuitting = true; app.exit(0) }, 900)
+    return { ok: true }
+  })
+  handle('app:find', (_e, text: string, next = false) => {
+    const wc = BrowserWindow.getFocusedWindow()?.webContents
+    return wc && text ? wc.findInPage(text, { forward: true, findNext: !!next }) : 0
+  })
+  handle('app:endFind', () => BrowserWindow.getFocusedWindow()?.webContents.stopFindInPage('clearSelection'))
+  handle('app:quit', () => app.quit())
+  /** 渲染层处理完未保存查询、确认可以退出 → 放行 before-quit 并真正退出 */
+  handle('app:quitNow', () => {
+    quitConfirmed = true
+    isQuitting = true
+    app.quit()
+  })
+  /** 渲染层在某个询问里点了「取消」→ 复位标记，应用继续运行 */
+  handle('app:cancelQuit', () => { quitAsked = false })
+  handle('app:reload', () => BrowserWindow.getFocusedWindow()?.webContents.reload())
+  /** 读取窗口真实置顶状态（渲染层启动时同步 UI，避免与系统不一致）。
+   *  窗口按 **IPC 来源** 取：用「焦点窗口」在窗口失焦时（菜单项、快捷键、非激活状态下的调用）
+   *  会回落到 `getAllWindows()[0]`，多窗口时可能读写的不是发起方那个窗口。 */
+  handle('app:isAlwaysOnTop', e => {
+    const win = BrowserWindow.fromWebContents(e.sender) || BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
+    return win?.isAlwaysOnTop() ?? false
+  })
+  /** 设置置顶并回传系统实际状态：渲染层据此点亮/熄灭按钮，不做「乐观假设」 */
+  handle('app:setAlwaysOnTop', (e, flag: boolean) => {
+    const win = BrowserWindow.fromWebContents(e.sender) || BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
+    if (!win) return false
+    win.setAlwaysOnTop(!!flag)
+    return win.isAlwaysOnTop()
+  })
+  // 自绘标题栏的窗口控制（frame:false 后由渲染层提供按钮）
+  handle('win:minimize', () => BrowserWindow.getFocusedWindow()?.minimize())
+  handle('win:toggleMaximize', () => {
+    const w = BrowserWindow.getFocusedWindow()
+    if (!w) return false
+    if (w.isMaximized()) w.unmaximize(); else w.maximize()
+    return w.isMaximized()
+  })
+  handle('win:isMaximized', () => BrowserWindow.getFocusedWindow()?.isMaximized() ?? false)
+  handle('win:close', () => BrowserWindow.getFocusedWindow()?.close())
+}
+
+/**
+ * 渲染层静态资源协议：把 `gewudb://app/<路径>` 映射到 out/renderer 下的文件。
+ * 与原先的回环 HTTP 服务器等价（同样只服务打包产物、同样防目录穿越），
+ * 唯一区别是 origin 固定，localStorage 能跨启动保留。
+ */
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf'
+}
+
+function registerRendererProtocol(rootDir: string): void {
+  protocol.handle(RENDERER_SCHEME, async req => {
+    try {
+      const pathname = decodeURIComponent(new URL(req.url).pathname)
+      const rel = pathname.replace(/^\/+/, '') || 'index.html'
+      // 防目录穿越：用相对路径判断，避免 root-evil 前缀绕过
+      const full = join(rootDir, rel)
+      const relCheck = relative(resolvePath(rootDir), resolvePath(full))
+      if (relCheck === '..' || relCheck.startsWith('..' + sep) || isAbsolute(relCheck)) {
+        return new Response('Forbidden', { status: 403 })
+      }
+      const buf = await readFile(full)
+      return new Response(buf, {
+        status: 200,
+        headers: { 'Content-Type': MIME[extname(full).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache' }
+      })
+    } catch (e) {
+      log.warn('index', e)
+      return new Response('Not Found', { status: 404 })
+    }
+  })
+}
+
+function createWindow(): void {
+  const iconPath = join(__dirname, '../../build/icon.ico')
+  const win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1000,
+    minHeight: 640,
+    frame: false,
+    title: 'GewuDB',
+    icon: existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : undefined,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    },
+    // 直接显示：隐藏窗口等 ready-to-show 时，Windows 下常被当成后台窗口降频，
+    // 实测首屏文字要 6s 才出来（用户看到的就是「点了图标半天没反应」）。
+    // 底色用深灰，先出窗口再出内容也不会闪白。
+    show: true,
+    backgroundColor: '#131416'
+  })
+  // 兜底：万一首帧仍有延迟，确保窗口拿到焦点后立刻重绘
+  win.once('ready-to-show', () => { if (!win.isVisible()) win.show() })
+  mainWindow = win
+
+  // 关闭窗口 → 最小化到托盘；真正退出走托盘菜单或 app.quit()
+  win.on('close', e => {
+    if (isQuitting) return
+    if (store.settings().minimizeToTray) {
+      e.preventDefault()
+      win.hide()
+      notify(bi('GewuDB 已最小化到托盘', 'GewuDB minimized to tray'), bi('双击托盘图标可恢复窗口', 'Double-click the tray icon to restore the window'))
+      return
+    }
+    // 没开托盘常驻：关窗即退出，同样先让渲染层问一遍未保存的查询
+    if (quitConfirmed) return
+    e.preventDefault()
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+    if (!quitAsked) { quitAsked = true; win.webContents.send('app:about-to-quit') }
+  })
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    // 走自定义协议而不是 file://（ES module 限制）或随机端口（origin 会变，D-20）
+    win.loadURL(`${RENDERER_ORIGIN}/index.html`).catch(e => {
+      log.error('index', e)
+      void dialog.showMessageBox({ type: 'error', message: bi('渲染层加载失败', 'Failed to load renderer'), detail: String(e) })
+    })
+  }
+}
+
+/** 系统托盘：显示窗口 / 退出 */
+function createTray(): void {
+  if (tray) return
+  try {
+    const icon = nativeImage.createFromDataURL(`data:image/png;base64,${TRAY_ICON_B64}`)
+    tray = new Tray(icon)
+    tray.setToolTip('GewuDB')
+    const show = () => { if (mainWindow) { mainWindow.show(); mainWindow.focus() } }
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '显示窗口', click: show },
+      { type: 'separator' },
+      { label: '退出', click: () => { isQuitting = true; app.quit() } }
+    ]))
+    tray.on('click', () => { if (mainWindow?.isVisible()) mainWindow.hide(); else show() })
+    tray.on('double-click', show)
+  } catch (e) { log.warn('index', e); /* 无托盘环境（部分 Linux 桌面）时忽略 */ }
+}
+
+/**
+ * 单实例：参考 Navicat —— 同一时间只允许一个应用实例。
+ * 再次双击图标时不再开新窗口，而是还原并聚焦已有窗口。
+ *
+ * 例外：由「应用并重启」自己 spawn 出来的实例带 --relaunch，它启动时旧进程还握着锁
+ * （旧进程要等新窗口起来才 exit），照常检查只会立刻自杀，所以直接放行。
+ */
+const isRelaunchRun = process.argv.includes('--relaunch')
+const singleLock = isRelaunchRun ? true : app.requestSingleInstanceLock()
+
+// 主进程里逃逸出来的异常至少要在 app.log 里留痕
+process.on('uncaughtException', err => { log.error('uncaughtException', err) })
+process.on('unhandledRejection', reason => { log.error('unhandledRejection', reason) })
+
+if (!singleLock) {
+  // 已有实例在运行：立即退出，不再创建窗口
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    if (!mainWindow.isVisible()) mainWindow.show()
+    mainWindow.focus()
+  })
+
+  // 存储布局：建好 config/logs/backups/sql/temp。
+  // 必须早于 store / log 的第一次读写（它们按这套布局取路径）
+  ensureStorage()
+
+  app.whenReady().then(() => {
+    // 隐藏 Electron 原生菜单（File/Edit/View/Window/Help），只保留应用内自绘菜单
+    Menu.setApplicationMenu(null)
+    // 协议处理器要在创建窗口之前就绪，否则首次加载会 404
+    registerRendererProtocol(join(__dirname, '../renderer'))
+    registerIpc()
+    createWindow()
+    createTray()
+    app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
+  })
+}
+
+app.on('before-quit', e => {
+  if (quitConfirmed) { isQuitting = true; return }
+  // 窗口已经没了（渲染层无从询问）→ 不拦，否则应用永远退不掉
+  const win = mainWindow
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) { isQuitting = true; return }
+  e.preventDefault()
+  if (quitAsked) return
+  quitAsked = true
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+  win.webContents.send('app:about-to-quit')
+})
+
+app.on('window-all-closed', () => {
+  // 开启托盘常驻时不退出应用（窗口只是隐藏）
+  if (store.settings().minimizeToTray && !isQuitting) return
+  for (const a of adapters.values()) void a.close()
+  adapters.clear()
+  for (const a of sessionAdapters.values()) void a.close()
+  sessionAdapters.clear()
+  for (const t of tunnels.values()) t.close()
+  tunnels.clear()
+  if (process.platform !== 'darwin') app.quit()
+})

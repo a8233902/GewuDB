@@ -1,0 +1,1858 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { Icon, DbTypeIcon, DbCylIcon, dbLabel } from './Icon'
+import { useStore, metaKey } from '../store/useStore'
+import { useI18n } from '../i18n'
+import { ConnectionDialog } from './ConnectionDialog'
+import { TableDesigner } from './TableDesigner'
+import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { InputDialog } from './InputDialog'
+import { DatabaseEditDialog } from './DatabaseEditDialog'
+import { NewDatabaseDialog } from './NewDatabaseDialog'
+import { DumpProgressDialog } from './DumpProgressDialog'
+import type { JobProgress } from '@shared/types'
+import { getFocusArea, setFocusArea } from '../utils/uiFocus'
+import { TextViewDialog } from './TextViewDialog'
+import { ConnectionExportDialog } from './ConnectionExportDialog'
+import type { DbObject, ConnectionConfig, BackupFile, SavedQuery } from '@shared/types'
+import type { WizardKind } from './JobWizard'
+import { parseNavicatNcx, parseGewudbExport, serializeConnections } from '../connectionTransfer'
+import { confirmOk } from './ConfirmDialog'
+import { getBackupClipboard, setBackupClipboard, onBackupClipboardChange } from '../backupClipboard'
+import { copyToClipboard } from '../utils/clipboard'
+
+type TreeNode = { key: string; kind: string; label: string; connId: string; db: string; obj?: DbObject; children?: TreeNode[]; color?: string }
+
+type CtxTarget =
+  | { type: 'connection'; connId: string }
+  | { type: 'database'; connId: string; db: string }
+  | { type: 'category'; connId: string; db: string; category: string }
+  | { type: 'backup'; connId: string; db: string; name: string; path: string }
+  | { type: 'query'; connId: string; db: string; q: SavedQuery }
+  | { type: 'qgroup'; connId: string; db: string; group: string }
+  | { type: 'object'; connId: string; db: string; obj: DbObject }
+
+/**
+ * Navicat 对象分类（实测 MySQL：表 / 视图 / 函数 / 查询 / 备份）。
+ * 「函数」同时包含函数与存储过程（Navicat 的「过程或函数」是一个列表）。
+ * 「查询」是已保存的查询对象（保存在应用数据目录，对齐 Navicat 的 <连接>/<库>/<查询>.sql）。
+ * 分类清单按连接类型固定，保证不同连接看到的菜单栏一致。
+ */
+const CAT_LIB: Record<string, { kind: string; label: string; icon: string; color: string }> = {
+  table: { kind: 'table', label: '表', icon: 'table', color: 'var(--fg-2)' },
+  collection: { kind: 'collection', label: '集合', icon: 'collection', color: 'var(--fg-2)' },
+  key: { kind: 'key', label: '键', icon: 'key', color: 'var(--fg-2)' },
+  view: { kind: 'view', label: '视图', icon: 'view', color: 'var(--accent)' },
+  function: { kind: 'function', label: '函数', icon: 'function', color: '#e05252' },
+  event: { kind: 'event', label: '事件', icon: 'clock', color: '#c98a2b' },
+  query: { kind: 'query', label: '查询', icon: 'funnel', color: '#3d8ee0' },
+  backup: { kind: 'backup', label: '备份', icon: 'backup', color: 'var(--fg-3)' },
+}
+/**
+ * 树里的分类名英文用复数（Navicat：Tables / Views / Queries…），中文仍是「表 / 视图 …」。
+ * 分类名词本身在词条里是单数（供「新建 Table」「Design Table」等按钮拼接），这里单独取复数词条。
+ */
+const CAT_PLURAL: Record<string, string> = {
+  table: '表列表',
+  collection: '集合列表',
+  key: '键列表',
+  view: '视图列表',
+  function: '函数列表',
+  event: '事件列表',
+  query: '查询列表',
+  backup: '备份列表'
+}
+/** 关系型数据库：表 / 视图 / 函数 / [事件] / 查询 / 备份 */
+const REL_CATS = ['table', 'view', 'function', 'query', 'backup']
+/** MySQL / MariaDB 独有「事件」（定时任务），与 Navicat 同位置：函数之后、查询之前 */
+const MYSQL_CATS = ['table', 'view', 'function', 'event', 'query', 'backup']
+/** MongoDB：集合 / 视图 / 备份 */
+const MONGO_CATS = ['collection', 'view', 'backup']
+/** Redis：键 / 备份 */
+const REDIS_CATS = ['key', 'backup']
+const catsForType = (type?: string) =>
+  (type === 'mongodb' ? MONGO_CATS
+    : type === 'redis' ? REDIS_CATS
+    : (type === 'mysql' || type === 'mariadb') ? MYSQL_CATS
+    : REL_CATS).map(k => CAT_LIB[k])
+/** 「函数」分类要同时取回函数与存储过程 */
+const kindsOfCat = (kind: string): string[] => (kind === 'function' ? ['function', 'procedure'] : [kind])
+/** 这些分类只在树里选中 / 展开，不在主区域打开列表窗格 */
+const NO_PANE_CATS = new Set(['view', 'function', 'event', 'query', 'backup'])
+const catLabel = (kind: string): string => CAT_LIB[kind]?.label || kind
+/** 树层级缩进（Navicat：整行高亮，所以缩进放在行内 padding，背景才能铺满整行） */
+// 每下一级 = 18px（与 15px 品牌图标 / 16px 小三角的视觉节奏对齐，参考 DBX 树）
+const IND = { conn: 8, db: 24, cat: 43, leaf: 69 }
+/** 备份文件名去掉扩展名（Navicat 列表里只显示名字） */
+const bkBase = (n: string) => n.replace(/\.(nb3|sql|json)$/i, '')
+
+export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRestoreFile, onBeforeDisconnect }: { onWizard?: (kind: WizardKind, init?: { conn?: string; db?: string; table?: string }) => void; onMonitor?: (conn: string, tab?: 'status' | 'users') => void; onOpenBackup?: (connId: string, db: string, file?: string) => void; onNewBackup?: (connId: string, db: string) => void; onRestoreFile?: (connId: string, db: string, file: string) => void; /** 断开前处理该连接下的标签页（有未保存查询时先问），返回 false 表示用户取消 */ onBeforeDisconnect?: (connId: string) => Promise<boolean> }) {
+  const { connections, connectedIds, expanded, tree, tabs, toggleExpanded, setTree, clearTree, addTab, setInfo, toast, connectionDialog, setConnectionDialog, treeRefreshToken, setConnectedIds, setConnections, openedDbs, toggleDbOpen: toggleDbOpenStore, clearOpenedDbs, setActiveTab, setSidebar, collapseAllNodes, setTreeSel, setObjectSel } = useStore()
+  const { t, m, lang } = useI18n()
+  /** 分类显示名：中文「表」，英文「Tables」 */
+  const catName = (kind: string) =>
+    lang === 'en' ? t(CAT_PLURAL[kind] || kind) : (CAT_LIB[kind]?.label || kind)
+  const [search, setSearch] = useState('')
+  /** 读取库列表失败的连接（key = connId）：Navicat 式的「已连接但列不出来」要说明原因，不能只显示空 */
+  const [dbErr, setDbErr] = useState<Record<string, string>>({})
+  /** 首次进入时库列表还在路上，别急着说「没有可访问的数据库」 */
+  const [treeLoading, setTreeLoading] = useState(true)
+  const dbErrNotified = useRef<Set<string>>(new Set())
+  /** 导入/导出 下拉菜单的锚点（对齐 DBX 侧栏顶部的那一枚下拉） */
+  const [transferMenu, setTransferMenu] = useState<{ x: number; y: number } | null>(null)
+  /** 导出连接：先弹连接勾选（对齐 DBX 的两步式导出） */
+  const [exportPick, setExportPick] = useState<ConnectionConfig[] | null>(null)
+  // Navicat 实测：整棵树同一时刻只有一个高亮行（选中的节点），展开与否不参与高亮。
+  // 用单一 key 记录当前选中项：conn:: / db:: / cat:: / obj:: / bak::
+  const [selKey, setSelKey] = useState('')
+  const [selName, setSelName] = useState('')
+  // 选中节点时同时回写全局 store：点「新建查询」要能带出这个连接 / 数据库（Navicat 行为）
+  const select = (key: string, name: string) => {
+    setSelKey(key); setSelName(name)
+    const [kind, connId, db] = key.split('::')
+    if (!connId) return
+    setTreeSel({ connId, db: kind === 'conn' ? '' : (db || '') })
+  }
+  const [ctx, setCtx] = useState<{ x: number; y: number; target: CtxTarget } | null>(null)
+  /**
+   * 对象剪贴板：Navicat 里选中表按 Ctrl+C，再到数据库节点按 Ctrl+V 就能粘出一张新表
+   * （结构 + 数据，弹窗问新表名）。这里只记连通信息，动作在 pasteClipboard 里做。
+   */
+  const objClip = useRef<{ connId: string; db: string; kind: string; name: string } | null>(null)
+  const pasteClipRef = useRef<() => void>(() => {})
+  /** 从树节点 key 里取对象信息：obj::connId::db::kind::name */
+  const selObjOf = (key: string) => {
+    const p = key.split('::')
+    if (p[0] !== 'obj' || p.length < 5) return null
+    return { connId: p[1], db: p[2], kind: p[3], name: p.slice(4).join('::') }
+  }
+  /** 从树节点 key 里取「所在连接 / 数据库」，用于判断粘贴目标 */
+  const selDbOf = (key: string): { connId: string; db: string } | null => {
+    const p = key.split('::')
+    if (p[0] === 'conn') return { connId: p[1], db: '' }
+    if (p.length < 3 || !p[1]) return null
+    return { connId: p[1], db: p[2] || '' }
+  }
+  const [designer, setDesigner] = useState<{ connId: string; db: string; table?: string } | null>(null)
+  // 「备份」分类按需加载：点开小三角时才读盘，空库自然就没有小三角
+  const [bkList, setBkList] = useState<Record<string, BackupFile[] | 'loading'>>({})
+  // 树里备份文件的内联重命名（与备份面板一致：回车提交、Esc 取消）
+  const [bkRename, setBkRename] = useState<{ key: string; connId: string; db: string; name: string; value: string } | null>(null)
+  // 备份剪贴板（与备份窗口共享）：决定「粘贴」菜单是否可用
+  const [bkClip, setBkClip] = useState(getBackupClipboard())
+  useEffect(() => onBackupClipboardChange(setBkClip), [])
+  // 「查询」分类的已保存查询（按 连接::库 缓存，保存后由 refreshTree 触发重载）
+  const [qryList, setQryList] = useState<Record<string, SavedQuery[] | 'loading'>>({})
+  // 查询分组（Navicat「新建组」）：与查询一起按 连接::库 缓存
+  const [qryGroups, setQryGroups] = useState<Record<string, string[]>>({})
+  // 树里组名的内联重命名（新建组后直接进入编辑，默认名 New Group）
+  const [grpRename, setGrpRename] = useState<{ key: string; connId: string; db: string; from: string; value: string } | null>(null)
+  // 树里查询名的内联重命名（对齐 Navicat「重命名」：就地编辑）
+  const [qRename, setQRename] = useState<{ key: string; id: string; value: string } | null>(null)
+  /** 最新查询缓存的镜像：refreshTree 时据此重载已展开的「查询」分类 */
+  const qryListRef = useRef(qryList)
+  qryListRef.current = qryList
+  // 分类按需加载标记（Navicat：分类行一直有小三角，点开才去读，读完确实没有对象才消失）
+  const [catLoaded, setCatLoaded] = useState<Record<string, boolean>>({})
+  // 异步加载中的行（连接 / 分类）：把小三角换成转圈，避免「点了没反应」的错觉
+  const [busy, setBusy] = useState<Record<string, boolean>>({})
+  const withBusy = async <T,>(key: string, fn: () => Promise<T>): Promise<T> => {
+    setBusy(m => ({ ...m, [key]: true }))
+    try { return await fn() } finally {
+      setBusy(m => { if (!m[key]) return m; const n = { ...m }; delete n[key]; return n })
+    }
+  }
+  // 已拉取过对象的库（空库也要记住，避免每次点小三角都重新查一遍）
+  const fetchedRef = useRef<Set<string>>(new Set())
+
+  // 对象列表窗格（ObjectListPanel）里的「设计 / 新建」按钮把请求派发到这里，
+  // 由侧栏统一承载表设计器，避免两处各写一份。
+  useEffect(() => {
+    const h = (ev: Event) => {
+      const d = (ev as CustomEvent).detail || {}
+      if (!d.connId || !d.db) return
+      setDesigner({ connId: d.connId, db: d.db, table: d.table || undefined })
+    }
+    window.addEventListener('gewudb:open-designer', h)
+    return () => window.removeEventListener('gewudb:open-designer', h)
+  }, [])
+  // 替代 Electron 不支持的 window.prompt：受控输入弹窗 + Promise
+  const [inputDlg, setInputDlg] = useState<{
+    title: string; message?: string; value: string; placeholder?: string; resolve: (v: string | null) => void
+  } | null>(null)
+  const askInput = (title: string, value = '', message?: string, placeholder?: string): Promise<string | null> =>
+    new Promise(resolve => setInputDlg({ title, message, value, placeholder, resolve }))
+  // 编辑数据库（Navicat 风格属性页）/ 新建数据库（可指定字符集与排序规则）
+  const [dbEdit, setDbEdit] = useState<{ connId: string; db: string } | null>(null)
+  const [newDbDlg, setNewDbDlg] = useState<string | null>(null)
+  // 转储进度（Navicat 风格轻量进度窗，不走数据传输引擎的暂停/停止窗口）
+  const [dumpInfo, setDumpInfo] = useState<{ name: string; db: string; target: string } | null>(null)
+  const [dumpProgress, setDumpProgress] = useState<JobProgress | null>(null)
+  // openedDbs 已提升到全局 store（会话级持久化，刷新不丢失）
+
+  /**
+   * Ctrl+C 复制文本：对象节点给出带库名的限定名（粘到查询窗口不用先 USE 库），
+   * 连接/库节点复制自身名称。Navicat 的「复制」右键只给裸名，这里刻意分开。
+   */
+  /**
+   * 树里 Ctrl+C 写进剪贴板的文本：一律是**裸对象名**（Navicat 的「复制名称」不带库前缀，
+   * 粘到 SQL 里补库名更麻烦）。带库名的限定名只在「粘贴表」这条内部链路（objClip）里用。
+   */
+  const copyTextOf = (_key: string, name: string): string => name
+
+  // Navicat：树里选中表 Ctrl+C → 选中数据库 Ctrl+V 粘出一张新表（结构 + 数据）
+  // 连接/库/分类节点 Ctrl+C 仍是「复制限定名」；编辑器/输入框内一律不拦截，不影响正常文本操作
+  useEffect(() => {
+    const editable = (el: EventTarget | null) => {
+      const node = el as HTMLElement | null
+      return !!node && typeof node.closest === 'function' &&
+        !!node.closest('input,textarea,.cm-editor,[contenteditable="true"]')
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return
+      const k = e.key.toLowerCase()
+      if (k !== 'c' && k !== 'v') return
+      if (editable(e.target)) return
+      // 只有「最后一次点在对象树里」才归树：粘表本来就要先在树里选库；其余情况（尤其是
+      // 在数据网格里 C/V）一律让给网格，否则「复制一格数据 → ctrl+v」会弹「复制表为」
+      if (getFocusArea() !== 'tree') return
+
+      if (k === 'c') {
+        if (!selName || window.getSelection()?.toString()) return
+        e.preventDefault()
+        const obj = selObjOf(selKey)
+        const copyable = !!obj && (obj.kind === 'table' || obj.kind === 'collection')
+        objClip.current = copyable ? { ...obj!, name: selName } : null
+        void copyToClipboard(copyTextOf(selKey, selName), copyable
+          ? t('已复制 {name}，可在数据库上按 Ctrl+V 粘贴', { name: selName })
+          : t('已复制到剪贴板'))
+        return
+      }
+
+      // —— Ctrl+V：有对象剪贴板时粘到当前选中的数据库 ——
+      if (!objClip.current) return
+      e.preventDefault()
+      pasteClipRef.current()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selKey, selName])
+
+  /** 断开/删除连接时把该连接的「已拉取」「分类已加载」标记一起清掉，重连后小三角能正常出现 */
+  const forgetConn = (connId: string) => {
+    for (const k of [...fetchedRef.current]) if (k.startsWith(`${connId}::`)) fetchedRef.current.delete(k)
+    setCatLoaded(m => {
+      const next = { ...m }
+      for (const k of Object.keys(next)) if (k.startsWith(`${connId}::`)) delete next[k]
+      return next
+    })
+    setQryList(m => {
+      const next = { ...m }
+      for (const k of Object.keys(next)) if (k.startsWith(`${connId}::`)) delete next[k]
+      return next
+    })
+    setQryGroups(m => {
+      const next = { ...m }
+      for (const k of Object.keys(next)) if (k.startsWith(`${connId}::`)) delete next[k]
+      return next
+    })
+  }
+
+  const refresh = async () => {
+    const ids = await window.api.connections.list().then(l => { setConnections(l); return l })
+    let connected = await window.api.connections.connectedIds()
+    setConnectedIds(connected)
+    setTreeLoading(true)
+    // 清理已失效连接的打开库状态与树缓存（外部断开/连接被删除时）
+    const connSet = new Set(ids.map(c => c.id))
+    for (const key of useStore.getState().openedDbs) {
+      const cid = key.split('::')[0]
+      if (!connected.includes(cid) || !connSet.has(cid)) clearOpenedDbs(cid)
+    }
+    for (const c of ids) {
+      if (connected.includes(c.id)) {
+        try {
+          setTree(metaKey(c.id, ''), (await window.api.meta.databases(c.id)).map((name: string) => ({ kind: 'database', name, container: '' })))
+          setDbErr(prev => { if (!(c.id in prev)) return prev; const next = { ...prev }; delete next[c.id]; return next })
+        } catch (e: any) {
+          const msg = m(errMsg(e))
+          // 连接已经死了（服务端断开 / 网络掉线）：标成未连接，否则会一直显示「已连接」却看不到库
+          if (/connection|lost|closed|protocol|socket|econnreset|econnrefused|aborted/i.test(msg)) {
+            await window.api.connections.disconnect(c.id).catch(() => {})
+            clearTree(c.id)
+            forgetConn(c.id)
+            connected = connected.filter(x => x !== c.id)
+            setConnectedIds(connected)
+            setDbErr(prev => ({ ...prev, [c.id]: msg }))
+            if (!dbErrNotified.current.has(c.id)) {
+              dbErrNotified.current.add(c.id)
+              toast(t('连接已断开：{msg}', { msg }), 'err')
+            }
+          } else {
+            // 权限 / 超时之类的错误：连接还在，只是读不到库列表
+            setDbErr(prev => ({ ...prev, [c.id]: msg }))
+          }
+        }
+      } else {
+        clearTree(c.id) // 未连接：清掉旧库列表，避免显示残留
+        forgetConn(c.id)
+      }
+    }
+    setTreeLoading(false)
+    // 刷新时只重读「已经展开过分类」的库：既能让表/视图列表保持最新，
+    // 又不会把没展开的分类对象提前拉回来（那样小三角会提前消失）
+    for (const key of useStore.getState().openedDbs) {
+      const cid = key.split('::')[0]
+      const db = key.split('::').slice(1).join('::')
+      if (!db || !connected.includes(cid)) continue
+      const st = useStore.getState()
+      if ([...st.expanded].some(k => k.startsWith(`cat::${cid}::${db}::`))) await refreshDb(cid, db, true)
+    }
+    // 对象列表改为「点分类小三角才加载」，会话恢复时不再预拉，避免分类小三角提前消失
+  }
+
+  useEffect(() => {
+    void refresh()
+    // 保存查询后会 refreshTree：把已经读过的「查询」分类重读一遍，树上立刻能看到新查询
+    for (const key of Object.keys(qryListRef.current)) {
+      const [cid, ...rest] = key.split('::')
+      if (cid && rest.length) void loadQueries(cid, rest.join('::'))
+    }
+    // qryList 走 ref，避免把它放进依赖后每次加载都触发整棵树刷新
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [treeRefreshToken])
+
+  /**
+   * 新建查询会在侧栏刷新之后才把连接连上（QueryEditor 里 ensureConnected）。
+   * 监听 connectedIds 的新增项，补拉一次库列表，避免该连接显示「（没有可访问的数据库）」。
+   */
+  const prevConnectedRef = useRef<string[]>([])
+  useEffect(() => {
+    const added = connectedIds.filter(id => !prevConnectedRef.current.includes(id))
+    prevConnectedRef.current = connectedIds
+    if (!added.length) return
+    void (async () => {
+      for (const id of added) {
+        if (useStore.getState().tree[`${id}::`]?.length) continue
+        try {
+          const list = await window.api.meta.databases(id)
+          setTree(metaKey(id, ''), list.map((name: string) => ({ kind: 'database', name, container: '' })))
+        } catch { /* 连接可能已失效，忽略 */ }
+      }
+    })()
+  }, [connectedIds, setTree])
+
+  /** 导入连接：菜单里分成 Navicat .ncx 与 GewuDB .json 两个入口（对齐 DBX 的来源列表） */
+  const importConnections = async (source: 'navicat' | 'gewudb' = 'gewudb') => {
+    setTransferMenu(null)
+    try {
+      const path = await window.api.file.openPath(
+        source === 'navicat'
+          ? [{ name: 'Navicat 连接导出（.ncx）', extensions: ['ncx'] }]
+          : [{ name: 'GewuDB 连接（.json）', extensions: ['json'] }]
+      )
+      if (!path) return
+      const text = await window.api.file.readText(path)
+      if (!text) { toast(t('读取文件失败'), 'err'); return }
+      const r = source === 'navicat' ? await parseNavicatNcx(text) : parseGewudbExport(text)
+      if (!r.connections.length) { toast(t('文件里没有可导入的连接'), 'err'); return }
+      const exist = await window.api.connections.list()
+      const key = (c: { name: string; host: string; port: number }) => `${c.name}\u0000${c.host}\u0000${c.port}`
+      const known = new Set(exist.map(key))
+      let added = 0, dup = 0
+      for (const c of r.connections) {
+        if (known.has(key(c))) { dup++; continue }
+        await window.api.connections.save(c)
+        known.add(key(c))
+        added++
+      }
+      await refresh()
+      const parts = [t('已导入 {n} 个连接', { n: added })]
+      if (dup) parts.push(t('跳过 {n} 个重复', { n: dup }))
+      if (r.skipped) parts.push(t('跳过 {n} 个不支持的类型', { n: r.skipped }))
+      toast(parts.join(t('，')), added ? 'ok' : 'info')
+    } catch (e: any) {
+      toast(m(e?.message) || t('导入失败'), 'err')
+    }
+  }
+
+  /** 导出连接（第一步）：先让用户勾选要导出的连接 */
+  const exportConnections = async () => {
+    setTransferMenu(null)
+    try {
+      const list = await window.api.connections.list()
+      if (!list.length) { toast(t('还没有可导出的连接'), 'err'); return }
+      setExportPick(list)
+    } catch (e: any) {
+      toast(m(e?.message) || t('导出失败'), 'err')
+    }
+  }
+
+  /** 导出连接（第二步）：按勾选结果写文件（GewuDB 自有 JSON 格式，含密码） */
+  const doExportConnections = async (ids: string[]) => {
+    const all = exportPick || []
+    const picked = all.filter(c => ids.includes(c.id))
+    setExportPick(null)
+    if (!picked.length) return
+    try {
+      const d = new Date()
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+      const path = await window.api.file.savePath(`gewudb-connections-${stamp}.json`, [{ name: t('GewuDB 连接'), extensions: ['json'] }])
+      if (!path) return
+      // 列表里只有掩码，导出瞬间向主进程取真实凭证
+      const full = await window.api.connections.secrets(picked.map(c => c.id))
+      const r = await window.api.file.writeText(path, serializeConnections(full.length ? full : picked))
+      if (!r.ok) { toast(r.message, 'err'); return }
+      toast(t('已导出 {n} 个连接（含密码，请妥善保管）', { n: picked.length }), 'ok')
+    } catch (e: any) {
+      toast(m(e?.message) || t('导出失败'), 'err')
+    }
+  }
+
+  const connect = async (id: string) => {
+    const r = await withBusy(`conn::${id}`, () => window.api.connections.connect(id))
+    if (!r.ok) { toast(t('连接失败：{msg}', { msg: m(r.message) }), 'err'); return }
+    toast(t('已连接'), 'ok')
+    // 连接成功后自动展开该连接，直接显示数据库列表
+    useStore.setState(s => ({ expanded: new Set(s.expanded).add(`conn::${id}`) }))
+    await refresh()
+  }
+
+  /** 读取库列表失败后点一下就重试（Navicat 里重新双击连接即可，这里省一步） */
+  const retryDbs = async (id: string) => {
+    try {
+      const list = await window.api.meta.databases(id)
+      setTree(metaKey(id, ''), list.map((name: string) => ({ kind: 'database', name, container: '' })))
+      setDbErr(prev => { const next = { ...prev }; delete next[id]; return next })
+      dbErrNotified.current.delete(id)
+      useStore.setState(s => ({ expanded: new Set(s.expanded).add(`conn::${id}`) }))
+    } catch (e: any) {
+      const msg = m(errMsg(e))
+      setDbErr(prev => ({ ...prev, [id]: msg }))
+      toast(t('读取数据库失败：{msg}', { msg }), 'err')
+    }
+  }
+
+  const disconnect = async (id: string) => {
+    // Navicat：关闭连接时，属于它的查询/表窗口一起关掉；有未保存的查询先问「保存/不保存/取消」
+    if (onBeforeDisconnect && !(await onBeforeDisconnect(id))) return
+    await window.api.connections.disconnect(id)
+    clearOpenedDbs(id)                        // 只清该连接打开的数据库
+    clearTree(id)                             // 清该连接的树缓存
+    forgetConn(id)
+    useStore.setState(s => {
+      const expanded = new Set(s.expanded)
+      for (const k of [...expanded]) if (k.startsWith(`conn::${id}`) || k.startsWith(`${id}::`) || k.startsWith(`db::${id}::`) || k.startsWith(`cat::${id}::`)) expanded.delete(k)
+      return { expanded }
+    })
+    toast(t('未连接'), 'info')
+    await refresh()
+  }
+
+  const toggleConnect = async (id: string) => {
+    // 右键菜单用：真正的连接/断开开关
+    if (useStore.getState().connectedIds.includes(id)) await disconnect(id)
+    else await connect(id)
+  }
+
+  /** Navicat 双击连接的行为：未连接→连接并展开；已连接→仅折叠/展开切换，不关闭连接（关闭走右键菜单） */
+  const dblClickConn = async (id: string) => {
+    if (useStore.getState().connectedIds.includes(id)) {
+      toggleExpanded(`conn::${id}`)
+    } else {
+      await connect(id)
+    }
+  }
+
+  /** Navicat：打开/关闭数据库（打开后图标变绿实心圆柱，并自动展开子分类） */
+  const toggleDbOpen = async (connId: string, db: string) => {
+    const key = `${connId}::${db}`
+    const dbKey = `db::${connId}::${db}`
+    const isOpen = useStore.getState().openedDbs.includes(key)
+    toggleDbOpenStore(key)
+    if (isOpen) {
+      // Navicat：关闭数据库时收起该库下所有子项（表/视图/函数…），并清掉各分类的展开态
+      // 否则 expanded 残留会让表/视图继续显示，小三角也隐藏不正确
+      useStore.setState(s => {
+        const expanded = new Set(s.expanded)
+        expanded.delete(dbKey)
+        for (const k of [...expanded]) if (k.startsWith(`cat::${connId}::${db}::`)) expanded.delete(k)
+        return { expanded }
+      })
+      toast(t('已关闭数据库'), 'info')
+    } else {
+      toast(t('已打开数据库'), 'ok')
+      // Navicat：打开库即展开显示 表/视图/函数 等子分类；对象本身要等点分类小三角才加载
+      useStore.setState(s => ({ expanded: new Set(s.expanded).add(dbKey) }))
+    }
+  }
+
+  /** 补齐某个库的对象缓存（点分类小三角时按需拉取；空库也记标记，避免反复查询） */
+  const ensureDbObjects = async (connId: string, db: string, force = false) => {
+    const k = metaKey(connId, db)
+    if (!force && fetchedRef.current.has(k)) return
+    try {
+      setTree(k, await window.api.meta.objects(connId, db))
+      fetchedRef.current.add(k)
+    } catch { /* 连接失效时忽略 */ }
+  }
+
+  /** Navicat：分类小三角一直显示，点开才去读；读出来确实没有对象，小三角才消失 */
+  const toggleCat = async (connId: string, db: string, category: string, catKey: string) => {
+    const expandedNow = useStore.getState().expanded
+    if (expandedNow.has(catKey)) { toggleExpanded(catKey); return }   // 已展开 → 收起
+    const loadKey = `${connId}::${db}::${category}`
+    if (category === 'backup') {
+      const list = await withBusy(loadKey, () => loadBackups(connId, db))
+      setCatLoaded(m => ({ ...m, [loadKey]: true }))
+      if (!list.length) return      // 空分类：保持收起
+    } else if (category === 'query') {
+      // 查询来自应用自己的存储，不需要连库；空库也能有查询，所以每次都读一次
+      const res = await withBusy(loadKey, () => loadQueries(connId, db))
+      setCatLoaded(m => ({ ...m, [loadKey]: true }))
+      // 只有查询、没有组时，空分类保持收起（有组也要展开，否则看不到空文件夹）
+      if (!res.queries.length && !res.groups.length) return
+    } else {
+      if (!catLoaded[loadKey]) {
+        await withBusy(loadKey, () => ensureDbObjects(connId, db))
+        setCatLoaded(m => ({ ...m, [loadKey]: true }))
+      }
+      const objs = useStore.getState().tree[metaKey(connId, db)] || []
+      if (!objs.some(o => kindsOfCat(category).includes(o.kind))) return
+    }
+    useStore.setState(s => ({ expanded: new Set(s.expanded).add(catKey) }))
+  }
+
+  /** Navicat 双击数据库：未打开→打开（变绿+展开子项）；已打开→确保展开（不会因双击而收起） */
+  const dblClickDb = async (connId: string, db: string, dbKey: string) => {
+    const key = `${connId}::${db}`
+    if (useStore.getState().openedDbs.includes(key)) {
+      // 已打开的库：双击 = 展开 / 收起（对齐文件夹直觉）。
+      // 双击已展开的库要收起，避免只能右键「关闭数据库」。
+      toggleExpanded(dbKey)
+      return
+    }
+    await toggleDbOpen(connId, db) // 未打开：打开数据库（内部会自动展开子项）
+    // Navicat：双击数据库 = 打开它并把主区「对象」窗格切到该库的表列表
+    openCategory(connId, db, 'table', t('表'))
+  }
+
+  /** 单击选中：只加载元数据并刷新信息窗格，不打开标签页 */
+  const selectObject = async (connId: string, db: string, obj: DbObject) => {
+    if (obj.kind !== 'table' && obj.kind !== 'view' && obj.kind !== 'collection' && obj.kind !== 'key') return
+    const id = `${connId}::${db}::${obj.name}`
+    if (!useStore.getState().tableMeta[id]) {
+      try { useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(connId, db, obj.name)) }
+      catch { return }   // 视图/集合可能没有完整元数据，静默失败
+    }
+    // 与对象列表共用选中态：树里选中后切到「表列表」，顶部「设计」按钮直接可用
+    setObjectSel({ connId, db, category: obj.kind, name: obj.name })
+    setInfo(true, { connId, database: db, table: obj.name })
+  }
+
+  const openTable = async (node: TreeNode) => {
+    const id = `${node.connId}::${node.db}::${node.label}`
+    if (!useStore.getState().tableMeta[id]) {
+      try { useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(node.connId, node.db, node.label)) }
+      catch (e: any) { toast(t('读取表结构失败：{msg}', { msg: m(e?.message) }), 'err') }
+    }
+    // 标签名折叠成「表名 · 库名」（Navicat 式长标题会把标签栏塞满，完整信息走 tooltip）
+    const title = `${node.label} · ${node.db}`
+    const existing = useStore.getState().tabs.find(x => x.id === id)
+    if (existing) useStore.getState().updateTab(id, { title })
+    addTab({ id, kind: 'table', title, connId: node.connId, database: node.db, table: node.label })
+    // 双击打开表也同步选中态（此时可能还没打开过「表列表」标签）
+    setObjectSel({ connId: node.connId, db: node.db, category: node.kind, name: node.label })
+    setInfo(true, { connId: node.connId, database: node.db, table: node.label })
+  }
+
+  /** 新建触发器 / 事件：直接给一段可编辑模板，避免让用户从空白开始写 */
+  const newTrigger = (connId: string, db: string, kind: string) => {
+    const n = kind === 'event' ? 'evt_new' : 'trg_new'
+    const sql = kind === 'event'
+      ? `-- 新建事件（MySQL 需 SET GLOBAL event_scheduler = ON）\nCREATE EVENT \`${n}\`\n  ON SCHEDULE EVERY 1 DAY\n  STARTS CURRENT_TIMESTAMP\nDO\nBEGIN\n  -- TODO: 事件体\nEND;`
+      : `-- 新建触发器\nDELIMITER $$\nCREATE TRIGGER \`${n}\`\n  BEFORE INSERT ON \`your_table\`\n  FOR EACH ROW\nBEGIN\n  -- TODO: 触发器逻辑\nEND$$\nDELIMITER ;`
+    addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: `${t(kind === 'event' ? '新建事件' : '新建触发器')}`, connId, database: db, sql })
+  }
+
+  /** 分类标签的中文标题（对齐需求：不再叫「对象」，按分类叫「表列表 / 视图列表…」） */
+  const CAT_LIST_TITLE: Record<string, string> = {
+    table: '表列表', view: '视图列表', collection: '集合列表', key: '键列表',
+    function: '函数列表', procedure: '存储过程列表', trigger: '触发器列表', event: '事件列表'
+  }
+
+  /** 点分类在主区域打开「表列表」（列表 + 动作按钮 + 计数），双击才开查询/建表 */
+  const openCategory = (connId: string, db: string, category: string, label: string) => {
+    // 全局只有一个列表标签，切换分类/连接只换内容，避免点 表/视图/函数 各开一个标签把标签栏塞满。
+    const id = 'obj'
+    const title = t(CAT_LIST_TITLE[category] || '表列表')
+    if (useStore.getState().tabs.some(x => x.id === id)) {
+      useStore.getState().updateTab(id, { category, title, connId, database: db })
+      useStore.getState().setActiveTab(id)
+      return
+    }
+    addTab({ id, kind: 'objects', title, connId, database: db, category })
+  }
+
+  const openQuery = (connId: string, db: string) => {
+    // 未指定库时回落到该连接已打开的库 / 连接配置里的默认库
+    let database = db
+    if (!database) {
+      const opened = useStore.getState().openedDbs.find(k => k.startsWith(connId + '::'))
+      database = opened ? opened.slice(connId.length + 2) : (useStore.getState().connections.find(c => c.id === connId)?.database || '')
+    }
+    const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
+    const isFile = useStore.getState().connections.find(c => c.id === connId)?.type === 'sqlite'
+    addTab({ id, kind: 'query', title: `${t('查询')}${!isFile && database ? ' · ' + database : ''}`, connId, database, sql: '' })
+  }
+
+  const showStructure = async (connId: string, db: string, table: string) => {
+    const id = `${connId}::${db}::${table}`
+    try {
+      if (!useStore.getState().tableMeta[id]) useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(connId, db, table))
+      setInfo(true, { connId, database: db, table })
+    } catch (e: any) { toast(t('读取表结构失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  const runDdl = async (p: Promise<{ ok: boolean; message: string }>, okText?: string) => {
+    const r = await p
+    if (!r.ok) { toast(t('操作失败：{msg}', { msg: m(r.message) }), 'err'); return false }
+    toast(okText || t('操作成功'), 'ok')
+    await refresh()
+    return true
+  }
+
+  const copyName = async (name: string) => {
+    // 复制失败不再吞掉：copyToClipboard 会在状态栏报「剪贴板被占用」，
+    // 同时把名字原样留在提示里，实在不行还能手抄
+    if (!(await copyToClipboard(name, t('已复制到剪贴板')))) toast(name, 'info')
+  }
+
+  /** Navicat 连接「颜色」：颜色持久化到连接配置，树节点文字按颜色高亮 */
+  const setConnColor = async (c: ConnectionConfig, color: string) => {
+    try {
+      await window.api.connections.save({ ...c, color })
+      await refresh()
+      toast(t('已更改连接颜色'), 'ok')
+    } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  // Navicat 连接颜色子菜单（色值取自 Navicat 实测）
+  const connColorItems = (c: ConnectionConfig): ContextMenuItem[] => {
+    const palette = [
+      { label: t('红'), value: '#fc6360' },
+      { label: t('橙'), value: '#f7a550' },
+      { label: t('黄'), value: '#f3cd56' },
+      { label: t('绿'), value: '#70ca57' },
+      { label: t('蓝'), value: '#51b9f1' },
+      { label: t('紫'), value: '#cf8bdf' },
+    ]
+    const cur = (c.color || '').toLowerCase()
+    const items: ContextMenuItem[] = palette.map(p => ({
+      id: `color-${p.value}`, label: p.label, dot: p.value, checked: cur === p.value,
+      onClick: () => void setConnColor(c, p.value),
+    }))
+    items.push({ kind: 'sep' })
+    items.push({
+      id: 'color-custom', label: t('其它颜色…'), dot: (cur && !palette.some(p => p.value === cur)) ? cur : undefined,
+      checked: !!cur && !palette.some(p => p.value === cur),
+      onClick: () => {
+        // 用原生取色器，贴近 Navicat「其它…」行为
+        const input = document.createElement('input')
+        input.type = 'color'
+        input.value = /^#[0-9a-fA-F]{6}$/.test(cur) ? cur : '#3a7d44'
+        input.style.position = 'fixed'
+        input.style.left = '50%'
+        input.style.top = '50%'
+        input.style.width = '1px'
+        input.style.height = '1px'
+        input.style.opacity = '0'
+        input.style.border = 'none'
+        input.style.padding = '0'
+        document.body.appendChild(input)
+        const cleanup = () => { if (input.parentNode) input.parentNode.removeChild(input) }
+        input.addEventListener('change', () => { const v = input.value; cleanup(); void setConnColor(c, v) }, { once: true })
+        input.addEventListener('blur', cleanup, { once: true })
+        input.click()
+      },
+    })
+    items.push({ kind: 'sep' })
+    items.push({
+      id: 'color-none', label: t('无'), checked: !c.color,
+      onClick: () => void setConnColor(c, ''),
+    })
+    return items
+  }
+
+  // —— Navicat 右键动作 ——
+
+  /** 只读文本窗口（权限 / DDL / 打印预览） */
+  const [textDlg, setTextDlg] = useState<{ title: string; text: string; openFile?: string; openConn?: string; openDb?: string } | null>(null)
+
+  /** 按连接类型给标识符加引号 */
+  const qname = (connId: string, name: string) => {
+    const type = connections.find(c => c.id === connId)?.type
+    if (type === 'mssql') return `[${name.replaceAll(']', ']]')}]`
+    if (type === 'mongodb') return name
+    return '`' + name.replaceAll('`', '``') + '`'
+  }
+
+  /**
+   * 转储 SQL 文件（Navicat「转储 SQL 文件」三种模式）。
+   * Navicat 会先问「保存到哪里」，产出一个能直接打开的 .sql；这里保持一致，
+   * 并把落盘路径、对象数、语句数回显出来，避免用户以为没执行。
+   */
+  const dumpTable = async (connId: string, db: string, table: string, mode: 'all' | 'structure' | 'data', dbLevel = false) => {
+    const modeLabel = { all: t('结构和数据'), structure: t('仅结构'), data: t('仅数据') }[mode]
+    // Navicat：表级存「表名.sql」，库级存「库名.sql」，由用户自己决定是否改名
+    const target = await window.api.file.savePath(`${table || db}.sql`, [
+      { name: t('SQL 文件'), extensions: ['sql'] }
+    ])
+    if (!target) return
+    const label = dbLevel ? db : `${db}.${table}`
+    const name = connections.find(c => c.id === connId)?.name || connId
+    setDumpInfo({ name, db, target })
+    setDumpProgress(null)
+    // 进度事件在 runAndWait 等待期间持续推送，监听它给进度窗；结束后取消。
+    const off = window.api.onJobProgress(p => { if (p.kind === 'backup') setDumpProgress(p) })
+    try {
+      const r = await window.api.backup.create({
+        connId, db, table, filePath: target,
+        structureOnly: mode === 'structure', dataOnly: mode === 'data'
+      })
+      off()
+      setDumpInfo(null); setDumpProgress(null)
+      if (r.done && !r.error) {
+        const rows = (r as any).rows ?? ''
+        setTextDlg({
+          title: t('转储 SQL 文件'),
+          openFile: target, openConn: connId, openDb: db,
+          text: [
+            t('已转储成功'),
+            '',
+            `${t('文件')}：${target}`,
+            `${dbLevel ? t('数据库') : t('表')}：${dbLevel ? db : `${db}.${table}`}`,
+            `${t('范围')}：${modeLabel}${dbLevel ? ` · ${t('整个库')}` : ''}`,
+            rows ? `${t('数据行数')}：${rows}` : ''
+          ].filter(Boolean).join('\n')
+        })
+      } else {
+        setTextDlg({ title: t('转储 SQL 文件'), text: t('转储失败：') + '\n\n' + m(r.error || t('未知错误')) })
+      }
+    } catch (e: any) {
+      off()
+      setDumpInfo(null); setDumpProgress(null)
+      toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err')
+    }
+  }
+
+  /** 在查询编辑器里打开已转储的 .sql（Navicat：转储完成后点「打开」用查询编辑器查看） */
+  const openDumpInEditor = async (file: string, connId: string, db: string) => {
+    try {
+      const sql = await window.api.file.readText(file)
+      if (sql == null) { toast(t('读取文件失败'), 'err'); return }
+      const name = file.split(/[\\/]/).pop() || file
+      addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: name, connId, database: db, sql })
+      setTextDlg(null)
+    } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  /** 运行 SQL 文件（Navicat 表/库右键）：选文件 → 整段执行 → 回显语句数与影响行数 */
+  const runSqlFile = async (connId: string, db: string) => {
+    const file = await window.api.file.openPath([
+      { name: t('SQL 文件'), extensions: ['sql'] },
+      { name: t('所有文件'), extensions: ['*'] }
+    ])
+    if (!file) return
+    const name = file.split(/[\\/]/).pop() || file
+    toast(t('正在运行 {name}…', { name }), 'info')
+    try {
+      const text = await window.api.file.readText(file)
+      if (!text || !text.trim()) { toast(t('文件是空的，没有可执行的 SQL'), 'err'); return }
+      const r = await window.api.query.run(connId, text, db || undefined, `sqlfile-${Date.now()}`)
+      const stmts = r.batches?.length || 1
+      const affected = (r.batches || []).reduce((n, b: any) => n + (b.affectedRows || 0), 0)
+      if (r.error) {
+        setTextDlg({
+          title: t('运行 SQL 文件'),
+          text: [t('文件') + '：' + file, '', t('执行中断：'), '', m(r.error)].join('\n')
+        })
+        return
+      }
+      setTextDlg({
+        title: t('运行 SQL 文件'),
+        text: [
+          t('执行成功'),
+          '',
+          `${t('文件')}：${file}`,
+          `${t('目标数据库')}：${db || '-'}`,
+          `${t('语句数')}：${stmts}`,
+          `${t('影响行数')}：${affected}`
+        ].join('\n')
+      })
+    } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  /** 复制表/集合（结构 + 数据）；targetDb 与源库不同即为跨库粘贴 */
+  const copyTable = async (connId: string, db: string, table: string, targetDb = db) => {
+    const isColl = connections.find(c => c.id === connId)?.type === 'mongodb'
+    const name = await askInput(isColl ? t('复制集合为') : t('复制表为'), `${table}_copy`, t('将复制表结构与数据'))
+    if (!name?.trim()) return
+    const r = await window.api.object.copyTable(connId, db, table, name.trim(), true, targetDb)
+    toast(r.ok ? m(r.message) : t('操作失败：{msg}', { msg: m(r.message) }), r.ok ? 'ok' : 'err')
+    if (r.ok) await refreshDb(connId, targetDb)
+  }
+
+  /** Ctrl+V：把对象剪贴板粘到当前选中的数据库（跨连接交给「数据传输」，不在这里硬做） */
+  const pasteClipboard = async () => {
+    const c = objClip.current
+    if (!c) return
+    const tgt = selDbOf(selKey)
+    if (!tgt || !tgt.db) { toast(t('请先选中要粘贴到的数据库'), 'info'); return }
+    if (tgt.connId !== c.connId) { toast(t('跨连接复制请使用「数据传输」'), 'info'); return }
+    await copyTable(c.connId, c.db, c.name, tgt.db)
+  }
+  pasteClipRef.current = () => { void pasteClipboard() }
+
+  /** 清空表（DELETE 全部记录，与「截断表」区分） */
+  const clearTable = async (connId: string, db: string, table: string) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确认清空表 {name} 的全部记录？', { name: table })) }))) return
+    const type = connections.find(c => c.id === connId)?.type
+    if (type === 'mongodb') {
+      await runDdl(window.api.object.truncateObject(connId, db, 'collection', table), t('已清空数据'))
+      return
+    }
+    const r = await window.api.query.run(connId, `DELETE FROM ${qname(connId, db)}.${qname(connId, table)}`, db)
+    if ((r as any).error) { toast(t('操作失败：{msg}', { msg: m((r as any).error) }), 'err'); return }
+    toast(t('已清空数据'), 'ok')
+    await refreshDb(connId, db)
+  }
+
+  /** 截断表（TRUNCATE，重置自增） */
+  const truncateTable = async (connId: string, db: string, table: string) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确认截断表 {name}？（TRUNCATE，自增值将重置）', { name: table })) }))) return
+    await runDdl(window.api.object.truncateObject(connId, db, 'table', table), t('已截断表'))
+  }
+
+  /** 新建对象（表 → 设计器；其他 → 输入名称） */
+  const newObj = (connId: string, db: string, kind: string) => { void newObject(connId, db, kind) }
+
+  // 右键菜单项构造（逐项对齐 Navicat 16 实测菜单）
+  const buildMenu = (target: CtxTarget): ContextMenuItem[] => {
+    if (target.type === 'connection') {
+      const c = connections.find(x => x.id === target.connId)
+      if (!c) return []
+      const on = connectedIds.includes(c.id)
+      // （按用户要求移除「复制连接名 / 服务器监控 / 用户与角色」）
+      return [
+        { id: 'toggle', label: on ? t('关闭连接') : t('打开连接'), icon: 'server', onClick: () => void toggleConnect(c.id) },
+        { kind: 'sep' },
+        { id: 'edit', label: t('编辑连接'), icon: 'edit', onClick: () => setConnectionDialog({ open: true, cfg: c }) },
+        { id: 'delete', label: t('删除连接'), icon: 'trash', danger: true, onClick: () => void deleteConnection(c.id, c.name) },
+        { kind: 'sep' },
+        { id: 'newDb', label: t('新建数据库'), icon: 'database', onClick: () => void newDatabase(c.id) },
+        { id: 'newQuery', label: t('新建查询'), icon: 'plus', onClick: () => openQuery(c.id, '') },
+        { id: 'find', label: t('在数据库或模式中查找'), icon: 'search', onClick: () => { const el = document.getElementById('tree-search-input') as HTMLInputElement | null; if (el) { el.focus(); el.select() } } },
+        { kind: 'sep' },
+        { id: 'color', label: t('颜色'), icon: 'palette', children: connColorItems(c), onClick: () => {} },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refresh() }
+      ]
+    }
+    if (target.type === 'database') {
+      const { connId, db } = target
+      const isOpen = openedDbs.includes(`${connId}::${db}`)
+      // Navicat 16 实测：数据库节点右键只保留打开/关闭、编辑、新建、删除、转储 SQL 文件、刷新
+      return [
+        { id: 'open', label: isOpen ? t('关闭数据库') : t('打开数据库'), icon: 'database', onClick: () => toggleDbOpen(connId, db) },
+        { kind: 'sep' },
+        { id: 'edit', label: t('编辑数据库'), icon: 'edit', onClick: () => setDbEdit({ connId, db }) },
+        { id: 'newDb', label: t('新建数据库'), icon: 'database', onClick: () => void newDatabase(connId) },
+        { id: 'drop', label: t('删除数据库'), icon: 'trash', danger: true, onClick: () => void dropDatabase(connId, db) },
+        { kind: 'sep' },
+        { id: 'dump', label: t('转储 SQL 文件'), icon: 'save', children: [
+          { id: 'dump.struct', label: t('仅结构'), onClick: () => void dumpTable(connId, db, '', 'structure', true) },
+          { id: 'dump.all', label: t('结构和数据'), onClick: () => void dumpTable(connId, db, '', 'all', true) }
+        ] },
+        { kind: 'sep' },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+      ]
+    }
+    if (target.type === 'category') {
+      const { connId, db, category } = target
+      const findInDb = () => { const el = document.getElementById('tree-search-input') as HTMLInputElement | null; if (el) { el.focus(); el.select() } }
+      if (category === 'table') {
+        // Navicat 实测：新建表 / 导入向导 / 导出向导 / 数据生成 / 运行 SQL 文件 / 在数据库中查找 / 新建组 / 粘贴 / 刷新
+        return [
+          { id: 'new', label: t('新建表'), icon: 'table', onClick: () => newObj(connId, db, 'table') },
+          { kind: 'sep' },
+          { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db }) },
+          { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+          { id: 'datagen', label: t('数据生成…'), icon: 'sparkles', onClick: () => onWizard?.('datagen', { conn: connId, db }) },
+          { kind: 'sep' },
+          { id: 'runSql', label: t('运行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
+          { id: 'find', label: t('在数据库中查找'), icon: 'search', onClick: findInDb },
+          { kind: 'sep' },
+          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
+          { kind: 'sep' },
+          { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+        ]
+      }
+      if (category === 'view') {
+        return [
+          { id: 'new', label: t('新建视图'), icon: 'view', onClick: () => newObj(connId, db, 'view') },
+          { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+          { kind: 'sep' },
+          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
+          { kind: 'sep' },
+          { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+        ]
+      }
+      if (category === 'function' || category === 'procedure') {
+        return [
+          { id: 'new', label: t('新建函数'), icon: 'function', onClick: () => newObj(connId, db, 'function') },
+          { kind: 'sep' },
+          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
+          { kind: 'sep' },
+          { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+        ]
+      }
+      if (category === 'trigger' || category === 'event') {
+        const isTrig = category === 'trigger'
+        return [
+          { id: 'new', label: t(isTrig ? '新建触发器' : '新建事件'), icon: 'plus', onClick: () => newTrigger(connId, db, category) },
+          { kind: 'sep' },
+          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
+          { kind: 'sep' },
+          { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+        ]
+      }
+      if (category === 'query') {
+        // Navicat 实测的查询分类右键：新建查询 ┃ 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… / 打开外部查询… ┃ 刷新
+        return [
+          { id: 'new', label: t('新建查询'), icon: 'query', onClick: () => openQuery(connId, db) },
+          { kind: 'sep' },
+          { id: 'newGroup', label: t('新建组'), icon: 'folder', onClick: () => void newGroup(connId, db) },
+          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
+          { kind: 'sep' },
+          { id: 'openExt', label: t('打开外部查询…'), icon: 'code', onClick: () => toast(t('请用「文件 → 打开外部文件」加载 .sql'), 'info') },
+          // 「查询」分类整体就是一个真实目录：<数据根>/queries/<连接名>/<库名>
+          { id: 'openFolder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.queries.openFolder(connId, db) },
+          { kind: 'sep' },
+          { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => { void loadQueries(connId, db) } }
+        ]
+      }
+      // 备份分类（Navicat 实测）：新建备份 ┃ 还原备份从… / 提取 SQL 从… / 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… ┃ 刷新
+      return [
+        { id: 'newBackup', label: t('新建备份'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
+        { kind: 'sep' },
+        { id: 'restore', label: t('还原备份从…'), icon: 'database', onClick: () => onWizard?.('restore', { conn: connId, db }) },
+        { id: 'extract', label: t('提取 SQL 从…'), icon: 'code', onClick: () => void window.api.backup.extractAny() },
+        { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: !bkClip, onClick: () => void pasteBk(connId, db) },
+        { kind: 'sep' },
+        { id: 'openFolder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.backup.reveal(connId, db) },
+        { kind: 'sep' },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshBkTree(connId, db) }
+      ]
+    }
+
+    // ——— 已保存的查询（Navicat 实测：打开 / 设计查询 / 新建查询 / 删除查询 / 导出向导 / 创建图表 / 管理组 / 复制 / 重命名 / 打开所在的文件夹 / 刷新） ———
+    if (target.type === 'query') {
+      const { connId, db, q } = target
+      const key = `qry::${connId}::${db}::${q.id}`
+      return [
+        { id: 'open', label: t('设计查询'), icon: 'query', onClick: () => openSavedQuery(q) },
+        { kind: 'sep' },
+        { id: 'new', label: t('新建查询'), icon: 'plus', onClick: () => openQuery(connId, db) },
+        { id: 'del', label: t('删除查询'), icon: 'trash', danger: true, onClick: () => void removeQuery(q) },
+        { kind: 'sep' },
+        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+        { kind: 'sep' },
+        { id: 'group', label: t('管理组'), icon: 'folder', children: qGroupMenu(q, connId, db) },
+        { id: 'copy', label: t('复制'), icon: 'copy', onClick: () => void copyQuery(q) },
+        { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => { select(key, q.name); setQRename({ key, id: q.id, value: q.name }) } },
+        { kind: 'sep' },
+        // 查询本身就是磁盘上的一个 .sql 文件，直接定位过去（Navicat「打开所在的文件夹」）
+        { id: 'folder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.queries.reveal(q.id) },
+        { kind: 'sep' },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void loadQueries(connId, db) }
+      ]
+    }
+
+    // ——— 查询组（Navicat 实测：新建组(灰) / 删除组 / 重命名 ┃ 刷新） ———
+    if (target.type === 'qgroup') {
+      const { connId, db, group } = target
+      const key = `qg::${connId}::${db}::${group}`
+      return [
+        { id: 'newGroup', label: t('新建组'), icon: 'plus', onClick: () => void newGroup(connId, db) },
+        { kind: 'sep' },
+        { id: 'delGroup', label: t('删除组'), icon: 'trash', danger: true, onClick: () => void removeGroup(connId, db, group) },
+        { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => { select(key, group); setGrpRename({ key, connId, db, from: group, value: group }) } },
+        { kind: 'sep' },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void loadQueries(connId, db) }
+      ]
+    }
+
+    // ——— 备份文件（Navicat 实测：树里右键备份文件与备份面板行内右键同一套 9 项） ———
+    if (target.type === 'backup') {
+      const { connId, db, name, path } = target
+      return [
+        { id: 'restore', label: t('还原备份'), icon: 'sync', onClick: () => onRestoreFile?.(connId, db, path) },
+        { id: 'new', label: t('新建备份'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
+        { id: 'del', label: t('删除备份'), icon: 'trash', onClick: () => void deleteBk(connId, db, name) },
+        { kind: 'sep' },
+        { id: 'extract', label: t('提取 SQL'), icon: 'code', onClick: () => void extractBk(connId, db, name) },
+        { kind: 'sep' },
+        { id: 'group', label: t('管理组'), icon: 'folder', children: bkGroupMenu() },
+        { id: 'copy', label: t('复制'), icon: 'copy', onClick: () => void copyBk(connId, db, name) },
+        { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => { select(`bak::${connId}::${db}::${name}`, bkBase(name)); setBkRename({ key: `bak::${connId}::${db}::${name}`, connId, db, name, value: bkBase(name) }) } },
+        { kind: 'sep' },
+        { id: 'folder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.backup.reveal(connId, db, name) },
+        { kind: 'sep' },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshBkTree(connId, db, name) }
+      ]
+    }
+
+    // ——— 对象节点 ———
+    const { connId, db, obj } = target
+    const isColl = obj.kind === 'collection'
+    const isTable = obj.kind === 'table'
+    const isView = obj.kind === 'view'
+    const isRoutine = obj.kind === 'function' || obj.kind === 'procedure'
+    const openIt = () => void openTable({ key: '', kind: obj.kind, label: obj.name, connId, db, obj })
+
+    if (obj.kind === 'key') {
+      // Redis 键：只保留查看 / 复制名 / 刷新 / 删除（键内容的增删改用命令窗口）
+      return [
+        { id: 'open', label: t('查看键'), icon: 'key', onClick: openIt },
+        { id: 'copyName', label: t('复制名称'), icon: 'copy', onClick: () => void copyToClipboard(obj.name, t('已复制')) },
+        { kind: 'sep' },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) },
+        { kind: 'sep' },
+        { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => void renameObject(connId, db, obj) },
+        { id: 'drop', label: t('删除键'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) }
+      ]
+    }
+
+    if (isTable) {
+      // 表节点右键：去掉「打开表」，与设计表等入口对齐（打开表仍保留双击 / 对象面板按钮）
+      return [
+        { id: 'design', label: t('设计表'), icon: 'columns', onClick: () => setDesigner({ connId, db, table: obj.name }) },
+        { id: 'newTable', label: t('新建表'), icon: 'plus', onClick: () => setDesigner({ connId, db }) },
+        { kind: 'sep' },
+        { id: 'drop', label: t('删除表'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
+        { id: 'clear', label: t('清空表'), icon: 'warning', danger: true, onClick: () => void clearTable(connId, db, obj.name) },
+        { id: 'truncate', label: t('截断表'), icon: 'warning', danger: true, onClick: () => void truncateTable(connId, db, obj.name) },
+        { kind: 'sep' },
+        { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
+        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+        { id: 'datagen', label: t('数据生成…'), icon: 'sparkles', onClick: () => onWizard?.('datagen', { conn: connId, db, table: obj.name }) },
+        { kind: 'sep' },
+        { id: 'sync', label: t('数据同步…'), icon: 'sync', onClick: () => onWizard?.('sync', { conn: connId, db, table: obj.name }) },
+        { kind: 'sep' },
+        {
+          id: 'dump', label: t('转储 SQL 文件'), icon: 'save', children: [
+            { id: 'dump.struct', label: t('仅结构'), onClick: () => void dumpTable(connId, db, obj.name, 'structure') },
+            { id: 'dump.all', label: t('结构和数据'), onClick: () => void dumpTable(connId, db, obj.name, 'all') }
+          ]
+        },
+        { id: 'runSqlFile', label: t('运行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
+        { id: 'copyName', label: t('复制'), icon: 'copy', onClick: () => void copyName(obj.name) },
+        { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => void renameObject(connId, db, obj) },
+        { kind: 'sep' },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+      ]
+    }
+
+    if (isView) {
+      return [
+        { id: 'open', label: t('打开视图'), icon: 'view', onClick: openIt },
+        { id: 'design', label: t('设计视图'), icon: 'columns', onClick: () => void openDefinition(connId, db, obj) },
+        { id: 'newView', label: t('新建视图'), icon: 'plus', onClick: () => newObj(connId, db, 'view') },
+        { kind: 'sep' },
+        { id: 'drop', label: t('删除视图'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
+        { kind: 'sep' },
+        { id: 'definition', label: t('查看定义'), icon: 'code', onClick: () => void openDefinition(connId, db, obj) },
+        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+        { kind: 'sep' },
+        { id: 'copyName', label: t('复制'), icon: 'copy', onClick: () => void copyName(obj.name) },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+      ]
+    }
+
+    if (obj.kind === 'trigger' || obj.kind === 'event') {
+      const isTrig = obj.kind === 'trigger'
+      return [
+        { id: 'definition', label: t(isTrig ? '查看触发器定义' : '查看事件定义'), icon: 'code', onClick: () => void openDefinition(connId, db, obj) },
+        { id: 'edit', label: t('编辑定义'), icon: 'edit', onClick: () => void openDefinition(connId, db, obj) },
+        { kind: 'sep' },
+        { id: 'newTrig', label: t(isTrig ? '新建触发器' : '新建事件'), icon: 'plus', onClick: () => newTrigger(connId, db, obj.kind) },
+        { id: 'drop', label: t(isTrig ? '删除触发器' : '删除事件'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
+        { kind: 'sep' },
+        { id: 'copyName', label: t('复制名称'), icon: 'copy', onClick: () => void copyName(obj.name) },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+      ]
+    }
+
+    if (isRoutine) {
+      return [
+        { id: 'open', label: t('打开函数'), icon: 'function', onClick: () => void openDefinition(connId, db, obj) },
+        { id: 'design', label: t('设计函数'), icon: 'columns', onClick: () => void openDefinition(connId, db, obj) },
+        { id: 'run', label: t('运行函数'), icon: 'play', onClick: () => openQuery(connId, db) },
+        { id: 'newFunc', label: t('新建函数'), icon: 'plus', onClick: () => newObj(connId, db, 'function') },
+        { kind: 'sep' },
+        { id: 'drop', label: t('删除函数'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
+        { kind: 'sep' },
+        { id: 'copyName', label: t('复制'), icon: 'copy', onClick: () => void copyName(obj.name) },
+        { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+      ]
+    }
+
+    // 集合（MongoDB）
+    return [
+      { id: 'open', label: t('打开集合'), icon: 'collection', onClick: openIt },
+      { id: 'newColl', label: t('新建集合'), icon: 'plus', onClick: () => newObj(connId, db, 'collection') },
+      { kind: 'sep' },
+      { id: 'drop', label: t('删除集合'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
+      { id: 'clear', label: t('清空集合'), icon: 'warning', danger: true, onClick: () => void clearTable(connId, db, obj.name) },
+      { id: 'copyColl', label: t('复制集合'), icon: 'copy', onClick: () => void copyTable(connId, db, obj.name) },
+      { kind: 'sep' },
+      { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+      { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
+      { kind: 'sep' },
+      { id: 'copyName', label: t('复制名称'), icon: 'copy', onClick: () => void copyName(obj.name) },
+      { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => void renameObject(connId, db, obj) },
+      { kind: 'sep' },
+      { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
+    ]
+  }
+
+  // —— DDL 动作 ——
+  const newDatabase = (connId: string) => { setNewDbDlg(connId) }
+  const newObject = async (connId: string, db: string, kind: string) => {
+    // 关系型数据库走可视化表设计器；MongoDB 仍用简单输入
+    if (kind === 'table') { setDesigner({ connId, db }); return }
+    const name = await askInput(t('输入新集合名称'))
+    if (!name?.trim()) return
+    await runDdl(window.api.object.createObject(connId, db, kind, name.trim()), t('已新建对象'))
+  }
+  const dropDatabase = async (connId: string, db: string) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除数据库', { name: db })) }))) return
+    await runDdl(window.api.object.dropDatabase(connId, db), t('已删除数据库'))
+  }
+  const dropObject = async (connId: string, db: string, obj: DbObject) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除对象', { name: obj.name })) }))) return
+    await runDdl(window.api.object.dropObject(connId, db, obj.kind, obj.name), t('已删除对象'))
+  }
+  const renameObject = async (connId: string, db: string, obj: DbObject) => {
+    const name = await askInput(t('输入新名称'), obj.name)
+    if (!name?.trim() || name.trim() === obj.name) return
+    await runDdl(window.api.object.renameObject(connId, db, obj.kind, obj.name, name.trim()), t('已重命名'))
+  }
+  const truncateObject = async (connId: string, db: string, obj: DbObject) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确认清空', { name: obj.name })) }))) return
+    await runDdl(window.api.object.truncateObject(connId, db, obj.kind, obj.name), t('已清空数据'))
+  }
+  const deleteConnection = async (id: string, name: string) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除连接', { name })) }))) return
+    await window.api.connections.remove(id)
+    toast(t('已删除连接'), 'ok')
+    await refresh()
+  }
+  const refreshDb = async (connId: string, db: string, silent = false) => {
+    try {
+      setTree(metaKey(connId, db), await window.api.meta.objects(connId, db))
+      fetchedRef.current.add(metaKey(connId, db))
+      if (!silent) toast(t('已刷新'), 'ok')
+    } catch (e: any) { toast(t('加载对象失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  /** 打开视图 / 存储过程 / 函数的定义，直接落到 SQL 编辑器标签页 */
+  const openDefinition = async (connId: string, db: string, obj: DbObject) => {
+    const r = await window.api.object.definition(connId, db, obj.kind, obj.name)
+    if (!r.ok) { toast(t('操作失败：{msg}', { msg: m(r.message) }), 'err'); return }
+    addTab({
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      kind: 'query',
+      title: `${obj.name} · ${obj.kind}`,
+      connId,
+      database: db,
+      sql: r.ddl || `-- ${t('（未读取到定义）')}`
+    })
+  }
+
+  const openCtx = (e: React.MouseEvent, target: CtxTarget) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setCtx({ x: e.clientX, y: e.clientY, target })
+  }
+
+  /** 备份分类按需读盘（每次展开重读，备份完成后列表即刻更新） */
+  const loadBackups = async (connId: string, db: string): Promise<BackupFile[]> => {
+    const k = `${connId}::${db}`
+    setBkList(s => ({ ...s, [k]: 'loading' }))
+    try {
+      const list = await window.api.backup.list(connId, db)
+      setBkList(s => ({ ...s, [k]: list }))
+      return list
+    } catch {
+      setBkList(s => ({ ...s, [k]: [] }))
+      return []
+    }
+  }
+
+  /** 「查询」分类按需读取（对齐 Navicat：点开分类小三角时才去读该库的查询） */
+  const loadQueries = async (connId: string, db: string): Promise<{ queries: SavedQuery[]; groups: string[] }> => {
+    const k = `${connId}::${db}`
+    setQryList(s => ({ ...s, [k]: 'loading' }))
+    try {
+      const [list, groups] = await Promise.all([
+        window.api.queries.list(connId, db),
+        window.api.queries.groups(connId, db)
+      ])
+      setQryList(s => ({ ...s, [k]: list }))
+      setQryGroups(s => ({ ...s, [k]: groups.map(g => g.name) }))
+      return { queries: list, groups: groups.map(g => g.name) }
+    } catch {
+      setQryList(s => ({ ...s, [k]: [] }))
+      setQryGroups(s => ({ ...s, [k]: [] }))
+      return { queries: [], groups: [] }
+    }
+  }
+
+  /** 展开「查询」分类（新建组后要能看到刚建的文件夹） */
+  const expandQueryCat = (connId: string, db: string) => {
+    const catKey = `cat::${connId}::${db}::query`
+    useStore.setState(s => ({ expanded: new Set(s.expanded).add(catKey) }))
+    setCatLoaded(m => ({ ...m, [`${connId}::${db}::query`]: true }))
+  }
+
+  /** Navicat「新建组」：立即在树里建一个「New Group」并进入就地改名 */
+  const newGroup = async (connId: string, db: string) => {
+    try {
+      const g = await window.api.queries.newGroup(connId, db)
+      await loadQueries(connId, db)
+      expandQueryCat(connId, db)
+      const key = `qg::${connId}::${db}::${g.name}`
+      setGrpRename({ key, connId, db, from: g.name, value: g.name })
+      select(key, g.name)
+    } catch (e: any) { toast(m(e?.message), 'err') }
+  }
+
+  /** 组改名：提交后重读该库（组内查询跟着换组名） */
+  const commitGrpRename = async () => {
+    const r = grpRename
+    if (!r) return
+    setGrpRename(null)
+    const v = r.value.trim()
+    if (!v || v === r.from) return
+    try {
+      await window.api.queries.renameGroup(r.connId, r.db, r.from, v)
+      // 组改名后展开 key 也变了：原本展开的就跟着展开（Navicat 改完名字层级不会收起）
+      const oldKey = `qg::${r.connId}::${r.db}::${r.from}`
+      if (useStore.getState().expanded.has(oldKey)) {
+        useStore.setState(s => {
+          const next = new Set(s.expanded)
+          next.delete(oldKey)
+          next.add(`qg::${r.connId}::${r.db}::${v}`)
+          return { expanded: next }
+        })
+      }
+      await loadQueries(r.connId, r.db)
+      select(`qg::${r.connId}::${r.db}::${v}`, v)
+      toast(t('已重命名'), 'ok')
+    } catch (e: any) { toast(m(e?.message), 'err') }
+  }
+
+  /**
+   * 删除组（对齐 Navicat 实测）：确认框说明「组内查询也会一起永久删除」，
+   * 确认后连同组内查询删除，并关掉这些查询已打开的标签。
+   */
+  const removeGroup = async (connId: string, db: string, name: string) => {
+    const cached = qryList[`${connId}::${db}`]
+    const inside = Array.isArray(cached) ? cached.filter(q => q.group === name) : []
+    const msg = inside.length
+      ? t('确定要删除组「{g}」吗？组内的 {n} 个查询会被一起永久删除。', { g: name, n: inside.length })
+      : t('确定要删除组「{g}」吗？', { g: name })
+    if (!(await confirmOk({ tone: 'warning', message: (msg) }))) return
+    try {
+      const removed = await window.api.queries.removeGroup(connId, db, name, inside.length > 0)
+      const st = useStore.getState()
+      for (const id of removed) {
+        const tab = st.tabs.find(x => x.queryId === id)
+        if (tab) st.closeTab(tab.id)
+      }
+      await loadQueries(connId, db)
+      select(`cat::${connId}::${db}::query`, t('查询'))
+      toast(t('已删除组「{n}」', { n: name }), 'ok')
+    } catch (e: any) { toast(m(e?.message), 'err') }
+  }
+
+  /** 「管理组 → 移动到 / 从组中排除」：group 为空表示排除出组 */
+  const moveToGroup = async (q: SavedQuery, group: string) => {
+    try {
+      const moved = await window.api.queries.moveToGroup(q.id, group || undefined)
+      // 文件换目录后 id 变了，标签里的 queryId 跟着换，否则再次保存会写出一个重复文件
+      repointQueryTab(q.id, moved)
+      await loadQueries(q.connId, q.database)
+      if (group) {
+        useStore.setState(s => ({ expanded: new Set(s.expanded).add(`qg::${q.connId}::${q.database}::${group}`) }))
+        toast(t('已移动到「{n}」', { n: group }), 'ok')
+      } else {
+        toast(t('已从组中排除'), 'ok')
+      }
+      select(`qry::${q.connId}::${q.database}::${moved.id}`, moved.name)
+    } catch (e: any) { toast(m(e?.message), 'err') }
+  }
+
+  /** 打开已保存的查询：标题即查询名（Navicat 不再加「- 查询」后缀） */
+  const openSavedQuery = (q: SavedQuery) => {
+    // 标签用独立的随机 id，绑定关系靠 queryId —— 查询文件改名/换组后 queryId 变了，
+    // 标签 id 不用跟着变（否则要连带改 store 里的 key）
+    const st = useStore.getState()
+    const opened = st.tabs.find(x => x.queryId === q.id)
+    if (opened) { st.setActiveTab(opened.id); return }
+    addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: q.name, connId: q.connId, database: q.database, sql: q.sql, queryId: q.id, savedSql: q.sql })
+  }
+
+  /**
+   * 查询的 .sql 文件被改名/移动后，把打开着的标签里的 queryId 换成新值。
+   * 不换的话保存时会按旧路径找不到文件，从而落成一条重复查询。
+   */
+  const repointQueryTab = (oldId: string, next: SavedQuery) => {
+    const st = useStore.getState()
+    for (const tab of st.tabs) {
+      if (tab.queryId !== oldId) continue
+      st.updateTab(tab.id, { queryId: next.id, title: next.name, savedSql: next.sql, database: next.database })
+    }
+  }
+
+  /** 查询树内重命名：提交后重读该库的查询列表 */
+  const commitQRename = async () => {
+    const r = qRename
+    if (!r) return
+    setQRename(null)
+    const v = r.value.trim()
+    if (!v) return
+    try {
+      const q = await window.api.queries.rename(r.id, v)
+      // 文件改名后 id（相对路径）也变了：把打开着的标签指到新文件，标题同步（Navicat 行为）
+      repointQueryTab(r.id, q)
+      await loadQueries(q.connId, q.database)
+      select(`qry::${q.connId}::${q.database}::${q.id}`, q.name)
+      toast(t('已重命名'), 'ok')
+    } catch (e: any) { toast(m(e?.message), 'err') }
+  }
+
+  /** 删除查询（Navicat「删除查询」）：确认后删除并按当前列表重新选中 */
+  const removeQuery = async (q: SavedQuery) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定要删除查询「{n}」吗？此操作不可撤销。', { n: q.name })) }))) return
+    try {
+      await window.api.queries.remove(q.id)
+      const st = useStore.getState()
+      const tab = st.tabs.find(x => x.queryId === q.id)
+      if (tab) st.closeTab(tab.id)
+      const res = await loadQueries(q.connId, q.database)
+      if (!res.queries.length && !res.groups.length) select(`cat::${q.connId}::${q.database}::query`, t('查询'))
+      toast(t('已删除查询「{n}」', { n: q.name }), 'ok')
+    } catch (e: any) { toast(m(e?.message), 'err') }
+  }
+
+  /** Navicat「复制」：在同一个库下生成「名称 - 副本」 */
+  const copyQuery = async (q: SavedQuery) => {
+    try {
+      const c = await window.api.queries.duplicate(q.id)
+      await loadQueries(c.connId, c.database)
+      select(`qry::${c.connId}::${c.database}::${c.id}`, c.name)
+      toast(t('已复制为「{n}」', { n: c.name }), 'ok')
+    } catch (e: any) { toast(m(e?.message), 'err') }
+  }
+
+  /** 通知备份窗格：树里改了备份（重命名 / 复制 / 删除 / 刷新）后同步刷新，并可指定选中项 */
+  const notifyBackupChanged = (connId: string, db: string, selected?: string) =>
+    window.dispatchEvent(new CustomEvent('gewudb:backup-changed', { detail: { connId, db, select: selected } }))
+
+  /** 备份操作后重读列表，并决定树上选中哪一行（文件还在就选它，否则回到分类行） */
+  const refreshBkTree = async (connId: string, db: string, keepName?: string) => {
+    const list = await loadBackups(connId, db)
+    const still = !!(keepName && list.some(f => f.name === keepName))
+    if (still && keepName) select(`bak::${connId}::${db}::${keepName}`, bkBase(keepName))
+    else select(`cat::${connId}::${db}::backup`, t('备份'))
+    notifyBackupChanged(connId, db, still ? keepName : undefined)
+  }
+
+  // 内联重命名的两个标记：防止「回车提交」后被随后的 blur 再提交一次，或 Esc 取消后 blur 反而提交
+  const bkRenameBusy = useRef(false)
+  const bkRenameCancelled = useRef(false)
+
+  const cancelBkRename = () => { bkRenameCancelled.current = true; setBkRename(null) }
+
+  const commitBkRename = async () => {
+    if (bkRenameCancelled.current) { bkRenameCancelled.current = false; return }
+    if (bkRenameBusy.current) return
+    const r = bkRename
+    if (!r) return
+    bkRenameBusy.current = true
+    setBkRename(null)
+    const next = r.value.trim()
+    try {
+      if (!next || next === bkBase(r.name)) return
+      const name = await window.api.backup.rename(r.connId, r.db, r.name, next)
+      toast(t('已重命名'), 'ok')
+      await refreshBkTree(r.connId, r.db, name)
+    } catch (e: any) {
+      toast(t('重命名失败：{msg}', { msg: m(e?.message) }), 'err')
+    } finally { bkRenameBusy.current = false }
+  }
+
+  /** 树里「删除备份」：确认后删文件，列表跟着少一项 */
+  const deleteBk = async (connId: string, db: string, name: string) => {
+    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除备份', { name: bkBase(name) })) }))) return
+    try {
+      await window.api.backup.delete(connId, db, name)
+      toast(t('已删除备份'), 'ok')
+      await refreshBkTree(connId, db)
+    } catch (e: any) { toast(t('删除失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  /**
+   * 树里「复制备份」：放入备份剪贴板（对齐 Navicat 的复制/粘贴）。
+   * 粘贴时才真正写文件，所以同一份备份可以贴到同库、其他库，甚至另一个连接下的库。
+   */
+  const copyBk = (connId: string, db: string, name: string) => {
+    const c = connections.find(x => x.id === connId)
+    setBackupClipboard({ connId, db, name, connName: c?.name })
+    toast(t('已复制备份，可到其他数据库的备份窗口粘贴'), 'ok')
+  }
+
+  /** 树里「粘贴备份」：把剪贴板里的备份复制到当前库，并选中新文件 */
+  const pasteBk = async (connId: string, db: string) => {
+    const c = getBackupClipboard()
+    if (!c) return
+    try {
+      const nn = await window.api.backup.paste(c.connId, c.db, c.name, connId, db)
+      toast(t('已粘贴备份'), 'ok')
+      await refreshBkTree(connId, db, nn)
+    } catch (e: any) { toast(t('粘贴失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  /** 树里「提取 SQL」：把该备份导出成 .sql */
+  const extractBk = async (connId: string, db: string, name: string) => {
+    try {
+      const r = await window.api.backup.saveExtracted(connId, db, name)
+      if (r.ok) toast(t('已提取 SQL'), 'ok')
+    } catch (e: any) { toast(t('提取失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+
+  /**
+   * 「管理组 ▸」子菜单 —— 按 Navicat 实测：新建组 / 移动到 ▸ 组列表 / 从组中排除（不在组里时灰显）。
+   * 「移动到」里只列真实存在的组，与 Navicat 一致（没有「不在组中」这一项，移出用「从组中排除」）。
+   */
+  const qGroupMenu = (q: SavedQuery, connId: string, db: string): ContextMenuItem[] => {
+    const names = qryGroups[`${connId}::${db}`] || []
+    return [
+      { id: 'g.new', label: t('新建组'), icon: 'plus', onClick: () => void newGroup(connId, db) },
+      {
+        id: 'g.move', label: t('移动到'), icon: 'folder', disabled: !names.length,
+        // 没有组时按 Navicat 灰显且不出现箭头，所以不给 children
+        children: names.length
+          ? names.map(n => ({
+            id: `g.move.${n}`, label: n, checked: q.group === n,
+            onClick: () => void moveToGroup(q, n)
+          }))
+          : undefined
+      },
+      { id: 'g.exclude', label: t('从组中排除'), disabled: !q.group, onClick: () => void moveToGroup(q, '') }
+    ]
+  }
+
+  const bkGroupMenu = (): ContextMenuItem[] => [
+    { id: 'g.move', label: t('移动到'), disabled: true, onClick: () => {} },
+    { id: 'g.exclude', label: t('从组中排除'), disabled: true, onClick: () => {} }
+  ]
+
+  // ——— Navicat 式筛选 ———  // 实测 Navicat：底部搜索框对「连接 / 数据库 / 表 / 视图 / 函数 / 备份…」统一做包含匹配，
+  // 命中路径自动展开，未命中的连接整条隐藏；空格分隔多个关键词时需全部命中。
+  const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  const searching = terms.length > 0
+  const hit = (s?: string) => {
+    if (!searching) return true
+    const v = (s || '').toLowerCase()
+    return terms.every(t => v.includes(t))
+  }
+  /** 命中片段高亮（用首个关键词） */
+  const hl = (s: string) => {
+    if (!searching) return <>{s}</>
+    const t = terms[0]
+    const i = s.toLowerCase().indexOf(t)
+    if (i < 0) return <>{s}</>
+    return <>{s.slice(0, i)}<mark>{s.slice(i, i + t.length)}</mark>{s.slice(i + t.length)}</>
+  }
+  /** 某连接下是否有命中（自身 / 库名 / 已缓存对象名） */
+  const connHasHit = (c: ConnectionConfig) => {
+    if (!searching) return true
+    if (hit(c.name) || hit(c.host) || hit(c.user) || hit(c.database)) return true
+    const dbs: DbObject[] = tree[metaKey(c.id, '')] || []
+    return dbs.some(d => hit(d.name) || (tree[metaKey(c.id, d.name)] || []).some(o => hit(o.name)))
+  }
+
+  // 筛选要匹配表/视图名，所以开始搜索时把已打开库的对象补拉一遍；平时保持「点小三角才加载」
+  useEffect(() => {
+    if (!searching) return
+    let stop = false
+    void (async () => {
+      const st = useStore.getState()
+      for (const key of st.openedDbs) {
+        if (stop) return
+        const cid = key.split('::')[0]
+        const db = key.split('::').slice(1).join('::')
+        if (!db || !st.connectedIds.includes(cid)) continue
+        await ensureDbObjects(cid, db)
+      }
+    })()
+    return () => { stop = true }
+  }, [search])
+
+  // 打开的数据库 / 表（有标签页打开即视为 Open，参考 Navicat 用加粗标识）
+  const openDbs = new Set(tabs.map(t => `${t.connId}::${t.database || ''}`))
+  const openTables = new Set(tabs.filter(t => t.table).map(t => `${t.connId}::${t.database}::${t.table}`))
+
+  // 按分组归集连接
+  const groups = new Map<string, typeof connections>()
+  for (const c of connections) {
+    const g = c.group || t('未分组')
+    if (!groups.has(g)) groups.set(g, [])
+    groups.get(g)!.push(c)
+  }
+
+  return (
+    <aside className="sidebar" onMouseDownCapture={() => setFocusArea('tree')}>
+      {/* 侧栏工具条（对齐 DBX）：左侧「导入/导出」下拉，右侧 一键折叠 / 收起侧边栏 */}
+      <div className="sb-top">
+        <button type="button" className={`sb-transfer ${transferMenu ? 'open' : ''}`}
+          title={t('导入/导出')} aria-label={t('导入/导出')} aria-haspopup="menu" aria-expanded={!!transferMenu}
+          onClick={e => {
+            const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+            setTransferMenu(prev => prev ? null : { x: r.left, y: r.bottom + 4 })
+          }}>
+          <Icon name="swap" size={13} />
+          <span className="sb-transfer-label">{t('导入/导出')}</span>
+          <Icon name="chevron" size={11} />
+        </button>
+        <span className="spacer" />
+        <button className="sb-ibtn" title={t('折叠全部')} aria-label={t('折叠全部')} onClick={() => collapseAllNodes()}><Icon name="collapseAll" size={13} /></button>
+        <button className="sb-ibtn" title={t('收起侧边栏')} aria-label={t('收起侧边栏')} onClick={() => setSidebar(false)}><Icon name="chevronsLeft" size={14} /></button>
+      </div>
+      {transferMenu && <>
+        <div className="sb-menu-backdrop" onMouseDown={() => setTransferMenu(null)} onContextMenu={e => { e.preventDefault(); setTransferMenu(null) }} />
+        <div className="sb-menu" role="menu" style={{ left: transferMenu.x, top: transferMenu.y }}>
+          <button role="menuitem" className="sb-menu-item" onClick={() => void importConnections('navicat')}>
+            <Icon name="download" size={14} /><span>{t('导入 Navicat NCX')}</span>
+          </button>
+          <button role="menuitem" className="sb-menu-item" onClick={() => void importConnections('gewudb')}>
+            <Icon name="download" size={14} /><span>{t('导入 GewuDB 配置')}</span>
+          </button>
+          <div className="sb-menu-sep" />
+          <button role="menuitem" className="sb-menu-item" onClick={() => void exportConnections()}>
+            <Icon name="upload" size={14} /><span>{t('导出连接')}</span>
+          </button>
+        </div>
+      </>}
+      <div className="sidebar-search">
+        <span className="ss-icon"><Icon name="search" size={13} /></span>
+        <input id="tree-search-input" className="input" placeholder={t('搜索连接、库与对象…')} value={search} onChange={e => setSearch(e.target.value)} />
+        {search && <button className="ss-btn clear" title={t('清除筛选')} aria-label={t('清除筛选')} onClick={() => setSearch('')}><Icon name="close" size={12} /></button>}
+      </div>
+      <div className="tree">
+        {searching && connections.length > 0 && !connections.some(connHasHit) &&
+          <div className="tree-empty">{t('没有匹配的连接或对象')}</div>}
+        {[...groups.entries()].map(([group, conns]) => {
+          const visible = conns.filter(connHasHit)
+          if (!visible.length) return null
+          return (
+            <div key={group}>
+              {groups.size > 1 && !searching && <div className="tree-row" style={{ paddingLeft: 8, color: 'var(--fg-3)', fontSize: 11, cursor: 'default' }}><Icon name="folder" size={13} /> {group}</div>}
+              {visible.map(c => {
+                const isConnected = connectedIds.includes(c.id)
+                const rootKey = `conn::${c.id}`
+                const dbs: DbObject[] = tree[metaKey(c.id, '')] || []
+                // 筛选时命中路径一律展开，未命中分支不渲染
+                const connOpen = searching || expanded.has(rootKey)
+                const dbRows = searching
+                  ? dbs.filter(d => hit(d.name) || (tree[metaKey(c.id, d.name)] || []).some(o => hit(o.name)))
+                  : dbs
+                const catDefs = catsForType(c.type)
+                return (
+                  <div className="tree-node" key={c.id}>
+                    <div className={`tree-row conn-row ${isConnected ? 'connected' : 'disconnected'} ${selKey === rootKey ? 'sel' : ''}`}
+                      style={{ paddingLeft: IND.conn, '--conn-color': c.color || 'var(--fg)' } as React.CSSProperties}
+                      title={`${dbLabel[c.type] || c.type} · ${c.user}@${c.host}:${c.port} · ${isConnected ? t('已连接') : t('未连接')}`}
+                      onContextMenu={e => openCtx(e, { type: 'connection', connId: c.id })}
+                      onDoubleClick={() => { select(rootKey, c.name); void dblClickConn(c.id) }}
+                      onClick={() => {
+                        // Navicat 实测：单击连接行只选中，展开/收起只由小三角控制
+                        select(rootKey, c.name)
+                      }}>
+                      <span className={`caret ${busy[rootKey] ? 'busy' : !isConnected ? 'leaf' : (connOpen ? 'open' : '')}`}
+                        onClick={e => {
+                          e.stopPropagation()
+                          if (!isConnected) return
+                          select(rootKey, c.name)
+                          toggleExpanded(rootKey)
+                        }} />
+                      <DbTypeIcon type={c.type} size={18} connected={isConnected} />
+                      <span className="label">{hl(c.name)}</span>
+                    </div>
+                    {connOpen && <div className="tree-children">
+                      {isConnected && dbRows.length === 0 && !searching && (dbErr[c.id]
+                        ? <div className="tree-row tree-err" style={{ paddingLeft: IND.db, fontSize: 11 }} title={dbErr[c.id]}
+                            onClick={() => void retryDbs(c.id)}>
+                            {t('（读取数据库失败：{msg}）点击重试', { msg: dbErr[c.id].slice(0, 60) })}
+                          </div>
+                        : <div className="tree-row" style={{ paddingLeft: IND.db, color: 'var(--fg-3)', fontSize: 11 }}>
+                            {treeLoading ? t('（正在读取数据库…）') : t('（没有可访问的数据库）')}
+                          </div>)}
+                      {isConnected && dbRows.map(db => {
+                        const dbKey = `db::${c.id}::${db.name}`
+                        const dbOpened = openedDbs.includes(`${c.id}::${db.name}`)
+                        const objs: DbObject[] = tree[metaKey(c.id, db.name)] || []
+                        // 库名自身命中时显示其全部对象；否则只显示命中的叶子
+                        const dbSelfHit = hit(db.name)
+                        const dbOpen = searching || expanded.has(dbKey)
+                        return <div className="tree-node" key={dbKey}>
+                          <div className={`tree-row db-row ${selKey === dbKey ? 'sel' : ''}`}
+                            style={{ paddingLeft: IND.db }}
+                            onContextMenu={e => openCtx(e, { type: 'database', connId: c.id, db: db.name })}
+                            onDoubleClick={() => { select(dbKey, db.name); void dblClickDb(c.id, db.name, dbKey) }}
+                            onClick={() => {
+                              // Navicat 实测：单击数据库行只选中（刷新右侧对象信息），不展开也不收缩；
+                              // 展开/收起只能点最左侧的小三角
+                              select(dbKey, db.name)
+                            }}>
+                            <span className={`caret ${busy[`${c.id}::${db.name}`] ? 'busy' : !dbOpened ? '' : (dbOpen ? 'open' : '')}`}
+                              onClick={e => {
+                                e.stopPropagation()
+                                select(dbKey, db.name)
+                                // 首次展开：小三角也要能「打开库」（以前是非要双击库名才加载对象，
+                                // 用户点三角毫无反应，看着像卡住/坏了）
+                                if (!dbOpened) { void dblClickDb(c.id, db.name, dbKey); return }
+                                toggleExpanded(dbKey)
+                              }} />
+                            <span className="db-icon"><DbCylIcon size={17} opened={dbOpened} /></span>
+                            <span className={`label ${dbOpened ? 'opened' : ''}`}>{hl(db.name)}</span>
+                          </div>
+                          {dbOpen && <div className="tree-children">
+                            {catDefs.map(cat => {
+                              const catKey = `cat::${c.id}::${db.name}::${cat.kind}`
+                              const loadKey = `${c.id}::${db.name}::${cat.kind}`
+                              const isBackup = cat.kind === 'backup'
+                              const isQuery = cat.kind === 'query'
+                              const bkey = `${c.id}::${db.name}`
+                              const bks = bkList[bkey]
+                              const bkFiles = Array.isArray(bks) ? bks : []
+                              const qs = qryList[bkey]
+                              const qFiles = Array.isArray(qs) ? qs : []
+                              const qGroups = qryGroups[bkey] || []
+                              const catAll = (isBackup || isQuery) ? [] : objs.filter(o => kindsOfCat(cat.kind).includes(o.kind))
+                              // 子项：备份=磁盘文件，查询=已保存的查询对象（含分组），其余=库里的对象（筛选时只留命中项）
+                              type Kid = { key: string; label: string; title: string; icon: string; color: string; path?: string; file?: string; obj?: DbObject; qry?: SavedQuery; grp?: string; children?: Kid[] }
+                              const qLeaf = (q: SavedQuery): Kid => ({
+                                key: `qry::${c.id}::${db.name}::${q.id}`, label: q.name,
+                                title: `${t('查询')}: ${q.name}`, icon: 'queryFile', color: 'var(--fg-2)', qry: q
+                              })
+                              /** 查询分类：先列组（文件夹，Navicat 实测排在查询之前），再列未分组的查询 */
+                              const qKids: Kid[] = (() => {
+                                const vis = searching ? qFiles.filter(q => hit(q.name) || (q.group ? hit(q.group) : false)) : qFiles
+                                const names = searching ? qGroups.filter(g => vis.some(q => q.group === g)) : qGroups
+                                const out: Kid[] = names.map(g => ({
+                                  key: `qg::${c.id}::${db.name}::${g}`, label: g, title: `${t('分组')}: ${g}`,
+                                  icon: 'folder', color: '#e0b341', grp: g,
+                                  children: vis.filter(q => q.group === g).map(qLeaf)
+                                }))
+                                for (const q of vis.filter(q => !q.group)) out.push(qLeaf(q))
+                                return out
+                              })()
+                              const kids: Kid[] = isBackup
+                                ? (searching ? bkFiles.filter(f => hit(bkBase(f.name))) : bkFiles)
+                                  .map(f => ({ key: `bak::${c.id}::${db.name}::${f.name}`, label: bkBase(f.name), title: f.path, icon: 'backup', color: cat.color, path: f.path, file: f.name }))
+                                : isQuery
+                                  ? qKids
+                                  : ((searching && !dbSelfHit) ? catAll.filter(o => hit(o.name)) : catAll)
+                                    .map(o => ({ key: `obj::${c.id}::${db.name}::${o.kind}::${o.name}`, label: o.name, title: `${o.kind}: ${o.name}`, icon: cat.icon, color: cat.color, obj: o }))
+                              // Navicat：分类小三角一直显示，点开才加载；确实没有内容时小三角才消失
+                              const known = searching || (isBackup ? Array.isArray(bks) : isQuery ? Array.isArray(qs) : !!catLoaded[loadKey])
+                              const catOpen = searching ? kids.length > 0 : expanded.has(catKey)
+                              const showCaret = searching ? kids.length > 0 : (!known || kids.length > 0)
+                              /** 分类行左键：只选中（高亮）；表 / 集合 / 键才切到对象窗格 */
+                              const enterCat = () => {
+                                if (!NO_PANE_CATS.has(cat.kind)) openCategory(c.id, db.name, cat.kind, catName(cat.kind))
+                              }
+                              /**
+                               * 单个叶子行（对象 / 查询 / 备份文件）：右键、单击选中、双击打开、就地重命名。
+                               * pad 是该行的左缩进 —— 组内的查询比组本身多缩进一级（与 Navicat 一致）。
+                               */
+                              const renderLeaf = (x: Kid, pad: number) => (
+                                <div className={`tree-row obj-row ${selKey === x.key ? 'sel' : ''}`} key={x.key} title={x.title}
+                                  style={{ paddingLeft: pad }}
+                                  onContextMenu={x.obj
+                                    ? e => openCtx(e, { type: 'object', connId: c.id, db: db.name, obj: x.obj! })
+                                    : x.qry
+                                      ? e => { select(x.key, x.label); openCtx(e, { type: 'query', connId: c.id, db: db.name, q: x.qry! }) }
+                                      : e => {
+                                        if (!x.path) return
+                                        select(x.key, x.label)
+                                        openCtx(e, { type: 'backup', connId: c.id, db: db.name, name: x.file || x.label, path: x.path })
+                                      }}
+                                  onClick={() => {
+                                    // Navicat：单击仅选中（高亮 + 信息窗格跟随），不打开标签页；
+                                    // 备份文件与「查询」一样，单击不弹出备份窗格，双击分类行才打开
+                                    select(x.key, x.label)
+                                    if (x.obj) void selectObject(c.id, db.name, x.obj)
+                                  }}
+                                  onDoubleClick={() => {
+                                    if (x.qry) { openSavedQuery(x.qry); return }
+                                    if (x.obj) {
+                                      if (x.obj.kind === 'table' || x.obj.kind === 'view' || x.obj.kind === 'collection' || x.obj.kind === 'key') {
+                                        void openTable({ key: x.key, kind: x.obj.kind, label: x.obj.name, connId: c.id, db: db.name, obj: x.obj })
+                                      }
+                                    } else if (x.path) onRestoreFile?.(c.id, db.name, x.path)
+                                  }}>
+                                  <span className="icon"><Icon name={x.icon} size={15} color={x.color} /></span>
+                                  {bkRename?.key === x.key
+                                    ? <input className="bk-rename tree" autoFocus value={bkRename.value}
+                                      onChange={e => setBkRename({ ...bkRename, value: e.target.value })}
+                                      onClick={e => e.stopPropagation()}
+                                      onDoubleClick={e => e.stopPropagation()}
+                                      onBlur={() => void commitBkRename()}
+                                      onKeyDown={e => {
+                                        if (e.key === 'Enter') { e.preventDefault(); void commitBkRename() }
+                                        if (e.key === 'Escape') { e.preventDefault(); cancelBkRename() }
+                                      }} />
+                                    : qRename?.key === x.key
+                                      ? <input className="bk-rename tree" autoFocus value={qRename.value}
+                                        onChange={e => setQRename({ ...qRename, value: e.target.value })}
+                                        onClick={e => e.stopPropagation()}
+                                        onDoubleClick={e => e.stopPropagation()}
+                                        onBlur={() => void commitQRename()}
+                                        onKeyDown={e => {
+                                          if (e.key === 'Enter') { e.preventDefault(); void commitQRename() }
+                                          if (e.key === 'Escape') { e.preventDefault(); setQRename(null) }
+                                        }} />
+                                      : <span className={`label ${x.obj && openTables.has(`${c.id}::${db.name}::${x.obj.name}`) ? 'opened' : ''}`}>{hl(x.label)}</span>}
+                                </div>
+                              )
+
+                              /**
+                               * 查询组（Navicat 的黄色文件夹）：点一下选中并展开，小三角 / 双击收起展开，
+                               * 右键是「新建组 / 删除组 / 重命名 / 刷新」。
+                               */
+                              const renderGroup = (x: Kid) => {
+                                const gOpen = searching ? true : expanded.has(x.key)
+                                const gEdit = grpRename?.key === x.key
+                                const toggle = () => { if (!searching) toggleExpanded(x.key) }
+                                return <div className="tree-node" key={x.key}>
+                                  <div className={`tree-row obj-row grp-row ${selKey === x.key ? 'sel' : ''}`} title={x.title}
+                                    style={{ paddingLeft: IND.leaf - 20 }}
+                                    onContextMenu={e => { select(x.key, x.label); openCtx(e, { type: 'qgroup', connId: c.id, db: db.name, group: x.grp! }) }}
+                                    onClick={() => { select(x.key, x.label); if (!gOpen) toggle() }}
+                                    onDoubleClick={toggle}>
+                                    <span className={`caret ${gOpen ? 'open' : ''}`} onClick={e => { e.stopPropagation(); toggle() }} />
+                                    <span className="icon"><Icon name="folder" size={15} color={x.color} /></span>
+                                    {gEdit
+                                      ? <input className="bk-rename tree" autoFocus value={grpRename.value}
+                                        onFocus={e => e.currentTarget.select()}
+                                        onChange={e => setGrpRename({ ...grpRename, value: e.target.value })}
+                                        onClick={e => e.stopPropagation()}
+                                        onDoubleClick={e => e.stopPropagation()}
+                                        onBlur={() => void commitGrpRename()}
+                                        onKeyDown={e => {
+                                          if (e.key === 'Enter') { e.preventDefault(); void commitGrpRename() }
+                                          if (e.key === 'Escape') { e.preventDefault(); setGrpRename(null) }
+                                        }} />
+                                      : <span className="label">{hl(x.label)}</span>}
+                                  </div>
+                                  {gOpen && !!x.children?.length && <div className="tree-children">
+                                    {x.children!.map(q => renderLeaf(q, IND.leaf + 18))}
+                                  </div>}
+                                </div>
+                              }
+
+                              return <div className="tree-node" key={catKey}>
+                                <div className={`tree-row cat-row ${selKey === catKey ? 'sel' : ''}`}
+                                  style={{ paddingLeft: IND.cat }}
+                                  onContextMenu={e => openCtx(e, { type: 'category', connId: c.id, db: db.name, category: cat.kind })}
+                                  onDoubleClick={() => {
+                                    // 视图 / 函数 / 事件 / 查询 / 备份：双击只展开收起，不开右侧窗格
+                                    if (NO_PANE_CATS.has(cat.kind)) { void toggleCat(c.id, db.name, cat.kind, catKey); return }
+                                    // 其余分类：双击 = 展开 / 收起（与文件夹、库节点一致）；没有子项时才退化为打开查询窗格
+                                    if (searching || !showCaret) openQuery(c.id, db.name)
+                                    else void toggleCat(c.id, db.name, cat.kind, catKey)
+                                  }}
+                                  onClick={() => {
+                                    // Navicat 实测：分类行单击 = 选中 + 主区域切到该分类的对象窗格；展开只由小三角控制
+                                    select(catKey, catName(cat.kind))
+                                    enterCat()
+                                  }}>
+                                  <span className={`caret ${busy[loadKey] ? 'busy' : showCaret ? (catOpen ? 'open' : '') : 'leaf'}`}
+                                    onClick={e => {
+                                      e.stopPropagation()
+                                      if (!showCaret) return
+                                      // Navicat：点分类小三角同样会把该分类选中，主区「对象」窗格跟着切过去
+                                      select(catKey, catName(cat.kind))
+                                      enterCat()
+                                      void toggleCat(c.id, db.name, cat.kind, catKey)
+                                    }} />
+                                  <span className="icon"><Icon name={cat.icon} size={15} color={cat.color} /></span>
+                                  <span className="label">{catName(cat.kind)}</span>
+                                </div>
+                                {!catOpen && busy[loadKey] && <div className="tree-loading" style={{ paddingLeft: IND.leaf }}>
+                                  <span className="spin-sm" /> {t('加载中…')}
+                                </div>}
+                                {catOpen && kids.length > 0 && <div className="tree-children">
+                                  {kids.map(x => x.children ? renderGroup(x) : renderLeaf(x, IND.leaf))}
+                                </div>}
+                              </div>
+                            })}
+                          </div>}
+                        </div>
+                      })}
+                    </div>}
+                  </div>
+                )
+              })}
+            </div>
+          )
+        })}
+        {connections.length === 0 && <div style={{ padding: 20, color: 'var(--fg-3)', textAlign: 'center', fontSize: 12, lineHeight: 1.8 }}>
+          {t('还没有连接')}<br />{t('点击右上角 + 新建第一个连接')}
+        </div>}
+      </div>
+      {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={buildMenu(ctx.target)} onClose={() => setCtx(null)} />}
+      {exportPick && <ConnectionExportDialog connections={exportPick}
+        onClose={() => setExportPick(null)}
+        onConfirm={ids => void doExportConnections(ids)} />}
+      {connectionDialog?.open && <ConnectionDialog edit={connectionDialog.cfg} onClose={() => setConnectionDialog(null)} onSaved={() => { setConnectionDialog(null); void refresh() }} />}
+      {designer && <TableDesigner connId={designer.connId} database={designer.db} table={designer.table}
+        onClose={() => setDesigner(null)}
+        onSaved={() => { void refresh(); void refreshDb(designer.connId, designer.db) }} />}
+      {textDlg && <TextViewDialog title={textDlg.title} text={textDlg.text}
+        onClose={() => setTextDlg(null)}
+        openLabel={textDlg.openFile ? t('在查询编辑器中打开') : undefined}
+        onOpen={textDlg.openFile ? () => void openDumpInEditor(textDlg.openFile!, textDlg.openConn!, textDlg.openDb!) : undefined} />}
+      {inputDlg && <InputDialog title={inputDlg.title} message={inputDlg.message} defaultValue={inputDlg.value} placeholder={inputDlg.placeholder}
+        onClose={() => { inputDlg.resolve(null); setInputDlg(null) }}
+        onConfirm={v => { inputDlg.resolve(v); setInputDlg(null) }} />}
+      {dumpInfo && <DumpProgressDialog info={dumpInfo} progress={dumpProgress} />}
+      {dbEdit && <DatabaseEditDialog connId={dbEdit.connId} db={dbEdit.db}
+        onClose={() => setDbEdit(null)}
+        onSaved={message => { toast(m(message), 'ok'); setDbEdit(null); void refreshDb(dbEdit.connId, dbEdit.db, true) }} />}
+      {newDbDlg && <NewDatabaseDialog connId={newDbDlg}
+        onClose={() => setNewDbDlg(null)}
+        onCreated={message => { toast(m(message), 'ok'); setNewDbDlg(null); void refresh() }} />}
+    </aside>
+  )
+}
+
+/** IPC 错误里常带 "Error invoking remote method 'xxx': " 前缀，去掉后才是数据库原话 */
+function errMsg(e: any): string {
+  return String(e?.message || e || '')
+    .replace(/^Error invoking remote method '[^']*':\s*/i, '')
+}

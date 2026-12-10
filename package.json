@@ -1,0 +1,102 @@
+{
+  "name": "gewudb",
+  "productName": "GewuDB",
+  "version": "1.0.0",
+  "description": "跨平台多数据库管理工作台 - MySQL / SQL Server / MongoDB / Redis",
+  "main": "./out/main/index.js",
+  "author": "GewuDB",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "typecheck": "tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "dist:win": "electron-builder --win nsis --x64",
+    "dist:portable": "electron-builder --win portable --x64 -c.win.artifactName=GewuDB-${version}-portable.${ext}",
+    "dist:dir": "electron-builder --win --dir"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.18.3",
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-sql": "^6.8.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.15",
+    "@lezer/highlight": "^1.2.5",
+    "@uiw/react-codemirror": "^4.23.7",
+    "fast-xml-parser": "^5.12.1",
+    "lucide-react": "^0.468.0",
+    "mongodb": "^5.9.2",
+    "mssql": "^11.0.1",
+    "mysql2": "^3.11.5",
+    "pg": "^8.23.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "redis": "^4.7.1",
+    "sql.js": "^1.16.0",
+    "ssh2": "^1.17.0",
+    "xlsx": "^0.18.5",
+    "zustand": "^5.0.2"
+  },
+  "devDependencies": {
+    "@types/mssql": "^12.3.0",
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^30.5.1",
+    "electron-builder": "^24.13.3",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11"
+  },
+  "build": {
+    "appId": "com.gewudb.app",
+    "productName": "GewuDB",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraFiles": [
+      {
+        "from": "build/gewudb.portable",
+        "to": "gewudb.portable"
+      },
+      {
+        "from": "使用说明.md",
+        "to": "使用说明.md"
+      }
+    ],
+    "win": {
+      "icon": "build/icon-multi.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "GewuDB-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "asar": true,
+    "npmRebuild": false
+  }
+}

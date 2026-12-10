@@ -1,0 +1,138 @@
+﻿import React from 'react'
+import { DB_BRAND_ICON } from '../dbBrandIcons'
+
+/** 内联 SVG 图标集 —— 避免依赖图标库，打包体积更小 */
+const paths: Record<string, React.ReactNode> = {
+  database: <><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></>,
+  table: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10M15 10v10"/></>,
+  view: <><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></>,
+  collection: <><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="2.5" cy="7" r=".6" fill="currentColor"/><circle cx="2.5" cy="12" r=".6" fill="currentColor"/><circle cx="2.5" cy="17" r=".6" fill="currentColor"/></>,
+  function: <><path d="M8 20h3l2-5h3M6 4h3l2 11h3"/><path d="M4 4v16"/></>,
+  procedure: <><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></>,
+  index: <><path d="M4 18L18 4M8 20L20 8"/><path d="M4 8h4M4 12h4"/></>,
+  trigger: <><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></>,
+  server: <><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></>,
+  plus: <path d="M12 5v14M5 12h14"/>,
+  plusCircle: <><circle cx="12" cy="12" r="9"/><path d="M12 8.5v7M8.5 12h7"/></>,
+  minusCircle: <><circle cx="12" cy="12" r="9"/><path d="M8.5 12h7"/></>,
+  extract: <><path d="M4 17c1-7 5.5-10 13-10"/><path d="M13 3.5l4 3.5-4 3.5"/></>,
+  search: <><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></>,
+  refresh: <><path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 5v6h-6"/></>,
+  play: <path d="M6 4l14 8-14 8V4z"/>,
+  stop: <rect x="6" y="6" width="12" height="12" rx="1"/>,
+  save: <><path d="M5 3h12l4 4v14H3V3h2z"/><path d="M7 3v6h10V3M7 21v-7h10v7"/></>,
+  download: <><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 21h16"/></>,
+  upload: <><path d="M12 21V9M7 14l5-5 5 5"/><path d="M4 3h16"/></>,
+  copy: <><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></>,
+  trash: <><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14"/></>,
+  edit: <><path d="M4 20h4l10-10-4-4L4 16v4z"/><path d="M14 6l4 4"/></>,
+  close: <path d="M6 6l12 12M18 6L6 18"/>,
+  info: <><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/></>,
+  settings: <><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1-2 2-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.6V21h-3v-.2a1.7 1.7 0 00-1.1-1.6 1.7 1.7 0 00-1.9.3l-.1.1-2-2 .1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.6-1H3v-3h.2a1.7 1.7 0 001.6-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1 2-2 .1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.6V3h3v.2a1.7 1.7 0 001 1.6 1.7 1.7 0 001.9-.3l.1-.1 2 2-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.6 1H21v3h-.2a1.7 1.7 0 00-1.4 2z"/></>,
+  history: <><path d="M3 12a9 9 0 109-9 9 9 0 00-7 3.3"/><path d="M3 4v5h5M12 7v5l3 2"/></>,
+  swap: <><path d="M7 7h13l-3-3M17 17H4l3 3"/></>,
+  sync: <><path d="M20 7a8 8 0 00-14-2L4 7"/><path d="M4 3v4h4"/><path d="M4 17a8 8 0 0014 2l2-2"/><path d="M20 21v-4h-4"/></>,
+  shield: <><path d="M12 2l8 3v6c0 5-3.5 9-8 11-4.5-2-8-6-8-11V5l8-3z"/><path d="M9 12l2 2 4-4"/></>,
+  chevron: <path d="M9 6l6 6-6 6"/>,
+  chevronLeft: <path d="M15 6l-6 6 6 6"/>,
+  skipStart: <><path d="M18 5.5v13"/><path d="M15.5 12L7 6.2v11.6L15.5 12z"/></>,
+  skipEnd: <><path d="M6 5.5v13"/><path d="M8.5 12L17 6.2v11.6L8.5 12z"/></>,
+  check: <path d="M4 12l5 5L20 6"/>,
+  warning: <><path d="M12 3l10 18H2L12 3z"/><path d="M12 9v5M12 18h.01"/></>,
+  moon: <path d="M20 14a8 8 0 11-10-10 7 7 0 0010 10z"/>,
+  sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></>,
+  monitor: <><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></>,
+  folder: <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/>,
+  panel: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></>,
+  code: <><path d="M9 18l-6-6 6-6M15 6l6 6-6 6"/></>,
+  key: <><circle cx="7.5" cy="15.5" r="4"/><path d="M10.5 12.5L20 3M17 3h3v3"/></>,
+  palette: <><path d="M12 3a9 9 0 100 18c1.2 0 1.9-.9 1.9-1.8 0-1.4-1.2-1.7-1.2-2.8 0-.9.7-1.6 1.6-1.6H16a5 5 0 005-5c0-3.9-4-6.8-9-6.8z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/><circle cx="17.5" cy="11" r="1"/></>,
+  columns: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M3 9h18"/></>,
+  er: <><rect x="2" y="4" width="8" height="6" rx="1.5"/><rect x="14" y="14" width="8" height="6" rx="1.5"/><path d="M10 7h4a2 2 0 012 2v5"/></>,
+  chart: <><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></>,
+  book: <><path d="M4 4h7a3 3 0 013 3v13a2 2 0 00-2-2H4V4z"/><path d="M20 4h-3a3 3 0 00-3 3v13a2 2 0 012-2h4V4z"/></>,
+  sparkles: <><path d="M12 3l1.8 4.6L18 9l-4.2 1.4L12 15l-1.8-4.6L6 9l4.2-1.4L12 3z"/><path d="M18.5 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z"/></>,
+  // Navicat 风格分类图标
+  query: <><path d="M4 5h16M4 10h11M4 15h16M4 20h8"/><path d="M18 17l3 2-3 2"/></>,
+  /** 「查询」分类：Navicat 用的是漏斗（筛选）图标 */
+  funnel: <><path d="M3 4.5h18l-6.8 8v6.2l-4.4 2.3V12.5L3 4.5z"/></>,
+  /** 已保存的查询文件：纸张 + 左上蓝色小圆点（对齐 Navicat 树里的查询对象图标） */
+  queryFile: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><circle cx="8.6" cy="15.6" r="1.7" fill="#3d8ee0" stroke="none"/><path d="M11.4 15.6H17"/></>,
+  backup: <><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3z"/><path d="M9 12h6M12 9v6"/></>,
+  clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
+  usergroup: <><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0112 0v2"/><path d="M16 5a3 3 0 010 6M17 14a5 5 0 014 5v1"/></>,
+  group: <><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></>,
+  // Navicat 风格数据库圆柱：打开=绿色实心，关闭=银灰实心
+  dbOpen: <><path d="M4.5 6v11.5c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2V6" fill="#2fb862" stroke="#218c4c" strokeWidth=".5"/><ellipse cx="12" cy="6" rx="7.5" ry="3" fill="#43cf74" stroke="#218c4c" strokeWidth=".5"/><path d="M4.5 10c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2" fill="none" stroke="#8aecc0" strokeWidth=".7" opacity=".55"/><ellipse cx="12" cy="6" rx="5" ry="1.8" fill="#6ee098" stroke="none" opacity=".5"/></>,
+  dbClosed: <><path d="M4.5 6v11.5c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2V6" fill="#8d98a3" stroke="#6f7a85" strokeWidth=".5"/><ellipse cx="12" cy="6" rx="7.5" ry="3" fill="#a7b1bb" stroke="#6f7a85" strokeWidth=".5"/><path d="M4.5 10c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2" fill="none" stroke="#d3dae1" strokeWidth=".7" opacity=".55"/><ellipse cx="12" cy="6" rx="5" ry="1.8" fill="#c4ccd4" stroke="none" opacity=".45"/></>,
+  // 线条叶子（MongoDB，与其余线条图标同风格）
+  leafLine: <><path d="M12 2.5c3.1 3.1 4.8 6.2 4.8 9.7 0 3.9-1.9 6.8-4.8 9.3-2.9-2.5-4.8-5.4-4.8-9.3 0-3.5 1.7-6.6 4.8-9.7z"/><path d="M12 5v16"/></>,
+  // Navicat 连接方块内的白色图标（带深色细节，直接上色，不用 filter 抹平）
+  dolphinW: <><path d="M3.5 8.2c.3-1.9 1.9-3.3 3.9-3.5.3-1.6 1.5-2.8 3-3.2-.5 1.3-.5 2.6.1 3.8 2.3.5 4.3 1.9 5.6 3.9 1.9-1.1 4-1.5 6.1-1.2-1.2 1.1-2 2.5-2.4 4.1.9.6 1.8.9 2.8 1-2.3.7-4.4.4-6.2-.6-.9 1.9-2.5 3.3-4.5 4-.6-1.7-.7-3.5-.3-5.2-2.3-.3-4.4-1.5-5.8-3.3-.9.5-1.9.6-2.9.4.5-.6.8-1.4.6-2.2z" fill="#fff" stroke="none"/><circle cx="6.7" cy="7.7" r=".95" fill="#1b1b1b" stroke="none"/></>,
+  cylinderW: <><path d="M5 6v10c0 1.7 3.1 3 7 3s7-1.3 7-3V6" fill="#f4f5f6" stroke="none"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="#fff" stroke="none"/><path d="M5 10c0 1.7 3.1 3 7 3s7-1.3 7-3" fill="none" stroke="#2e3338" strokeWidth="1.1"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="none" stroke="#2e3338" strokeWidth="1"/></>,
+  leafW: <><path d="M12 2c3.2 3.2 5 6.4 5 10 0 4-2 7-5 10-3-3-5-6-5-10 0-3.6 1.8-6.8 5-10z" fill="#fff" stroke="#2f7d26" strokeWidth=".8"/><path d="M12 4v15" stroke="#3d9433" strokeWidth="1.2" fill="none"/></>,
+  // —— 标题栏 / 侧栏工具按钮（对齐 DBX 的 lucide 线性图标）——
+  /** 「窗口置顶」：图钉（上一版造型，按用户要求不动）。
+      置顶与未置顶共用同一枚，靠按钮底色区分——小尺寸上叠一道斜线只会糊成「X」 */
+  pin: <><path d="M12 17.5V22"/><path d="M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9A2 2 0 0 1 15 10.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></>,
+  chevronsRight: <><path d="M13 7l5 5-5 5"/><path d="M6 7l5 5-5 5"/></>,
+  chevronsLeft: <><path d="M11 7l-5 5 5 5"/><path d="M18 7l-5 5 5 5"/></>,
+  collapseAll: <><path d="M7 20l5-5 5 5"/><path d="M7 4l5 5 5-5"/></>,
+  minus: <path d="M5 12h14"/>,
+  square: <rect x="5" y="5" width="14" height="14" rx="1.5"/>,
+  restore: <><rect x="3.5" y="8" width="11" height="11" rx="1.5"/><path d="M8 8V6.5A1.5 1.5 0 0 1 9.5 5h9A1.5 1.5 0 0 1 20 6.5v9a1.5 1.5 0 0 1-1.5 1.5H17"/></>,
+  filePlus: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 12v5M9.5 14.5h5"/></>,
+  keyboard: <><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></>,
+  // 数据库专用彩色图标（fill 用 currentColor / 固定色，由 wrapper 控制）
+  mysql: <><path d="M3 16c3-1 5-4 8-6 2-1.4 4-2 6-2l3-3-1 4 2 2-3 1c-1 3-4 5-7 5-3 0-5-1-8-1z" fill="#00758f" stroke="none"/><circle cx="16.5" cy="9" r="1" fill="#fff" stroke="none"/><path d="M4 17c2 1 4 1.5 6 1.5" stroke="#f29111" strokeWidth="1.6" fill="none"/></>,
+  mssql: <><ellipse cx="12" cy="5" rx="8" ry="3" fill="#ba2d24" stroke="none"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5" fill="#ba2d24" stroke="none"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" fill="#a12720" stroke="none"/></>,
+  mongodb: <><path d="M12 2c3 3 5 6 5 10 0 4-2 7-5 10-3-3-5-6-5-10 0-4 2-7 5-10z" fill="#4db33d" stroke="none"/><path d="M12 4v16" stroke="#2f7d26" strokeWidth="1.2"/></>,
+  postgres: <><ellipse cx="12" cy="5" rx="8" ry="3" fill="#336791" stroke="none"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5" fill="#336791" stroke="none"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" fill="#2b577a" stroke="none"/></>
+}
+
+/**
+ * 图标统一最小尺寸。
+ * 交付实测里工具栏/树节点图标以 14px 为主，投影与截图下几乎看不清；
+ * 统一抬到 16px（与 Navicat / DBX 的线性图标语言一致）。逐个改调用点易遗漏，
+ * 这里在组件层设下限，调用方无需改动；数据网格行内图标也同步升一档。
+ */
+export const ICON_MIN = 16
+export function Icon({ name, size = 16, color, style, strokeWidth = 1.7 }: { name: string; size?: number; color?: string; style?: React.CSSProperties; strokeWidth?: number }) {
+  const s = Math.max(ICON_MIN, size)
+  return (
+    <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={color || 'currentColor'} strokeWidth={strokeWidth}
+      strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, ...style }}>
+      {paths[name] || paths.info}
+    </svg>
+  )
+}
+
+export const dbGlyph: Record<string, string> = { mysql: '🐬', mariadb: '🐬', mssql: '🟦', mongodb: '🍃', postgres: '🐘', sqlite: '📄', redis: '🔵' }
+export const dbLabel: Record<string, string> = { mysql: 'MySQL', mariadb: 'MariaDB', mssql: 'SQL Server', mongodb: 'MongoDB', postgres: 'PostgreSQL', sqlite: 'SQLite', redis: 'Redis' }
+
+/** 纯品牌图标（无状态点）：用于「新建连接」类型卡片与已选提示 */
+export function DbBrandIcon({ type, size = 16 }: { type: string; size?: number }) {
+  const src = DB_BRAND_ICON[CONN_ASSET[type] || type] || DB_BRAND_ICON.mysql
+  return <img className="db-brand" src={src} alt="" draggable={false} style={{ width: size, height: size }} />
+}
+
+/** 连接类型：DBX 的品牌图标（内联 data URI）+ 在线状态点 */
+const CONN_ASSET: Record<string, string> = {
+  mysql: 'mysql', mariadb: 'mariadb', mssql: 'sqlserver', postgres: 'postgres', mongodb: 'mongodb', sqlite: 'sqlite', redis: 'redis'
+}
+export function DbTypeIcon({ type, size = 16, connected = true }: { type: string; size?: number; connected?: boolean }) {
+  const src = DB_BRAND_ICON[CONN_ASSET[type] || 'mysql'] || DB_BRAND_ICON.mysql
+  return <span className={`conn-type-line ${connected ? 'on' : 'off'}`} title={dbLabel[type] || type}
+    style={{ width: size, height: size }}>
+    <img className="ct-img" src={src} alt="" draggable={false}
+      style={{ width: size, height: size }} />
+    <i className="ct-dot" />
+  </span>
+}
+
+/** 数据库节点：线条圆柱（颜色交给 CSS —— 默认灰、打开强调色、选中跟随前景） */
+export function DbCylIcon({ size = 18, opened = false }: { size?: number; opened?: boolean }) {
+  return <span className={`db-cyl ${opened ? 'open' : ''}`}>
+    <Icon name="database" size={size - 3} />
+  </span>
+}
