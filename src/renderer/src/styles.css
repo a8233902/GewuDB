@@ -1791,6 +1791,12 @@ body.col-resizing .dtable * { cursor: col-resize; user-select: none; }
 /* 列宽：Navicat 的字段 / 运算符是贴着文字排的（宽度由 TableDataView 的 fitW 按当前值内联给出），
    不做列对齐，所以 id 后面紧跟 =、telephone 后面紧跟 开头是，值框起点自然各不相同 */
 .flt-field { flex: 0 0 auto; }
+/* 字段改成按钮承载（下拉浮层才撑得高、能搜索）：文字左对齐，长名省略号，选中时与 select 聚焦态一致 */
+button.flt-field {
+  display: inline-flex; align-items: center; justify-content: flex-start;
+  text-align: left; font-family: inherit; min-width: 0;
+}
+button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--bg); }
 .flt-op { flex: 0 0 auto; color: var(--accent-2); }
 .flt-field:hover, .flt-op:hover, .flt-join:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); }
 .flt-field:focus, .flt-op:focus, .flt-join:focus { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--bg); }
@@ -1896,6 +1902,40 @@ body.col-resizing .dtable * { cursor: col-resize; user-select: none; }
 .flt-sug-x:hover { color: var(--fg); }
 .flt-sug-actions { display: flex; justify-content: flex-end; gap: 6px; flex-shrink: 0; padding: 6px; }
 .flt-sug-actions .btn { height: 24px; padding: 0 14px; font-size: 12.5px; }
+
+/* —— 字段下拉浮层（Navicat 字段选择器：高列表 + 敲字出搜索栏 + 确定/取消） —— */
+.flt-fpop {
+  position: absolute; z-index: 60; display: flex; flex-direction: column; min-height: 0;
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 3px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .48);
+  outline: none; overflow: hidden;
+}
+/* 下方空间不足时向上翻：贴住字段按钮上沿再整体上移一屏 */
+.flt-fpop.up { transform: translateY(-100%); }
+.flt-fpop-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 3px; }
+.flt-fpop-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  height: 23px; padding: 0 7px; border-radius: 2px;
+  font-size: 12.5px; color: var(--fg); cursor: pointer; user-select: none;
+}
+.flt-fpop-item:hover { background: var(--hover); }
+.flt-fpop-item.on { background: var(--sel-bg); color: var(--sel-fg); }
+.flt-fpop-item.on .icon svg { stroke: currentColor; }
+.flt-fpop-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 搜索栏：默认不占位，敲字后从底部滑出（Navicat 同款位置） */
+.flt-fpop-search {
+  display: flex; align-items: center; gap: 5px; flex-shrink: 0;
+  height: 24px; margin: 0 6px 4px; padding: 0 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 2px;
+  background: var(--input-bg); color: var(--fg-3);
+}
+.flt-fpop-search input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  color: var(--fg); font-size: 12.5px; font-family: inherit;
+}
+.flt-fpop-count { font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.flt-fpop-actions { display: flex; gap: 6px; flex-shrink: 0; padding: 4px 6px 6px; }
+.flt-fpop-actions .btn { flex: 1; height: 24px; padding: 0 12px; font-size: 12.5px; }
 .th-flt { margin-left: 3px; vertical-align: -1px; opacity: .85; color: var(--accent); }
 
 /* —— 单元格查看器（Navicat 网格下方：文本/十六进制/图像/网页） —— */

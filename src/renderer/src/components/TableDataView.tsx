@@ -266,6 +266,15 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const [sugQ, setSugQ] = useState('')
   const [sugLoading, setSugLoading] = useState(false)
 
+  /* —— 字段下拉浮层（对齐 Navicat：一屏十几项 + 敲字即出搜索栏，原生 select 既撑不高也搜不了） —— */
+  const [fld, setFld] = useState<{ i: number; x: number; y: number; w: number; up: boolean; maxH: number } | null>(null)
+  const [fldQ, setFldQ] = useState('')
+  /** 搜索栏默认收起，敲下第一个字符才出现（与 Navicat 一致） */
+  const [fldSearch, setFldSearch] = useState(false)
+  const [fldHi, setFldHi] = useState(0)
+  const fldRef = useRef<HTMLDivElement>(null)
+  const fldSearchRef = useRef<HTMLInputElement>(null)
+
   /** 打开建议值：定位到值框下方，并拉取该列去重值（同一字段只拉一次） */
   const openSug = async (i: number, field: string, el: HTMLInputElement) => {
     const bar = filterRef.current
@@ -325,6 +334,104 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     document.addEventListener('pointerdown', onDown, true)
     return () => document.removeEventListener('pointerdown', onDown, true)
   }, [sug])
+
+  /** 字段列表（按搜索词过滤，大小写不敏感，包含即命中） */
+  const fldList = useMemo(() => {
+    const kw = fldQ.trim().toLowerCase()
+    return kw ? fieldNames.filter(f => f.toLowerCase().includes(kw)) : fieldNames
+  }, [fldQ, fieldNames])
+
+  /**
+   * 打开字段下拉：贴字段按钮下方，下方空间不足就上翻。
+   * 高度按视口剩余算（上限 420px）—— 比原生 select 的十来项高一截，字段多的表不用来回滚。
+   */
+  const openFld = (i: number, el: HTMLElement) => {
+    const bar = filterRef.current
+    if (!bar) return
+    const r = el.getBoundingClientRect()
+    const br = bar.getBoundingClientRect()
+    const below = window.innerHeight - r.bottom - 10
+    const above = r.top - 10
+    const up = below < 300 && above > below
+    setFld({
+      i,
+      x: Math.max(2, Math.round(r.left - br.left)),
+      y: Math.round((up ? r.top - br.top - 2 : r.bottom - br.top + 2)),
+      w: Math.max(236, Math.round(Math.min(330, r.width + 52))),
+      up,
+      maxH: Math.max(220, Math.min(420, Math.round(up ? above : below)))
+    })
+    setFldQ('')
+    setFldSearch(false)
+    const cur = fieldNames.indexOf(conds[i]?.field || '')
+    setFldHi(cur > 0 ? cur : 0)
+    // 浮层自己接管键盘：打开即可 ↑↓ 选择、直接敲字搜索；并滚到当前字段那一行
+    requestAnimationFrame(() => {
+      fldRef.current?.focus()
+      fldRef.current?.querySelector('.flt-fpop-item.cur')?.scrollIntoView({ block: 'nearest' })
+    })
+  }
+
+  /** 选定字段并关闭浮层 */
+  const pickField = (f?: string) => {
+    if (!fld) return
+    if (f) patchCond(fld.i, { field: f })
+    setFld(null)
+    setFldQ('')
+    setFldSearch(false)
+  }
+
+  /** 浮层键盘：Printable = 搜索，↑↓/PgUp/PgDn 移动，Enter 确定，Esc/Tab 取消 */
+  const onFldKey = (e: React.KeyboardEvent) => {
+    if (!fld) return
+    const inSearch = (e.target as HTMLElement)?.tagName === 'INPUT'
+    const n = fldList.length
+    if (e.key === 'ArrowDown') { e.preventDefault(); setFldHi(v => (n ? (v + 1) % n : 0)) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setFldHi(v => (n ? (v - 1 + n) % n : 0)) }
+    else if (e.key === 'PageDown') { e.preventDefault(); setFldHi(v => Math.min(n - 1, v + 10)) }
+    else if (e.key === 'PageUp') { e.preventDefault(); setFldHi(v => Math.max(0, v - 10)) }
+    else if (e.key === 'Enter') { e.preventDefault(); pickField(fldList[fldHi] || conds[fld.i]?.field) }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setFld(null); setFldQ(''); setFldSearch(false) }
+    else if (e.key === 'Tab') { setFld(null); setFldQ(''); setFldSearch(false) }
+    else if (!inSearch && e.key === 'Backspace') {
+      e.preventDefault()
+      if (fldSearch) { setFldQ(q => q.slice(0, -1)); setFldHi(0) }
+    } else if (!inSearch && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // 敲字即出搜索栏（Navicat 同款）：首字符进状态，之后由搜索框自己接管输入
+      e.preventDefault()
+      setFldSearch(true)
+      setFldQ(q => q + e.key)
+      setFldHi(0)
+    }
+  }
+
+  /** 搜索栏出现后把焦点交给它，后续输入/退格交给输入框原生处理 */
+  useEffect(() => {
+    if (fld && fldSearch) fldSearchRef.current?.focus()
+  }, [fld, fldSearch])
+
+  /** 高亮项始终可见（↑↓ 到列表边缘时自动滚动） */
+  useEffect(() => {
+    if (!fld) return
+    fldRef.current?.querySelector('.flt-fpop-item.on')?.scrollIntoView({ block: 'nearest' })
+  }, [fldHi, fld])
+
+  /** 点面板其它位置关闭字段浮层 */
+  useEffect(() => {
+    if (!fld) return
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as HTMLElement | null
+      if (el?.closest('.flt-fpop') || el?.closest('.flt-field')) return
+      setFld(null); setFldQ(''); setFldSearch(false)
+    }
+    document.addEventListener('pointerdown', onDown, true)
+    return () => document.removeEventListener('pointerdown', onDown, true)
+  }, [fld])
+
+  /** 筛选面板收起时一并收起字段浮层 */
+  useEffect(() => {
+    if (!filterOpen) { setFld(null); setFldQ(''); setFldSearch(false) }
+  }, [filterOpen])
 
   /** 在第 i 行之后插入一条准则（字段自动取下一个；默认运算符与 Navicat 一致取「=」，主键行就是 id = ?） */
   const addCond = (after: number) => {
@@ -391,7 +498,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   useEffect(() => {
     if (focusIdx == null) return
     const row = filterRef.current?.querySelector<HTMLElement>(`.flt-row[data-i="${focusIdx}"]`)
-    const target = row?.querySelector<HTMLInputElement>('.flt-val:not(:disabled)') || row?.querySelector<HTMLSelectElement>('.flt-field')
+    const target = row?.querySelector<HTMLInputElement>('.flt-val:not(:disabled)') || row?.querySelector<HTMLElement>('.flt-field')
     target?.focus()
     setFocusIdx(null)
   }, [focusIdx, conds])
@@ -654,11 +761,11 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
             <input type="checkbox" className="flt-chk" checked={c.enabled !== false}
               onChange={e => toggleCond(i, e.target.checked)} title={t('启用/停用该准则')} />
             {k === 'cond' ? <>
-              <select className="flt-field" value={c.field} title={c.field}
+              <button type="button" className={`flt-field ${fld?.i === i ? 'on' : ''}`} title={c.field || t('选择字段')}
                 style={{ width: fitW(c.field, 34, 190) }}
-                onChange={e => patchCond(i, { field: e.target.value })}>
-                {(fieldNames.includes(c.field) || !c.field ? fieldNames : [c.field, ...fieldNames]).map(f => <option key={f} value={f}>{f}</option>)}
-              </select>
+                onClick={e => { const el = e.currentTarget; if (fld?.i === i) { setFld(null); setFldQ(''); setFldSearch(false) } else openFld(i, el) }}>
+                {c.field}
+              </button>
               <select className="flt-op" value={c.op} title={opLabel(c.op)}
                 style={{ width: fitW(opLabel(c.op), 26, 88) }}
                 onChange={e => patchCond(i, { op: e.target.value as FilterOp })}>
@@ -695,6 +802,38 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         </div>}
         </div>
 
+        {/* 字段下拉浮层：一屏十几项 + 敲字即出搜索栏 + 确定/取消（对齐 Navicat 的字段选择器） */}
+        {fld && conds[fld.i] && <div className={`flt-fpop ${fld.up ? 'up' : ''}`} ref={fldRef} tabIndex={-1}
+          style={{ left: fld.x, top: fld.y, width: fld.w, maxHeight: fld.maxH }}
+          onKeyDown={onFldKey}>
+          <div className="flt-fpop-list">
+            {!fldList.length && <div className="flt-sug-empty">{t('没有匹配的字段')}</div>}
+            {fldList.map((f, j) => <div key={f} className={`flt-fpop-item ${j === fldHi ? 'on' : ''} ${f === conds[fld.i]?.field ? 'cur' : ''}`}
+              title={f}
+              onMouseDown={e => e.preventDefault()}
+              onMouseEnter={() => setFldHi(j)}
+              onClick={() => pickField(f)}>
+              <span className="flt-fpop-name">{f}</span>
+              {f === conds[fld.i]?.field && <Icon name="check" size={11} />}
+            </div>)}
+          </div>
+          {fldSearch && <div className="flt-fpop-search">
+            <Icon name="search" size={12} />
+            {/* 键盘统一由浮层容器处理（输入框的按键会冒泡上来），这里不再重复挂 onKeyDown，
+                否则 ↓ 一次会走两格 */}
+            <input ref={fldSearchRef} value={fldQ} spellCheck={false} autoComplete="off" autoCorrect="off"
+              placeholder={t('搜索字段')}
+              onChange={e => { setFldQ(e.target.value); setFldHi(0) }} />
+            <span className="flt-fpop-count">{fldList.length}/{fieldNames.length}</span>
+            {!!fldQ && <button className="flt-sug-x" title={t('清除')}
+              onClick={() => { setFldQ(''); setFldHi(0); fldSearchRef.current?.focus() }}>×</button>}
+          </div>}
+          <div className="flt-fpop-actions">
+            <button className="btn primary" onClick={() => pickField(fldList[fldHi] || conds[fld.i]?.field)}>{t('确定')}</button>
+            <button className="btn" onClick={() => { setFld(null); setFldQ(''); setFldSearch(false) }}>{t('取消')}</button>
+          </div>
+        </div>}
+
         {/* 「建议值」下拉：点值框弹出该列已有值（对齐 Navicat 的取值面板），可搜索、勾选后回填 */}
         {sug && (() => {
           const kw = sugQ.trim().toLowerCase()
@@ -703,7 +842,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
             {/* Navicat 建议值面板顶部是一个「当前值」输入框：可以直接改，也可以由下面勾选回填 */}
             <div className="flt-sug-val">
               <input value={sugText} onChange={e => setSugText(e.target.value)}
-                placeholder="<?>" spellCheck={false}
+                placeholder="<?>" spellCheck={false} autoComplete="off"
                 onKeyDown={e => { if (e.key === 'Enter') applySug(); else if (e.key === 'Escape') setSug(null) }} />
             </div>
             <div className="flt-sug-title">{t('建议值:')}</div>
@@ -718,7 +857,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
             </div>
             <div className="flt-sug-search">
               <Icon name="search" size={12} />
-              <input value={sugQ} onChange={e => setSugQ(e.target.value)} placeholder={t('搜索')}
+              <input value={sugQ} onChange={e => setSugQ(e.target.value)} placeholder={t('搜索')} autoComplete="off" spellCheck={false}
                 onKeyDown={e => { if (e.key === 'Enter') applySug(); else if (e.key === 'Escape') setSug(null) }} />
               {!!sugQ && <button className="flt-sug-x" title={t('清除')} onClick={() => setSugQ('')}>×</button>}
             </div>
