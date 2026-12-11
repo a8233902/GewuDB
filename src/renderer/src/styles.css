@@ -2745,67 +2745,64 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 }
 @keyframes sqlZoomIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
-/* —— 补全弹窗（对齐 Navicat：深灰底、蓝色选中行、表图标 + 右侧库名） —— */
+/* —— 补全弹窗（对齐 DBX：紧凑两列、圆角行、选中行淡强调） —— */
 .cm-tooltip.cm-tooltip-autocomplete {
-  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 6px;
-  box-shadow: var(--shadow-pop); padding: 0; overflow: hidden;
-  min-width: 500px; max-width: min(620px, calc(100vw - 24px));
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px;
+  box-shadow: var(--shadow-pop); padding: 4px 0; overflow: hidden;
+  /* DBX 的弹窗宽度跟着内容走（min 280 / max 760）；固定 620px 会让短名字的行右侧空一大片 */
+  min-width: min(280px, calc(100vw - 24px)); max-width: min(760px, calc(100vw - 24px));
 }
 .cm-tooltip.cm-tooltip-autocomplete > ul {
-  font-family: var(--sql-font); font-size: 12px;
-  padding: 2px 0;
+  font-family: var(--sql-font); font-size: 12.5px;
+  /* width: max-content 是关键：不写它，列表会被外层收缩，
+     长字段名和类型列互相挤，出现「branch_yard_area_…」这种两头都被截断的行 */
+  width: max-content; max-width: inherit;
+  padding: 0 4px;
 }
 /*
  * CodeMirror 基础主题里 `.ͼ1 .cm-tooltip.cm-tooltip-autocomplete > ul { max-height: 10em; height: 100% }`
  * 选择器比上面这条更重，会把列表压到 120px（只露 5 行、还要滚，滚过之后首行被切一半，看着就是“错乱”）。
- * 这里用更重的选择器 + !important 把它抬回 Navicat 那种一屏十几行的高度。
+ * 这里用更重的选择器 + !important 抬到 DBX 的一屏高度（约 10 行）。
  */
 .editor-wrap .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul {
-  /* 14 行 × 22px + 上下各 2px 内边距，整个弹窗刚好切在行缝上，不会露出半行 */
-  max-height: min(312px, calc(100vh - 80px)) !important;
+  max-height: min(280px, calc(100vh - 80px)) !important;
 }
 .cm-tooltip.cm-tooltip-autocomplete > ul > li {
-  display: flex; align-items: center; height: 22px; line-height: 22px; padding: 0 8px !important;
-  border-radius: 0; color: var(--fg); overflow: hidden; white-space: nowrap;
+  display: flex; align-items: center; height: 28px; line-height: 28px; padding: 0 10px !important;
+  border-radius: 4px; color: var(--fg); font-weight: 500;
+  overflow: hidden; white-space: nowrap;
+  transition: background-color 90ms ease, color 90ms ease;
 }
 /* 浅色主题的弹窗底是纯白，原本写死的 #f8f8f8 在这里等于白字白底（对象名整列看不见） */
 .cm-tooltip.cm-tooltip-autocomplete > ul > li:hover { background: var(--panel-2); }
 .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected],
 .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]:hover {
-  background: var(--accent-fill) !important; color: #fff !important; outline: none;
+  /* DBX 的选中行是「强调色 18% 混面板 + 细边框」，不是整行实心蓝：字段名和注释都还看得清 */
+  background: color-mix(in oklch, var(--accent) 18%, var(--panel)) !important;
+  color: var(--fg) !important;
+  outline: 1px solid color-mix(in oklch, var(--accent) 42%, transparent);
+  outline-offset: -1px;
 }
-/* 三列文本：对象名（弹性）| 库.表 / 字段类型（定宽，淡）| 注释（定宽，更淡）
-   Navicat 的补全弹窗就是这样排的：短名字的行不会把后两列拉得参差不齐 */
+/* 两列：对象名（按内容收缩）| 「库.表  [类型]  -- 注释」（右对齐、淡色） */
 .cm-completionLabel {
-  font-family: var(--sql-font); font-size: 12px;
-  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-family: var(--sql-font); font-size: 12.5px;
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
 }
 .cm-completionMatchedText { color: inherit; font-weight: 700; text-decoration: none; }
 .cm-completionDetail {
-  font-family: var(--sql-font); font-size: 11px; font-style: normal;
-  flex: 0 0 190px; width: 190px; margin-left: auto; padding-left: 10px;
-  text-align: left; color: var(--fg-3);
+  font-family: var(--sql-font); font-size: 11.5px; font-style: normal;
+  flex: 0 1 auto; min-width: 0; margin-left: auto; padding-left: 14px;
+  text-align: right; color: var(--fg-3);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.cm-q-note {
-  font-family: var(--sql-font); font-size: 11px;
-  flex: 0 0 112px; width: 112px; padding-left: 10px;
-  color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
 /* CodeMirror 基础主题给 .cm-completionDetail 设了 font-style: italic，同权重下它后加载会赢，
-   这里用更重的选择器压回正体（Navicat 的类型/库名都是正体） */
+   这里用更重的选择器压回正体（DBX 的类型/注释都是正体） */
 .cm-tooltip.cm-tooltip-autocomplete > ul > li .cm-completionDetail {
   font-style: normal; margin-left: auto;
 }
-/* 字段行：第二列只有类型（varchar(36)），不需要 190px；把省下的宽度交给注释列，
-   否则「会员类型(0: 普通, 1: 会员…)」这种长注释永远只露前几个字 */
-.q-opt-property .cm-completionDetail { flex: 0 0 106px; width: 106px; }
-.q-opt-property .cm-q-note { flex: 0 0 196px; width: 196px; }
-li[aria-selected] .cm-completionDetail { color: rgba(255, 255, 255, .82); }
-li[aria-selected] .cm-q-note { color: rgba(255, 255, 255, .70); }
 /* Navicat 的表图标：淡蓝色小表格 */
 .cm-completionIcon {
-  width: 14px; height: 14px; flex: 0 0 14px; margin-right: 7px; position: relative;
+  width: 15px; height: 15px; flex: 0 0 15px; margin-right: 8px; position: relative;
   display: inline-flex; align-items: center; justify-content: center; opacity: 1;
 }
 .cm-completionIcon:before {
@@ -2825,6 +2822,55 @@ li[aria-selected] .cm-q-note { color: rgba(255, 255, 255, .70); }
 .cm-completionIcon-text, .cm-completionIcon-class { color: #79c4f0; }
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar { width: 10px; }
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-thumb { background: var(--fg-3); border: 2px solid var(--panel); border-radius: 6px; }
+/* —— 表名悬停：表结构浮层（对齐 DBX：标题 / 注释 / 搜索 / 建表语句） —— */
+.cm-tooltip.cm-tooltip-hover:has(.tbl-hover) {
+  padding: 0; overflow: hidden; background: var(--panel);
+  border: 1px solid var(--line-strong); border-radius: 8px; box-shadow: var(--shadow-pop);
+}
+.tbl-hover {
+  width: 580px; max-width: min(680px, calc(100vw - 32px));
+  font-family: var(--sql-font); color: var(--fg);
+}
+.tbl-hover-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 10px 0;
+}
+.tbl-hover-title {
+  font-size: 13px; font-weight: 600; color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tbl-hover-copy {
+  flex: 0 0 auto; font: inherit; font-size: 11px; line-height: 16px;
+  padding: 0 7px; border-radius: 4px; cursor: pointer;
+  color: var(--fg-2); background: transparent; border: 1px solid var(--line-strong);
+}
+.tbl-hover-copy:hover { color: var(--fg); background: var(--panel-2); }
+.tbl-hover-sub { padding: 3px 10px 0; font-size: 11px; color: var(--fg-3); }
+.tbl-hover-q {
+  display: block; box-sizing: border-box; width: calc(100% - 20px); height: 25px;
+  margin: 8px 10px 7px; padding: 0 8px;
+  font-family: var(--sql-font); font-size: 11.5px;
+  color: var(--fg); background: var(--input-bg);
+  border: 1px solid var(--line-strong); border-radius: 4px; outline: none;
+}
+.tbl-hover-q:focus { border-color: var(--accent-fill); }
+.tbl-hover-q::placeholder { color: var(--fg-3); }
+.tbl-hover-ddl {
+  margin: 0 10px; padding: 7px 0 8px; max-height: 360px; overflow: auto;
+  border-top: 1px solid var(--line);
+  white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2;
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.62; color: var(--fg-2);
+}
+.tbl-hover-ddl mark {
+  color: var(--fg); border-radius: 2px;
+  background: color-mix(in srgb, var(--accent-fill) 45%, transparent);
+}
+.tbl-hover-status { padding: 0 10px 6px; min-height: 14px; font-size: 10.5px; color: var(--fg-3); }
+.tbl-hover-ddl::-webkit-scrollbar { width: 10px; height: 10px; }
+.tbl-hover-ddl::-webkit-scrollbar-thumb {
+  background: var(--fg-3); border: 2px solid var(--panel); border-radius: 6px;
+}
+
 /* 浅色主题：图标和滚动条在纯白底上要压深一档，否则淡蓝/浅灰几乎看不见 */
 :root[data-theme='light'] .cm-tooltip.cm-tooltip-autocomplete { color: var(--fg); }
 :root[data-theme='light'] .cm-completionIcon:before,

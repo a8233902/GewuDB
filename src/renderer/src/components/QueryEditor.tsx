@@ -3,7 +3,7 @@ import CodeMirror from '@uiw/react-codemirror'
 import { sql, PostgreSQL, MySQL, MSSQL } from '@codemirror/lang-sql'
 import { autocompletion, closeCompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
 import { Prec, StateEffect, StateField } from '@codemirror/state'
-import { Decoration, EditorView, keymap } from '@codemirror/view'
+import { Decoration, EditorView, hoverTooltip, keymap } from '@codemirror/view'
 import { toggleComment } from '@codemirror/commands'
 import { Icon } from './Icon'
 import { useStore, tableKey } from '../store/useStore'
@@ -13,6 +13,7 @@ import { splitStatements, statementAt } from '../sqlStatements'
 import { sqlEditorExtensions } from '../sqlTheme'
 import { beautifySql } from '../sqlFormat'
 import { explainSqlError } from '../sqlHelp'
+import { buildTableDdl, createTableHoverDom, identifierAt } from '../tableHover'
 import type { QueryResult } from '@shared/types'
 import { DataGrid } from './DataGrid'
 import { StatementGrid } from './StatementGrid'
@@ -112,6 +113,88 @@ function splitQualified(text: string): string[] {
 }
 const unquoteIdent = (s: string) => s.replace(/^([`"[])|([`"\]])$/g, '').replace(/""/g, '"')
 
+/** FROM/JOIN 后面这些词是子句关键字，不是别名 */
+const ALIAS_STOP = new Set('WHERE ORDER GROUP HAVING LIMIT OFFSET ON JOIN LEFT RIGHT INNER OUTER FULL CROSS UNION USING SET VALUES FOR LOCK ASC DESC AND OR NOT SELECT'.split(' '))
+
+/**
+ * 从语句里提取 表名/别名 → 库.表。补全与悬停共用：
+ * `FROM health.tb_dept d` 之后敲 `d.` 要能出字段，鼠标停在 `d` 上也要能弹表结构。
+ * 带引号的标识符一律当表名，不拿 ALIAS_STOP 过滤 —— `order`、`set` 都是常见表名。
+ */
+function tableAliasesIn(text: string): Map<string, { db?: string; table: string }> {
+  const map = new Map<string, { db?: string; table: string }>()
+  const id = '(`[^`]*`|"[^"]*"|\\[[^\\]]+\\]|[\\w$-]+)'
+  const re = new RegExp(`\\b(?:from|join|update|into)\\s+${id}(?:\\s*\\.\\s*${id})?(?:\\s+(?:as\\s+)?${id})?`, 'gi')
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text))) {
+    const first = m[1] ? unquoteIdent(m[1]) : ''
+    const second = m[2] ? unquoteIdent(m[2]) : ''
+    const table = second || first
+    const quoted = /^[`"[]/.test((second ? m[2] : m[1]) || '')
+    if (!table || (!quoted && ALIAS_STOP.has(table.toUpperCase()))) continue
+    const hit = { db: second ? first : undefined, table }
+    map.set(table.toLowerCase(), hit)
+    const alias = m[3] ? unquoteIdent(m[3]) : ''
+    if (alias && alias.toLowerCase() !== table.toLowerCase() && !ALIAS_STOP.has(alias.toUpperCase())) map.set(alias.toLowerCase(), hit)
+  }
+  return map
+}
+
+/** 已占用的别名（表名本身不算别名） */
+function usedAliasNames(aliases: Map<string, { db?: string; table: string }>): Set<string> {
+  const out = new Set<string>()
+  for (const [key, hit] of aliases) if (key !== hit.table.toLowerCase()) out.add(key)
+  return out
+}
+
+/** 别名不能撞上的词：保留字 + 常见子句关键字 */
+const ALIAS_UNSAFE = new Set([...RESERVED_IDENTS, ...'SELECT FROM WHERE AND OR NOT IN IS NULL AS BY ON JOIN LEFT RIGHT INNER OUTER FULL CROSS UNION ORDER GROUP HAVING LIMIT OFFSET USING SET VALUES FOR LOCK ASC DESC INSERT UPDATE DELETE CREATE DROP ALTER USE SHOW DESCRIBE INTO TABLE'.toLowerCase().split(' ')])
+
+/**
+ * 表别名（对齐 DBX）：order_pe_service → ops（各段首字母），tb_add → ta，
+ * 单词表名优先「首字母+首个辅音」（user → usr），都被占用就加 2、3…
+ */
+function aliasCandidates(table: string): string[] {
+  const parts = table.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  if (parts.length > 1) {
+    const initials = parts.map(p => p[0]).join('')
+    return [initials.length >= 2 ? initials : '', parts[0].slice(0, 2), parts[0].slice(0, 3)].filter(Boolean)
+  }
+  const name = parts[0] || table.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const chars = [...name]
+  const consonants = chars.slice(1).filter(ch => /[a-z]/.test(ch) && !'aeiou'.includes(ch))
+  const out: string[] = []
+  if (chars.length <= 3) out.push(name)
+  if (chars.length >= 2 && consonants[0]) out.push(`${chars[0]}${consonants[0]}`)
+  if (chars.length >= 2) out.push(chars.slice(0, 2).join(''))
+  if (chars.length >= 3 && consonants.length >= 2) out.push(`${chars[0]}${consonants[0]}${consonants[1]}`)
+  if (chars.length >= 3) out.push(chars.slice(0, 3).join(''))
+  return out.filter(Boolean)
+}
+
+function generateTableAlias(table: string, used: Set<string>): string {
+  for (const candidate of aliasCandidates(table)) {
+    if (!ALIAS_UNSAFE.has(candidate) && !used.has(candidate)) return candidate
+    for (let i = 2; i < 100; i++) {
+      const numbered = `${candidate}${i}`
+      if (!ALIAS_UNSAFE.has(numbered) && !used.has(numbered)) return numbered
+    }
+  }
+  return ''
+}
+
+/** 当前输入位置是否处在「可以写表别名」的位置：FROM/JOIN 之后，或 FROM 的逗号列表里 */
+function aliasContextAt(before: string): boolean {
+  const tail = before.slice(Math.max(0, before.length - 400))
+  if (/(?:^|\s)(?:from|join)\s+[\w$`"[\]\.-]*$/i.test(tail)) return true
+  const lower = tail.toLowerCase()
+  const from = lower.lastIndexOf('from')
+  if (from < 0) return false
+  const list = lower.slice(from)
+  if (/\b(where|group\s+by|order\s+by|having|limit|union|on|using)\b/.test(list)) return false
+  return /,[\s\w$`"[\]\.-]*$/.test(list)
+}
+
 /**
  * 光标前的限定名（db.表.字段 / "db-with-dash".表），不含已敲的半截词。
  * 注意：`base` 是 `text` 在文档里的起始位置（补全只看光标前 400 字符的窗口）。
@@ -131,6 +214,42 @@ function qualifierBefore(text: string, base = 0): { parts: string[]; typed: stri
   if (parts.length < 2) return null
   const typedRaw = parts[parts.length - 1]
   return { parts: parts.slice(0, -1), typed: unquoteIdent(typedRaw), from: base + text.length - typedRaw.length }
+}
+
+/**
+ * 光标是否落在字符串 / 注释里（Navicat 此时不补全）。
+ * 不能用 /'[^']*$/ 这种「最后一个引号之后」的写法：遇到 `id = '1' and id`
+ * 会把闭合引号当成字符串起点，导致字符串后面的字段全部不再提示。
+ * 逐字符扫描才能正确区分成对引号、MySQL 的 \' 与标准 SQL 的 '' 转义。
+ */
+function inStringOrComment(text: string): boolean {
+  let quote = false
+  let lineComment = false
+  let blockComment = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    const n = text[i + 1]
+    if (lineComment) {
+      if (c === '\n') lineComment = false
+      continue
+    }
+    if (blockComment) {
+      if (c === '*' && n === '/') { blockComment = false; i++ }
+      continue
+    }
+    if (quote) {
+      if (c === '\\') { i++; continue }      // MySQL 反斜杠转义
+      if (c === "'") {
+        if (n === "'") { i++; continue }      // SQL 标准 '' 转义
+        quote = false
+      }
+      continue
+    }
+    if (c === "'") { quote = true; continue }
+    if (c === '-' && n === '-') { lineComment = true; i++; continue }
+    if (c === '/' && n === '*') { blockComment = true; i++; continue }
+  }
+  return quote || lineComment || blockComment
 }
 
 function reservedWordHint(sqlText: string, err: string): { word: string } | null {
@@ -210,6 +329,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const [dbs, setDbs] = useState<string[]>([])
   /** 库列表加载中：切换连接后下拉先显示「加载中…」，不要留一个空白框 */
   const [dbLoading, setDbLoading] = useState(false)
+  /**
+   * 库列表读取失败的原因（连不上 / 密码解不开 / 网络不通）。
+   * 以前这里 catch 掉不吭声，下拉里只剩「（不指定数据库）」，用户会以为「选不了库」——
+   * 必须把原因显示在下拉里并弹一条状态栏提示。
+   */
+  const [dbErr, setDbErr] = useState('')
   const [message, setMessage] = useState('')
   /** 实时运行时间（毫秒）与已取回行数 */
   const [elapsed, setElapsed] = useState(0)
@@ -403,11 +528,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
 
   // 连接切换后重新读取该连接的数据库列表（先取侧栏缓存，保证下拉秒开）
   useEffect(() => {
-    if (!connId) { setDbs([]); setDbLoading(false); return }
+    if (!connId) { setDbs([]); setDbLoading(false); setDbErr(''); return }
     let cancelled = false
     const cached = (useStore.getState().tree[`${connId}::`] || []).filter(o => o.kind === 'database').map(o => o.name)
     // 先清空再填充：避免切换连接时残留上一个连接（例如 SQLite）的库名
     setDbs(cached)
+    setDbErr('')
     setDbLoading(!cached.length)
     void window.api.meta.databases(connId).then(list => {
       if (cancelled) return
@@ -422,7 +548,14 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       }
       // Navicat 的查询窗口默认不选库：SQL 里直接写 "库名".表 或 库名.表 即可。
       // 这里只登记库列表供补全使用，绝不替用户自动选库。
-    }).catch(() => { /* 连接未打开时忽略 */ })
+    }).catch((e: any) => {
+      // 连接没建起来（密码解不开 / 网络不通）时库列表必然为空：把原因留在下拉里，别让用户对着空白框猜
+      if (cancelled) return
+      // 主进程抛的是中英双语编码串，必须过 m() 解码，否则下拉里会出现 \u0001DBI18N 原始标记
+      const msg = m(errText(e))
+      setDbErr(msg)
+      useStore.getState().toast(t('读取数据库列表失败：{msg}', { msg }), 'err')
+    })
       .finally(() => { if (!cancelled) setDbLoading(false) })
     return () => { cancelled = true }
   }, [connId, tabId, updateTab])
@@ -448,6 +581,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       title: `${t('查询')} @ ${target?.name || ''}`.trim()
     })
     setDbs([])
+    setDbErr('')
     setResult(null); setResultSets([]); setActiveRs(0)
     setError(null); setMessage(''); setEditCtx(null); setEditWhy(''); setPendingSql('')
     setElapsed(0); setLiveRows(0); setPage(1); setPendingCount(0); setEditDirty(false); lastSqlRef.current = ''
@@ -611,13 +745,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
    */
   const completion = useMemo(() => {
     const KEYWORDS = ('SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE DROP ALTER ADD COLUMN INDEX JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER HAVING LIMIT OFFSET AS AND OR NOT NULL IS IN LIKE BETWEEN DISTINCT COUNT SUM AVG MIN MAX CASE WHEN THEN ELSE END UNION ALL EXISTS USE SHOW DESCRIBE').split(' ')
-    const ALIAS_STOP = new Set('WHERE ORDER GROUP HAVING LIMIT OFFSET ON JOIN LEFT RIGHT INNER OUTER FULL CROSS UNION USING SET VALUES FOR LOCK ASC DESC AND OR NOT SELECT'.split(' '))
 
-    type Opt = { label: string; type: string; detail?: string; boost?: number; apply?: string; note?: string }
+    type Opt = { label: string; type: string; detail?: string; boost?: number; apply?: string }
     /** 需要反引号才能执行的标识符：保留字，或含连字符/空格等非 [\w$] 字符（如 healthy-shop） */
     const needsQuote = (s: string) => !/^[\w$]+$/.test(s) || RESERVED_IDENTS.has(s.toLowerCase())
-    /** detail = 弹窗第二列（库.表 / 字段类型），note = 第三列（中文注释），列宽由 CSS 固定以对齐 */
-    const mk = (label: string, type: string, detail?: string, boost = 0, note?: string): Opt => {
+    /** detail = 弹窗右侧信息（库.表 / 「表  [类型]  -- 注释」），与 DBX 同一套排法 */
+    const mk = (label: string, type: string, detail?: string, boost = 0, note?: string, alias?: string): Opt => {
       let apply: string | undefined
       if (type === 'namespace') {
         // 库名（healthy-shop）：补成 `healthy-shop`. 并带点，选中后直接进入表名补全
@@ -625,8 +758,16 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       } else if (type === 'class' || type === 'property') {
         // 表名 / 字段名（order、带连字符的视图名）同样补反引号
         apply = needsQuote(label) ? `\`${label}\`` : undefined
+        // 选表时顺手带出别名（Navicat / DBX 行为）：FROM order_pe_service → ... ops
+        if (type === 'class' && alias) apply = `${apply ?? label} ${alias}`
       }
-      return { label, type, detail, boost, apply, note }
+      return {
+        label, type,
+        // DBX 把注释直接接在 detail 尾巴上（`表  [类型]  -- 注释`），一行读完；
+        // 之前单开第三列定宽，短名字的行右侧会留一大片空白，弹窗被撑到 620px。
+        detail: note ? (detail ? `${detail}  -- ${note}` : note) : detail,
+        boost, apply
+      }
     }
     const rank = (opts: Opt[], typed: string): Opt[] => {
       const q = typed.toLowerCase()
@@ -644,30 +785,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       const byBoost = (a: Opt, b: Opt) => (b.boost || 0) - (a.boost || 0)
       return [...head.sort(byBoost), ...mid.sort(byBoost), ...byDetail.sort(byBoost)].slice(0, 60)
     }
-    /**
-     * 从已输入文本提取 表/别名 → 库.表，支持 `FROM health.tb_dept d` 后的 `d.` 补全。
-     * 表名可能本身就是关键字（`order`、`set`、`values` 都是常见表名），所以带引号的标识符
-     * 一律当成表名，不再拿 ALIAS_STOP 过滤 —— 否则 `from \`order\` o where o.` 里的别名
-     * 永远注册不上（实测 select 列表 / where 里敲 `o.` 完全不出字段）。
-     */
-    const aliasesIn = (text: string) => {
-      const map = new Map<string, { db?: string; table: string }>()
-      const id = '(`[^`]*`|"[^"]*"|\\[[^\\]]+\\]|[\\w$-]+)'
-      const re = new RegExp(`\\b(?:from|join|update|into)\\s+${id}(?:\\s*\\.\\s*${id})?(?:\\s+(?:as\\s+)?${id})?`, 'gi')
-      let m: RegExpExecArray | null
-      while ((m = re.exec(text))) {
-        const first = m[1] ? unquoteIdent(m[1]) : ''
-        const second = m[2] ? unquoteIdent(m[2]) : ''
-        const table = second || first
-        const quoted = /^[`"[]/.test((second ? m[2] : m[1]) || '')
-        if (!table || (!quoted && ALIAS_STOP.has(table.toUpperCase()))) continue
-        const hit = { db: second ? first : undefined, table }
-        map.set(table.toLowerCase(), hit)
-        const alias = m[3] ? unquoteIdent(m[3]) : ''
-        if (alias && alias.toLowerCase() !== table.toLowerCase() && !ALIAS_STOP.has(alias.toUpperCase())) map.set(alias.toLowerCase(), hit)
-      }
-      return map
-    }
+    const aliasesIn = tableAliasesIn
     /**
      * 光标所在**整条**语句（不只看光标之前）：`SELECT id, ▮ from order_pe_service` 这种
      * 「先写完整句、再回头点字段」的写法很常见，只看光标前就等于看不见 FROM，字段一个也补不出来。
@@ -681,13 +799,14 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       const win = ctx.state.sliceDoc(from, to)
       return statementAt(win, ctx.pos - from)?.text ?? win
     }
-    const tableOpts = (objs: any[], db?: string): Opt[] => objs
+    const tableOpts = (objs: any[], db?: string, aliasFor?: (name: string) => string): Opt[] => objs
       .filter(o => ['table', 'view', 'collection'].includes(o.kind))
       .map(o => mk(
         o.name, 'class',
         db ? `${db}.${o.name}` : undefined,
         0,
-        o.meta?.comment || (o.kind === 'view' ? tPlain('视图') : tPlain('表'))
+        o.meta?.comment || (o.kind === 'view' ? tPlain('视图') : tPlain('表')),
+        aliasFor?.(o.name)
       ))
     const withMatch = (opts: Opt[], typed: string, from: number): CompletionResult | null => {
       const list = rank(opts, typed)
@@ -710,12 +829,22 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         const metaTable = isMs && names.length === 2 ? `${names[0]}.${last}` : last
         const tm = await ensureTableMeta(metaDb, metaTable)
         if (ctx.aborted) return null
-        const opts = (tm?.columns || []).map((c: any) => mk(c.name, 'property', c.type, 0, c.comment))
+        // DBX 的字段行第二列是「表名 [类型]」，第三列是注释，比只显示类型更好认
+        const opts = (tm?.columns || []).map((c: any) => mk(
+          c.name, 'property',
+          `${last}  [${c.type}]`, 0,
+          c.comment
+        ))
         return withMatch(opts, typed, from)
       }
       const q = last
       const dbList = dbs.length ? dbs : await getDbs()
       if (ctx.aborted) return null
+      // 选库名里的表时也要带别名（FROM health.tb_dept → tb_dept d）
+      const allowAlias = aliasContextAt(ctx.state.sliceDoc(Math.max(0, ctx.pos - 400), ctx.pos))
+      const aliasFor = allowAlias
+        ? (name: string) => generateTableAlias(name, usedAliasNames(aliasesIn(stmtOf(ctx))))
+        : undefined
       if (dbList.includes(q) || useStore.getState().tree[`${connId}::${q}`]) {
         // 库名. → 该库的表（Navicat 截图里的 "healthy-shop". 就是这条路径）
         const cachedObjs = useStore.getState().tree[`${connId}::${q}`]
@@ -725,14 +854,16 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           if (ctx.aborted) return null
           if (idx) {
             const opts = idx.filter(o => o.database === q)
-              .map(o => mk(o.name, 'class', `${q}.${o.name}`, 0, o.comment || tPlain(o.kind === 'view' ? '视图' : '表')))
+              .map(o => mk(o.name, 'class', `${q}.${o.name}`, 0,
+                o.comment || tPlain(o.kind === 'view' ? '视图' : '表'),
+                aliasFor?.(o.name)))
             return withMatch(opts, typed, from)
           }
         }
         const objs = cachedObjs?.length ? cachedObjs : await ensureDbObjects(q)
         if (ctx.aborted) return null
         // Navicat 的补全弹窗右两列分别显示「库.表」与中文注释
-        return withMatch(tableOpts(objs, q), typed, from)
+        return withMatch(tableOpts(objs, q, aliasFor), typed, from)
       }
       // 表名. / 别名. → 字段（未指定默认库时先跨库定位这张表在哪个库）
       const hit = aliasesIn(stmtOf(ctx)).get(q.toLowerCase())
@@ -742,15 +873,18 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (!dbOf) return null
       const tm = await ensureTableMeta(dbOf, tbl)
       if (ctx.aborted) return null
-      const opts = (tm?.columns || []).map((c: any) => mk(c.name, 'property', c.type, 0, c.comment))
+      const opts = (tm?.columns || []).map((c: any) => mk(
+        c.name, 'property',
+        `${tbl}  [${c.type}]`, 0,
+        c.comment
+      ))
       return opts.length ? withMatch(opts, typed, from) : null
     }
 
     return async (ctx: CompletionContext): Promise<CompletionResult | null> => {
       const winStart = Math.max(0, ctx.pos - 400)
       const before = ctx.state.sliceDoc(winStart, ctx.pos)
-      const line = ctx.state.sliceDoc(ctx.state.doc.lineAt(ctx.pos).from, ctx.pos)
-      if (/--/.test(line) || /'[^']*$/.test(line)) return null // 注释 / 字符串里不补全
+      if (inStringOrComment(before)) return null // 注释 / 字符串里不补全（用光标前窗口，支持跨行）
       // 词边界要包含连字符，否则输入 healthy-sh 时只把 sh 当待替换词，
       // 选库名后会拼成 healthy-sheet1（把库名拆坏，Navicat 不会这样）
       const seg = /[\w$`"\[\]-]*$/.exec(before)?.[0] || ''
@@ -762,7 +896,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       const stmt = stmtOf(ctx)
 
       const word = ctx.matchBefore(/[\w$-]+$/)
-      if (!word && !ctx.explicit) return null
+      // DBX 的触发时机：停在 WHERE / AND / ON / SELECT 列表、逗号或左括号后面，
+      // 一个字母都没敲也直接弹字段列表。这里以前只认「已经敲了字符」，
+      // 所以 `WHERE ▮` 这种位置必须按 Ctrl+Space 才出候选。
+      const valueSlot = /(?:^|\s)(?:select|where|and|or|on|having|group\s+by|order\s+by|set|values)\s+$/i.test(before)
+        || /[,.(]\s*$/.test(before)
+      if (!word && !ctx.explicit && !valueSlot) return null
       const clause = /(?:^|\s)(from|join|update|into|table|describe|desc|use|show)\s+[\w$`"\[\]]*$/i.exec(before)?.[1]?.toLowerCase()
       const dbOnly = clause === 'use' || clause === 'show'
       const tableFirst = !!clause && !dbOnly
@@ -770,6 +909,13 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 库列表还没到位时（刚开窗口）也补一次，否则这里连库名都列不出来
       const dbList = dbs.length ? dbs : await getDbs()
       if (ctx.aborted) return null
+      // 选表时自动带别名；光标后面已经写了别名（FROM tb▮ t）就不再重复追加
+      const afterCursor = ctx.state.sliceDoc(ctx.pos, Math.min(ctx.state.doc.length, ctx.pos + 40))
+      const aliasAllowed = aliasContextAt(before) && !/^\s+(?:as\s+)?[\w$`"[]+/i.test(afterCursor)
+      const existingAliases = usedAliasNames(aliasesIn(stmt))
+      const aliasFor = aliasAllowed
+        ? (name: string) => generateTableAlias(name, existingAliases)
+        : undefined
 
       if (!dbOnly) {
         // 全库表名索引优先：一次 IPC 即可给出所有库的表名，不再逐库拉对象列表
@@ -781,20 +927,21 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           const boost = tableFirst ? (database ? 2 : 1) : 0
           for (const o of pool) {
             opts.push(mk(o.name, 'class', `${o.database}.${o.name}`, boost,
-              o.comment || tPlain(o.kind === 'view' ? '视图' : '表')))
+              o.comment || tPlain(o.kind === 'view' ? '视图' : '表'),
+              aliasFor?.(o.name)))
           }
         } else if (database) {
           let objs = useStore.getState().tree[`${connId}::${database}`]
           if (!objs?.length) objs = await ensureDbObjects(database)
           if (ctx.aborted) return null
-          for (const o of tableOpts(objs || [], database)) opts.push({ ...o, boost: tableFirst ? 2 : 0 })
+          for (const o of tableOpts(objs || [], database, aliasFor)) opts.push({ ...o, boost: tableFirst ? 2 : 0 })
         } else {
           // 索引不支持（非 MySQL 等）：退回逐库拉取
           const scope = dbList.slice(0, 30)
           const lists = await Promise.all(scope.map(db => ensureDbObjects(db)))
           if (ctx.aborted) return null
           scope.forEach((db, i) => {
-            for (const o of tableOpts(lists[i], db)) opts.push({ ...o, boost: tableFirst ? 1 : 0 })
+            for (const o of tableOpts(lists[i], db, aliasFor)) opts.push({ ...o, boost: tableFirst ? 1 : 0 })
           })
         }
       }
@@ -814,7 +961,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           const tm = await ensureTableMeta(dbOf, hit.table)
           if (ctx.aborted) return null
           // 字段优先于表名：在 SELECT 列表里补的是列，不是再挑一张表（表名会把前 60 项占满）
-          for (const c of tm?.columns || []) opts.push(mk(c.name, 'property', c.type, 3, c.comment))
+          // 第二列带表名 + 类型、第三列带注释，多表 JOIN 时才分得清这个字段来自哪张表
+          for (const c of tm?.columns || []) opts.push(mk(
+            c.name, 'property',
+            `${hit.table}  [${c.type}]`, 3,
+            c.comment
+          ))
         }
         for (const k of KEYWORDS) opts.push(mk(k, 'keyword', undefined, 1))
       }
@@ -822,6 +974,77 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       return withMatch(opts, typed, word ? word.from : ctx.pos)
     }
   }, [connId, database, dbs, ensureDbObjects, ensureTableMeta, resolveTableDb, getDbs, getTableIndex])
+
+  /**
+   * 表名悬停 → 表结构浮层（对齐 DBX / Navicat）。
+   * 支持 FROM/JOIN 后的表名、`库.表`、以及语句里定义过的别名；
+   * 别名.字段 这种限定列不会当成表名弹整张表。DDL 优先用元数据里的 SHOW CREATE TABLE 原文。
+   */
+  const tableHover = useMemo(() => hoverTooltip(async (view, pos) => {
+    if (!connId) return null
+    const docText = view.state.doc.toString()
+    const hit = identifierAt(docText, pos)
+    if (!hit || !hit.parts.length) return null
+    const stmt = statementAt(docText, hit.from)?.text ?? docText
+    const aliases = tableAliasesIn(stmt)
+    const isMs = conn?.type === 'mssql'
+    let table = ''
+    let metaTable = ''
+    let db = ''
+
+    if (hit.parts.length >= 2) {
+      const first = hit.parts[0]
+      const last = hit.parts[hit.parts.length - 1]
+      const aliasHit = aliases.get(first.toLowerCase())
+      // ops.balance_id：别名限定的字段，不弹表结构
+      if (aliasHit && aliasHit.table.toLowerCase() !== last.toLowerCase()) return null
+      table = last
+      if (isMs) {
+        // SQL Server 两段是「架构.表」，三段才是「库.架构.表」
+        metaTable = hit.parts.slice(-2).join('.')
+        db = hit.parts.length >= 3 ? hit.parts[0] : (database || '')
+      } else {
+        metaTable = last
+        db = first
+      }
+    } else {
+      const name = hit.parts[0]
+      const aliasHit = aliases.get(name.toLowerCase())
+      if (aliasHit) {
+        table = aliasHit.table
+        metaTable = table
+        db = aliasHit.db || ''
+      } else {
+        const idx = await getTableIndex()
+        const found = idx?.find(o => o.name.toLowerCase() === name.toLowerCase())
+        if (!found) return null
+        table = found.name
+        metaTable = found.name
+        db = found.database
+      }
+    }
+    if (!table) return null
+    if (!db) db = database || await window.api.meta.locateTable(connId, table).catch(() => '')
+    if (!db) return null
+    const tm = await ensureTableMeta(db, metaTable)
+    if (!tm) return null
+    const ddl = (tm.ddl && String(tm.ddl).trim()) || buildTableDdl(conn?.type, table, tm)
+    if (!ddl) return null
+    return {
+      pos: hit.from,
+      end: hit.to,
+      above: true,
+      create: () => ({
+        dom: createTableHoverDom({
+          table,
+          kind: tm.kind,
+          comment: tm.comment,
+          ddl,
+          onCopy: (text: string) => { void copyToClipboard(text) }
+        })
+      })
+    }
+  }, { hoverTime: 350, hideOnChange: true }), [connId, database, conn, ensureTableMeta, getTableIndex])
 
   const dialect = useMemo(() => {
     if (!conn) return [sql()]
@@ -839,29 +1062,15 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     EditorView.updateListener.of(u => {
       if (u.selectionSet || u.docChanged) setHasSelection(!u.state.selection.main.empty)
     }),
+    tableHover,
     autocompletion({
       override: [completion],
       activateOnTyping: settings.autoComplete !== false,
       maxRenderedOptions: 50,
       icons: true,
-      // 行 class 带上类型：表行（class）第二列要放「库.表」、字段行（property）第二列只是类型，
-      // 两者列宽不同才对得齐又不留大片空白
-      optionClass: (c: any) => `q-opt q-opt-${c.type || 'text'}`,
-      // Navicat 式三列：对象名 | 库.表（字段则是类型）| 中文注释。
-      // 前两列由内置渲染负责（icon 20 / label 50 / detail 80），注释列插在 90 位，
-      // 三列都用固定宽度，起点才会逐行对齐（见 styles.css 的 .cm-q-note）
-      addToOptions: [{
-        position: 90,
-        render(c: any) {
-          if (!c?.note) return null
-          const el = document.createElement('span')
-          el.className = 'cm-q-note'
-          el.textContent = c.note
-          // 长注释列会被省略号截断，鼠标停上去能看全文
-          el.title = c.note
-          return el
-        }
-      }]
+      // 行 class 带上类型：表行（class）与字段行（property）用同一套两列排布，
+      // 与 DBX 一致（对象名 | 「库.表  [类型]  -- 注释」），不再单开定宽注释列
+      optionClass: (c: any) => `q-opt q-opt-${c.type || 'text'}`
     }),
     // 必须抢在 CodeMirror 默认 Mod-Enter（插入换行）之前，否则 Ctrl+Enter 会先塞空行
     Prec.highest(keymap.of([
@@ -880,7 +1089,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     editorFindActive,
     editorFindDeco,
     ...sqlEditorExtensions(effectiveTheme(settings) === 'dark', syntaxOff, onZoom)
-  ], [dialect, completion, settings.autoComplete, settings.theme, settings.editorWordWrap, syntaxOff, onZoom])
+  ], [dialect, completion, tableHover, settings.autoComplete, settings.theme, settings.editorWordWrap, syntaxOff, onZoom])
 
   /**
    * 取出要执行的部分（对齐 Navicat 的「运行」）：
@@ -1405,13 +1614,17 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           </select>
           <Icon name="chevron" size={11} color="var(--fg-3)" />
         </label>
-        {conn?.type !== 'sqlite' && <label className="q-target" title={t('数据库')}>
+        {conn?.type !== 'sqlite' && <label className="q-target" title={dbErr || t('数据库')}>
           <Icon name="cylinderW" size={12} color="var(--fg-3)" />
           <select className="q-pick" value={database || ''} onChange={e => switchDb(e.target.value)}>
             <option value="">{t('（不指定数据库）')}</option>
             {/* 当前库不在列表里（刚切连接/库被删）时也要显示出来，避免下拉变空白 */}
             {database && !dbs.includes(database) ? <option value={database}>{database}</option> : null}
             {dbLoading && !dbs.length ? <option value="" disabled>{t('加载中…')}</option> : null}
+            {/* 读取失败时把原因写进下拉：否则列表为空，看着就像「选不了库」 */}
+            {!dbLoading && dbErr && !dbs.length
+              ? <option value="" disabled>{t('读取失败：{msg}', { msg: dbErr })}</option>
+              : null}
             {dbs.map(d => <option key={d} value={d}>{d}</option>)}
           </select>
           <Icon name="chevron" size={11} color="var(--fg-3)" />

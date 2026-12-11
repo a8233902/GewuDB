@@ -1,6 +1,6 @@
 ﻿import { safeStorage } from 'electron'
 import { log } from './log'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, renameSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes, createCipheriv, createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto'
 import { configDir, dataRoot } from './paths'
@@ -36,15 +36,49 @@ function ensureDir(): void {
  * 加密密钥：优先用 Electron safeStorage（Windows DPAPI / macOS Keychain / Linux libsecret）
  * 保护主密钥，使密钥与本机当前用户绑定。
  */
-function machineKey(): Buffer {
+/**
+ * 坏密钥的善后：改名留档（只留一份）、清掉旧的重复备份。
+ * 绝不能默默覆盖 —— 万一是「以管理员运行/换用户」这种可恢复场景，
+ * 留档文件还能手工放回；但也不能每次都复制一份，否则 config 目录几秒钟就被刷满。
+ */
+function archiveBrokenKey(osWrapped: string): void {
+  const bad = `${osWrapped}.bad`
+  try {
+    if (!existsSync(bad)) renameSync(osWrapped, bad)
+    else unlinkSync(osWrapped)
+  } catch (e) { log.warn('store', e) }
+  try {
+    const dir = configDir()
+    for (const f of readdirSync(dir)) {
+      if (f.startsWith('.key.os.bak-')) { try { rmSync(join(dir, f)) } catch (e2) { log.warn('store', e2) } }
+    }
+  } catch (e) { log.warn('store', e) }
+}
+
+function machineKey(forWrite = false): Buffer {
   ensureDir()
   const osWrapped = KEY_FILE + '.os'
   // 新格式：主密钥本身由系统凭据存储加密，拿走整个目录也无法解开
   if (existsSync(osWrapped)) {
     try {
       const raw = readFileSync(osWrapped)
-      return Buffer.from(safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(raw) : raw.toString('utf8').trim(), 'base64')
-    } catch (e) { log.warn('store', e); /* 回退到文件方式再试 */ }
+      if (safeStorage.isEncryptionAvailable()) return Buffer.from(safeStorage.decryptString(raw), 'base64')
+      // 没有系统凭据存储（个别精简系统/容器）时，文件里就是裸 base64
+      return Buffer.from(raw.toString('utf8').trim(), 'base64')
+    } catch (e) {
+      // 先排除「其实是裸 base64」：44 字符的 base64 被当成 OSCrypt 密文解析必然失败
+      const asText = readFileSync(osWrapped).toString('utf8').trim()
+      if (/^[A-Za-z0-9+/]{43}=?$/.test(asText)) {
+        log.warn('store', '主密钥以裸 base64 形式存放，按明文读取')
+        return Buffer.from(asText, 'base64')
+      }
+      // 只读场景：不解密、不重建、不写任何文件 —— 交给调用方按「凭据失效」处理
+      if (!forWrite) throw new CredentialError()
+      // 用户正在主动保存，却连主密钥都读不出来：留档（只留一份）后重建。
+      // 已存的密码此时本就解不开，界面会把它们标成「需重新输入」。
+      log.warn('store', `凭据主密钥无法解密，已留档并重新生成：${e instanceof Error ? e.message : e}`)
+      archiveBrokenKey(osWrapped)
+    }
   }
   if (existsSync(KEY_FILE)) {
     const old = Buffer.from(readFileSync(KEY_FILE, 'utf8').trim(), 'base64')
@@ -78,15 +112,20 @@ export class CredentialError extends Error {
 }
 
 let cachedKey: Buffer | null = null
-function key(): Buffer {
-  if (!cachedKey) cachedKey = machineKey()
+/**
+ * @param forWrite 只有「用户主动保存」才允许在主密钥解不开时重建密钥。
+ *   读取/列表/连接一律传 false：绝不在用户没操作的时候动 `.key.os`，
+ *   否则打开一次应用就可能把可恢复的密钥换掉、连带废掉所有已存密码。
+ */
+function key(forWrite = false): Buffer {
+  if (!cachedKey) cachedKey = machineKey(forWrite)
   return cachedKey
 }
 
 export function encrypt(plain: string): string {
   if (!plain) return ''
   const iv = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', key(), iv)
+  const cipher = createCipheriv('aes-256-gcm', key(true), iv)
   const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
   const tag = cipher.getAuthTag()
   return `enc:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`
@@ -108,13 +147,18 @@ export function decrypt(cipherText: string): string {
   try { return decryptRaw(cipherText) } catch (e) { log.warn('store', e); throw e }
 }
 
-/** 导出用：把连接里所有凭证字段一起加密 */
+/**
+ * 导出用：把连接里所有凭证字段一起加密。
+ * 已经是密文的值（mergeSecrets 在「密码未改动」时原样带回的旧密文）必须直接沿用 ——
+ * 否则会被再加密一层，读出来就是 `enc:...` 这串乱码，等于把用户密码悄悄改坏。
+ */
 function sealConnection(c: ConnectionConfig): ConnectionConfig {
+  const seal = (v?: string): string => (!v ? '' : v.startsWith('enc:') ? v : encrypt(v))
   return {
     ...c,
-    password: encrypt(c.password),
-    ssh: c.ssh ? { ...c.ssh, password: encrypt(c.ssh.password), passphrase: encrypt(c.ssh.passphrase || '') } : undefined,
-    http: c.http ? { ...c.http, password: encrypt(c.http.password || '') } : undefined
+    password: seal(c.password),
+    ssh: c.ssh ? { ...c.ssh, password: seal(c.ssh.password), passphrase: seal(c.ssh.passphrase || '') } : undefined,
+    http: c.http ? { ...c.http, password: seal(c.http.password || '') } : undefined
   }
 }
 
