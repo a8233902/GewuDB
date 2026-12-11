@@ -745,6 +745,16 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
    */
   const completion = useMemo(() => {
     const KEYWORDS = ('SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE DROP ALTER ADD COLUMN INDEX JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER HAVING LIMIT OFFSET AS AND OR NOT NULL IS IN LIKE BETWEEN DISTINCT COUNT SUM AVG MIN MAX CASE WHEN THEN ELSE END UNION ALL EXISTS USE SHOW DESCRIBE').split(' ')
+    /** 内置片段（对齐 DBX 的 snippet）：敲前缀就给出整段模板，回车直接铺开多行 */
+    const SNIPPETS = [
+      { body: 'SELECT *\nFROM table\nLIMIT 100;' },
+      { body: 'INSERT INTO table (columns)\nVALUES (values);' },
+      { body: 'UPDATE table\nSET column = value\nWHERE condition;' },
+      { body: 'DELETE FROM table\nWHERE condition;' },
+      { body: 'WITH name AS (\n  SELECT columns\n  FROM table\n)\nSELECT *\nFROM name;' },
+      { body: 'JOIN table ON left_column = right_column' },
+      { body: 'CASE\n  WHEN condition THEN value\n  ELSE default\nEND' }
+    ]
 
     type Opt = { label: string; type: string; detail?: string; boost?: number; apply?: string }
     /** 需要反引号才能执行的标识符：保留字，或含连字符/空格等非 [\w$] 字符（如 healthy-shop） */
@@ -967,6 +977,16 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             `${hit.table}  [${c.type}]`, 3,
             c.comment
           ))
+        }
+        // DBX 的片段建议（sel → select * from table LIMIT 100;）：只在已经敲了前缀时才给，
+        // 否则 `WHERE ▮` 这种空位会把整段模板排到字段列表最前面，反而挡住要补的字段。
+        if (typed) {
+          const q = typed.toLowerCase()
+          for (const s of SNIPPETS) {
+            const one = s.body.replace(/\s+/g, ' ').trim()
+            if (!one.toLowerCase().startsWith(q)) continue
+            opts.push({ ...mk(one, 'snippet', undefined, 6), apply: s.body })
+          }
         }
         for (const k of KEYWORDS) opts.push(mk(k, 'keyword', undefined, 1))
       }

@@ -2745,19 +2745,20 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 }
 @keyframes sqlZoomIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
-/* —— 补全弹窗（对齐 DBX：紧凑两列、圆角行、选中行淡强调） —— */
+/* —— 补全弹窗（逐项对齐 DBX：行高 27 / 圆角 4 / 选中淡填充 + 细边框 / 按类型着色的线性图标） —— */
 .cm-tooltip.cm-tooltip-autocomplete {
-  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px;
-  box-shadow: var(--shadow-pop); padding: 4px 0; overflow: hidden;
-  /* DBX 的弹窗宽度跟着内容走（min 280 / max 760）；固定 620px 会让短名字的行右侧空一大片 */
+  background: var(--panel);
+  border: 1px solid color-mix(in oklch, var(--line-strong) 82%, var(--fg) 18%);
+  border-radius: 6px; box-shadow: var(--shadow-pop);
+  color: var(--fg); padding: 4px 0; overflow: hidden;
+  /* DBX 的弹窗宽度跟着内容走（min 280 / max 760），不是固定一档 */
   min-width: min(280px, calc(100vw - 24px)); max-width: min(760px, calc(100vw - 24px));
 }
 .cm-tooltip.cm-tooltip-autocomplete > ul {
   font-family: var(--sql-font); font-size: 12.5px;
   /* width: max-content 是关键：不写它，列表会被外层收缩，
      长字段名和类型列互相挤，出现「branch_yard_area_…」这种两头都被截断的行 */
-  width: max-content; max-width: inherit;
-  padding: 0 4px;
+  width: max-content; max-width: inherit; padding: 0 4px;
 }
 /*
  * CodeMirror 基础主题里 `.ͼ1 .cm-tooltip.cm-tooltip-autocomplete > ul { max-height: 10em; height: 100% }`
@@ -2768,58 +2769,85 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   max-height: min(280px, calc(100vh - 80px)) !important;
 }
 .cm-tooltip.cm-tooltip-autocomplete > ul > li {
-  display: flex; align-items: center; height: 28px; line-height: 28px; padding: 0 10px !important;
-  border-radius: 4px; color: var(--fg); font-weight: 500;
+  display: flex; align-items: center; height: 26px; line-height: 26px; padding: 0 8px !important;
+  border-radius: 4px; color: var(--fg); font-weight: 520;
   overflow: hidden; white-space: nowrap;
   transition: background-color 90ms ease, color 90ms ease;
 }
-/* 浅色主题的弹窗底是纯白，原本写死的 #f8f8f8 在这里等于白字白底（对象名整列看不见） */
-.cm-tooltip.cm-tooltip-autocomplete > ul > li:hover { background: var(--panel-2); }
+/* 悬停只提亮一点点：DBX 的 hover 面几乎看不出来，写死 #f8f8f8 在浅色主题里还会变成白底白字 */
+.cm-tooltip.cm-tooltip-autocomplete > ul > li:hover {
+  background: color-mix(in oklch, var(--fg) 7%, var(--panel));
+}
+/* 选中行 = 强调色 14% 混面板 + 22% 细边框。之前用 18% 底 + 42% 描边，
+   在深色主题下会画出一圈很亮的圆角蓝框，看着像个按钮而不是列表行。 */
 .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected],
 .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]:hover {
-  /* DBX 的选中行是「强调色 18% 混面板 + 细边框」，不是整行实心蓝：字段名和注释都还看得清 */
-  background: color-mix(in oklch, var(--accent) 18%, var(--panel)) !important;
+  background: color-mix(in oklch, var(--accent) 14%, var(--panel)) !important;
   color: var(--fg) !important;
-  outline: 1px solid color-mix(in oklch, var(--accent) 42%, transparent);
+  outline: 1px solid color-mix(in oklch, var(--accent) 22%, transparent);
   outline-offset: -1px;
 }
-/* 两列：对象名（按内容收缩）| 「库.表  [类型]  -- 注释」（右对齐、淡色） */
+/* 两列：对象名（DBX 的 8ch 起步宽度）| 「表  [类型]  -- 注释」，紧随其后、左对齐淡色 */
 .cm-completionLabel {
-  font-family: var(--sql-font); font-size: 12.5px;
-  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-family: var(--sql-font); font-size: 12.5px; color: inherit; font-weight: 520;
+  flex: 0 1 auto; min-width: 8ch; overflow: hidden; text-overflow: ellipsis;
 }
-.cm-completionMatchedText { color: inherit; font-weight: 700; text-decoration: none; }
+/* DBX 的命中片段是蓝色加粗，其余保持正文色 */
+.cm-completionMatchedText { color: #4d8dff; font-weight: 700; text-decoration: none; }
+:root[data-theme='light'] .cm-completionMatchedText { color: #1d84f5; }
 .cm-completionDetail {
-  font-family: var(--sql-font); font-size: 11.5px; font-style: normal;
-  flex: 0 1 auto; min-width: 0; margin-left: auto; padding-left: 14px;
-  text-align: right; color: var(--fg-3);
+  font-family: var(--sql-font); font-size: 11.5px; font-style: normal; font-weight: 500;
+  flex: 1 1 0; min-width: 0; margin-left: 10px;
+  text-align: left; color: color-mix(in oklch, var(--fg) 68%, var(--panel));
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 /* CodeMirror 基础主题给 .cm-completionDetail 设了 font-style: italic，同权重下它后加载会赢，
    这里用更重的选择器压回正体（DBX 的类型/注释都是正体） */
 .cm-tooltip.cm-tooltip-autocomplete > ul > li .cm-completionDetail {
-  font-style: normal; margin-left: auto;
+  font-style: normal;
 }
-/* Navicat 的表图标：淡蓝色小表格 */
+/* 片段行（select * from table…）：对象名压暗一档，和可直接执行的表名/字段区分开 */
+.cm-tooltip.cm-tooltip-autocomplete > ul > li:has(.cm-completionIcon-snippet) .cm-completionLabel { color: var(--fg-2); }
+/* —— 补全图标：用掩膜画线性图标（DBX 同一套 lucide 形状），比之前的手绘方块清楚 —— */
 .cm-completionIcon {
-  width: 15px; height: 15px; flex: 0 0 15px; margin-right: 8px; position: relative;
-  display: inline-flex; align-items: center; justify-content: center; opacity: 1;
+  --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 4h8M8 9h8M8 14h8M8 19h8'/%3E%3C/svg%3E");
+  width: 15px; height: 15px; flex: 0 0 15px; margin-right: 7px; position: relative;
+  display: inline-flex; align-items: center; justify-content: center;
+  overflow: hidden; opacity: 1; color: var(--fg-3);
 }
 .cm-completionIcon:before {
-  content: ''; display: block; width: 12px; height: 12px; border-radius: 2px;
-  background: #79c4f0; opacity: 1;
+  content: ''; position: absolute; left: 0; top: 0; width: 15px; height: 15px;
+  background-color: currentColor;
+  -webkit-mask-image: var(--ic); mask-image: var(--ic);
+  -webkit-mask-position: center; mask-position: center;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+  -webkit-mask-size: 14px 14px; mask-size: 14px 14px;
 }
-.cm-completionIcon:after {
-  content: ''; position: absolute; left: 2px; right: 2px; top: 3px; height: 6px;
-  background: repeating-linear-gradient(to bottom, #fff 0 1px, transparent 1px 3px);
+/* 基础主题按类型给 :after 塞了「□ / ⬒ / ⋈」这类字形（截图里那个菱形就是它），
+   和我们画的掩膜图标叠在一起就是两个图标。CodeMirror 的按类型规则选择器更重，
+   这里必须用 !important 才压得住。 */
+.cm-tooltip.cm-tooltip-autocomplete .cm-completionIcon:after { content: none !important; display: none !important; }
+.cm-completionIcon-keyword {
+  --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 7l-5 5 5 5M15 7l5 5-5 5'/%3E%3C/svg%3E");
 }
-.cm-completionIcon-class:before    { background: #79c4f0; }
-.cm-completionIcon-property:before { width: 3px; height: 11px; border-radius: 2px; background: var(--green); }
-.cm-completionIcon-property:after  { display: none; }
-.cm-completionIcon-namespace:before{ border-radius: 2px; width: 12px; height: 12px; background: #79c4f0; }
-.cm-completionIcon-keyword:before  { width: 9px; height: 9px; border-radius: 2px; transform: rotate(45deg); background: #79c4f0; }
-.cm-completionIcon-keyword:after   { display: none; }
-.cm-completionIcon-text, .cm-completionIcon-class { color: #79c4f0; }
+.cm-completionIcon-function {
+  --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4v7a5 5 0 0 0 5 5h7M14 12l4 4-4 4'/%3E%3C/svg%3E");
+}
+.cm-completionIcon-snippet {
+  --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 4H8a2 2 0 0 0-2 2v3a2 2 0 0 1-2 2 2 2 0 0 1 2 2v3a2 2 0 0 0 2 2h1M15 4h1a2 2 0 0 1 2 2v3a2 2 0 0 0 2 2 2 2 0 0 0-2 2v3a2 2 0 0 1-2 2h-1'/%3E%3C/svg%3E");
+}
+/* 表 / 视图：表格网格（主色蓝） */
+.cm-completionIcon-class, .cm-completionIcon-type, .cm-completionIcon-text {
+  --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4' width='18' height='16' rx='2'/%3E%3Cpath d='M3 10h18M10 10v10'/%3E%3C/svg%3E");
+}
+/* 字段：竖排细条（列） */
+.cm-completionIcon-property, .cm-completionIcon-field {
+  --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 4v16M12 4v10M17 4v16'/%3E%3C/svg%3E");
+}
+/* 库 / 架构：圆柱 */
+.cm-completionIcon-namespace, .cm-completionIcon-schema {
+  --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cellipse cx='12' cy='6' rx='7' ry='3'/%3E%3Cpath d='M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3'/%3E%3C/svg%3E");
+}
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar { width: 10px; }
 .cm-tooltip.cm-tooltip-autocomplete > ul::-webkit-scrollbar-thumb { background: var(--fg-3); border: 2px solid var(--panel); border-radius: 6px; }
 /* —— 表名悬停：表结构浮层（对齐 DBX：标题 / 注释 / 搜索 / 建表语句） —— */
