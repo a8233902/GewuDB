@@ -7,8 +7,7 @@ import { copyToClipboard } from '../utils/clipboard'
 type Batch = NonNullable<QueryResult['batches']>[number]
 
 /**
- * DML 才报「Affected rows: N」，DDL 报 OK —— 与 Navicat 的信息列一致
- * （Navicat 即使在中文界面里「信息」列也用英文 Affected rows，这里照搬）
+ * DML 才报「Affected rows: N」，DDL 报 OK ——
  */
 const DML_RE = /^(insert|update|delete|replace|merge|upsert|truncate)\b/i
 
@@ -34,7 +33,7 @@ function stripLeadingComments(sql: string): string {
 }
 
 /**
- * 查询时间：Navicat 对很快的语句给三位小数（0.004s），慢的给两位（1.23s）。
+ * 查询时间：对很快的语句给三位小数（0.004s），慢的给两位（1.23s）。
  */
 function fmtTime(ms: number): string {
   if (!ms) return '0s'
@@ -42,9 +41,9 @@ function fmtTime(ms: number): string {
 }
 
 /**
- * 多语句执行结果网格：照抄 Navicat 的「查询 / 信息 / 查询时间」三列。
+ * 多语句执行结果网格：「查询 / 信息 / 查询时间」三列。
  *
- * 每条语句单独一行，展示影响行数、耗时与状态（Navicat 式）。
+ * 每条语句单独一行，展示影响行数、耗时与状态。
  *
  * 每行的状态由 batch.status 决定：
  *   ok        成功（DML 报受影响行数，DDL 报 OK）
@@ -56,7 +55,7 @@ export function StatementGrid({ batches, live, onLocate }: {
   batches: Batch[]
   /** 正在执行的那一条（主进程逐条推送过程中的「当前语句」），没有则不显示 */
   live?: { index: number; total: number; sql: string } | null
-  /** 双击某行时执行：在编辑器里选中对应的那条语句（Navicat 同款） */
+  /** 双击某行时执行：在编辑器里选中对应的那条语句 */
   onLocate?: (index: number) => void
 }) {
   const { t } = useI18n()
@@ -66,7 +65,7 @@ export function StatementGrid({ batches, live, onLocate }: {
 
   /**
    * 跟着最后一行走：脚本几十条时，用户要的是「现在跑到哪了」，
-   * 停在上一条不动等于没有执行过程信息（Navicat 的「信息」页也是自动追到底）。
+   * 停在上一条不动等于没有执行过程信息。
    * 用 rAF 推到下一帧再滚：刚加进来的那一行这时才算进 scrollHeight，
    * 直接设 scrollTop 会差一行，最后一条永远露不出来。
    */
@@ -78,7 +77,7 @@ export function StatementGrid({ batches, live, onLocate }: {
   }, [batches.length, live?.index])
 
   const rows = useMemo(() => batches.map(b => {
-    // Navicat 的「查询」列不带结尾分号、多余空白压成一个空格
+    // 「查询」列不带结尾分号、多余空白压成一个空格
     const sql = b.sql.replace(/\s+/g, ' ').replace(/;\s*$/, '').trim()
     const status = b.status || (b.ok ? 'ok' : 'error')
     let info: string
@@ -159,7 +158,7 @@ export function StatementGrid({ batches, live, onLocate }: {
         </table>
       </div>
       {/* 汇总行：脚本被中途失败/停止时，光看行数不知道一共几条、后面还有几条没跑；
-          单条语句（Navicat 同样）不显示这一行，只有「查询 / 信息 / 查询时间」三列。
+          单条语句不显示这一行，只有「查询 / 信息 / 查询时间」三列。
           必须是滚动容器之外的独立一行，避免覆盖数据行 */}
       {(rows.length > 1 || !!live) && <div className="stmt-foot">
         <span>{done < totalCount

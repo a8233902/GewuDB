@@ -4,7 +4,7 @@ import { useI18n } from '../i18n'
 
 /**
  * 文档树视图：把一行（尤其 MongoDB 嵌套文档）展开成可折叠的层级，
- * 对应 Navicat 数据查看器的「树视图」。
+ * 数据查看器的「树视图」。
  */
 function Node({ name, value, depth }: { name: string; value: any; depth: number }) {
   const [open, setOpen] = useState(depth < 2)

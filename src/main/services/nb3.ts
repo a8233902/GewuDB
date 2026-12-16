@@ -3,18 +3,18 @@ import { existsSync, openSync, readSync, closeSync, statSync } from 'node:fs'
 import { gzipSync, gunzipSync } from 'node:zlib'
 
 /**
- * .nb3 备份容器（Navicat 风格单文件备份）
+ * .nb3 备份容器（单文件备份）
  *
- * Navicat 的备份文件是 .nb3：单个文件、内部压缩、自带元信息，列表里能直接显示
+ * 备份文件是 .nb3：单个文件、内部压缩、自带元信息，列表里能直接显示
  * 备份名/时间/大小/注释，还原时无需再让用户去找 .sql 文件。真实的 .nb3 是
- * Navicat 私有二进制容器，这里实现同样「单文件 + 压缩 + 自描述」的容器：
+ * 私有二进制容器，这里实现同样「单文件 + 压缩 + 自描述」的容器：
  *
  *   [0..4)   magic  'NB3\0'
  *   [4..8)   uint32LE  manifest 字节长度
  *   [8..)    manifest JSON (utf8)
  *   其后      gzip 压缩的正文（SQL 脚本 / MongoDB JSON Lines）
  *
- * 读取时先看魔数，非本格式（例如真的 Navicat .nb3）给出明确提示，而不是把
+ * 读取时先看魔数，非本格式给出明确提示，而不是把
  * 二进制当 SQL 执行。
  */
 
@@ -38,7 +38,7 @@ export interface Nb3Meta {
   /** 容器版本 */
   version: number
   createdAt: string
-  /** 备份开始 / 结束时间（Navicat 还原向导会显示这两个时间） */
+  /** 备份开始 / 结束时间 */
   startedAt?: string
   finishedAt?: string
   connType: string
@@ -128,15 +128,15 @@ export function readBackupBody(filePath: string): string {
   return buf.toString('utf8')
 }
 
-/** 判断文件是否是「Navicat 原生 .nb3」（魔数不是 NB3\0，但扩展名是 .nb3） */
+/** 判断文件是否是（魔数不是 NB3\0，但扩展名是 .nb3） */
 export function isForeignNb3(filePath: string): boolean {
   if (!isNb3Name(filePath)) return false
   return !sniffNb3(filePath)
 }
 
 export const NB3_FOREIGN_HINT =
-  '这是 Navicat 自己生成的 .nb3（私有二进制容器），GewuDB 无法直接解包。\n' +
-  '请先在 Navicat 里右键备份 →「提取 SQL」，再用导出的 .sql 还原；或在新版本中直接用 GewuDB 生成的 .nb3。'
+  '这是 其他工具 生成的 .nb3（私有二进制容器），GewuDB 无法直接解包。\n' +
+  '请先在 其他工具 里右键备份 →「提取 SQL」，再用导出的 .sql 还原；或在新版本中直接用 GewuDB 生成的 .nb3。'
 
 function readFileBuffer(filePath: string): Buffer {
   // 避免把 fs 全量 import 到顶部，保持与其它服务一致的写法

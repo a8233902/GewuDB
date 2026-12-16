@@ -13,7 +13,7 @@ export type ContextMenuItem =
       disabled?: boolean
       /** 前置颜色圆点（用于「颜色」子菜单） */
       dot?: string
-      /** 子菜单项（悬停展开，Navicat 风格 ▶） */
+      /** 子菜单项（悬停展开 ▶） */
       children?: ContextMenuItem[]
       onClick?: () => void
     }
@@ -21,7 +21,7 @@ export type ContextMenuItem =
 type SubState = { items: ContextMenuItem[]; left: number; top: number } | null
 
 /**
- * 通用右键上下文菜单 —— Navicat 风格。
+ * 通用右键上下文菜单 。
  * 通过 x/y（视口坐标）定位到鼠标位置，自动翻转避免超出窗口边缘。
  * 支持一级子菜单（悬停展开），用于「颜色」等分组。
  */
@@ -110,7 +110,7 @@ export function ContextMenu({ x, y, items, onClose, alignRight, anchorRef }: {
           cancelSubClose()
           // level 表示该项所在层级：主菜单=1（展开一级），一级子菜单=2（展开二级）
           if (hasSub) { openSub(e, it2.children!, level === 1 ? 1 : 2); return }
-          // 滑到没有子菜单的项：主菜单里连一级子菜单一起收起（Navicat 行为，不能等 mouseleave），
+          // 滑到没有子菜单的项：主菜单里连一级子菜单一起收起（不能等 mouseleave），
           // 子菜单里只收起更深的一层，否则当前子菜单会自己消失、鼠标还在里面
           if (inSub) { setSub2(null); return }
           setSub(null)

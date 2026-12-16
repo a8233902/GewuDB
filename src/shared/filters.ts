@@ -1,5 +1,5 @@
 /**
- * 筛选面板的准则模型（与 Navicat 筛选面板一一对应）
+ * 筛选面板的准则模型
  *
  * 面板是「扁平的准则行列表」，其中夹着 `(` / `)` 两种括号行：
  *
@@ -25,7 +25,7 @@ export const rowKind = (r: FilterCondition): FilterRowKind =>
 
 /**
  * 每行的显示层级：`(` 用自己所在层，`)` 用它闭合的那一层，
- * 保证括号和它的子行缩进一致（与 Navicat 观察结果一致）。
+ * 保证括号和它的子行缩进一致
  */
 export function filterDepths(rows: FilterCondition[]): number[] {
   const out: number[] = []
@@ -54,7 +54,7 @@ export function nextSibling(rows: FilterCondition[], i: number, depths?: number[
   return -1
 }
 
-/** 该行是否为本层的最后一行（Navicat 只在这一行常显 ＋ / ( )+ 按钮） */
+/** 该行是否为本层的最后一行 */
 export function isLastOfLevel(rows: FilterCondition[], i: number, depths?: number[]): boolean {
   const ds = depths || filterDepths(rows)
   const d = ds[i]
@@ -121,7 +121,7 @@ export function buildFilterTree(rows: FilterCondition[]): FilterNode[] {
   return root
 }
 
-/** 单条准则 → SQL 片段（值为空时返回空串，整行忽略；与 Navicat 表现一致） */
+/** 单条准则 → SQL 片段（值为空时返回空串，整行忽略；） */
 export interface WhereSqlOptions {
   quote: (field: string) => string
   /** 文本类运算符参与比较前先转文本（数值列也能「包含」） */

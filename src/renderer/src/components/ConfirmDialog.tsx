@@ -5,7 +5,7 @@ import { useI18n } from '../i18n'
 /**
  * 应用内确认框 —— 替代系统 window.confirm。
  *
- * 版式对齐 Navicat 的确认提示：
+ * 版式对齐 确认提示：
  *   标题栏「确认」+ 关闭按钮
  *   正文：蓝色圆形问号 + 提示文案
  *   底部按钮：左对齐（保存 / 不保存 / 取消 这类三选项）
@@ -81,7 +81,7 @@ export function ConfirmHost() {
   }, [])
 
   useEffect(() => {
-    // 每个确认框出现时把焦点交给回车默认按钮（Navicat 焦点默认在「保存」）
+    // 每个确认框出现时把焦点交给回车默认按钮
     if (!cur) return
     const id = window.setTimeout(() => enterRef.current?.focus(), 30)
     return () => window.clearTimeout(id)

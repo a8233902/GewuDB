@@ -7,7 +7,7 @@ import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey, DbUser, ServerStatusItem
 } from '../../shared/types'
 
-/** 单次 SCAN 拉取的键数量上限（避免大库卡死；与 Navicat 的首屏策略一致） */
+/** 单次 SCAN 拉取的键数量上限（避免大库卡死） */
 const KEY_SCAN_LIMIT = 500
 /** 每个键取 TYPE 时的并发批大小 */
 const TYPE_BATCH = 100
@@ -44,7 +44,7 @@ function splitCommand(line: string): string[] {
   return out
 }
 
-/** 键类型 → 网格列（与 Navicat 的 Redis 键查看器一致：字段/值 两列或单列） */
+/** 键类型 → 网格列（Redis 键查看器一致：字段/值 两列或单列） */
 function columnsForType(type: string): ColumnMeta[] {
   const col = (name: string, extra: Partial<ColumnMeta> = {}): ColumnMeta => ({
     name, type: 'text', nullable: false, defaultValue: null, primaryKey: false, autoIncrement: false, comment: '', ordinal: 1, ...extra
@@ -77,7 +77,7 @@ export class RedisAdapter extends BaseAdapter {
         host: this.cfg.host && !this.cfg.host.includes('://') ? this.cfg.host : '127.0.0.1',
         port: Number(this.cfg.port) || 6379,
         connectTimeout: 15000,
-        // 断线后不再无限重连：Navicat 的「测试连接」语义是失败即返回
+        // 断线后不再无限重连
         reconnectStrategy: false
       },
       // 测试连接时不要因为命令队列积压而挂住
@@ -191,7 +191,7 @@ export class RedisAdapter extends BaseAdapter {
     }
   }
 
-  /** 键内容 → 网格行（分类型展开，与 Navicat 的键查看器一致） */
+  /** 键内容 → 网格行*/
   private async rowsOfKey(key: string, type: string): Promise<Record<string, any>[]> {
     const c = this.c()
     switch (type) {

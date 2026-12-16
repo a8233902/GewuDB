@@ -126,7 +126,7 @@ export class JobEngine {
 
   isCancelled(id: string): boolean { return this.jobs.get(id)?.cancelled ?? false }
 
-  /** 追加一行 Navicat 风格信息日志（`[BAK] ...`）并立即推送 */
+  /** 追加一行 信息日志（`[BAK] ...`）并立即推送 */
   private lg(id: string, line: string, extra?: { rows?: number }): void {
     const arr = this.logsById.get(id) || []
     arr.push(line)
@@ -468,7 +468,7 @@ export class JobEngine {
     const isMongo = conn.type === 'mongodb'
 
     const backupStartedAt = new Date().toISOString()
-    // ——— 信息日志：完全对齐 Navicat 的 [BAK] 行格式 ———
+    // ——— 信息日志
     this.lg(id, `[BAK] Backup schema ${db} start`)
 
     this.lg(id, '[BAK] Getting tables')
@@ -477,7 +477,7 @@ export class JobEngine {
     this.lg(id, '[BAK] Getting views')
     const allViews = allObjects.filter(o => o.kind === 'view').map(o => o.name)
     this.lg(id, '[BAK] Getting functions')
-    // 函数与存储过程分开转储：Navicat 的段落标题与 DROP 语句都按类型区分（Function structure / Procedure structure）
+    // 函数与存储过程分开转储
     const allRoutines = allObjects
       .filter(o => o.kind === 'function' || o.kind === 'procedure')
       .map(o => ({ name: o.name, kind: o.kind as 'function' | 'procedure' }))
@@ -501,7 +501,7 @@ export class JobEngine {
       : pick(allRoutines.map(r => r.name), backupOpts.functions, types.function)
     const routines = allRoutines.filter(r => routineNames.includes(r.name))
     const events = cfg.sourceTable || backupOpts.dataOnly ? [] : pick(allEvents, backupOpts.events, types.event)
-    // 触发器没有独立开关：Navicat 的备份向导里它跟表走，只转储所选表上的触发器
+    // 触发器没有独立开关
     const triggers = cfg.sourceTable
       ? allTriggers.filter(t => t.table === cfg.sourceTable)
       : backupOpts.dataOnly || types.table === false ? [] : allTriggers.filter(t => !t.table || tables.includes(t.table))
@@ -513,7 +513,7 @@ export class JobEngine {
     let stmtCount = 0
     const entries: Nb3Entry[] = []
 
-    /** 停止时统一收尾：写日志 + 结案（Navicat：Stop by user + 一排点号） */
+    /** 停止时统一收尾：写日志 + 结案 */
     const stopIfNeeded = (): boolean => {
       if (!this.isCancelled(id)) return false
       this.lg(id, '[BAK] Stop by user')
@@ -554,7 +554,7 @@ export class JobEngine {
     const mysqlLike = conn.type === 'mysql' || conn.type === 'mariadb'
     const mssql = conn.type === 'mssql'
     const pg = conn.type === 'postgres'
-    /** SQL Server 的标识符用方括号（Navicat 同样），] 需要写成 ]] */
+    /** SQL Server 的标识符用方括号，] 需要写成 ]] */
     const brk = (s: string) => `[${String(s).replaceAll(']', ']]')}]`
     const q = mssql ? brk : SQL_TYPES[conn.type]
     /** 表名可能是 schema.table（非 dbo 时适配器会带前缀），SQL Server 下拆成 [schema].[name] */
@@ -563,7 +563,7 @@ export class JobEngine {
       return parts.length > 1 ? `${brk(parts[0])}.${brk(parts.slice(1).join('.'))}` : `${brk('dbo')}.${brk(t)}`
     }
 
-    // ——— 服务端版本（Navicat 文件头里会有，取不到就留空） ———
+    // ——— 服务端版本 ———
     let serverVersion = ''
     try {
       const verSql = mssql ? 'SELECT SERVERPROPERTY(\'productversion\') AS v'
@@ -573,7 +573,7 @@ export class JobEngine {
       const vr = await a.query(verSql, db)
       const row: any = vr.rows?.[0] || {}
       serverVersion = String(row.v ?? row.server_version ?? Object.values(row)[0] ?? '').split(' ')[0].slice(0, 40)
-      // MySQL / MariaDB 的版本号按 Navicat 的写法转成数字（5.7.44 → 50744）
+      // MySQL / MariaDB 的版本号转成数字（5.7.44 → 50744）
       if (mysqlLike) serverVersion = numericVersion(serverVersion)
     } catch (e) { log.warn('jobs', e); /* 版本只用于注释，失败不影响转储 */ }
 
@@ -613,7 +613,6 @@ export class JobEngine {
     } else if (conn.type === 'sqlite') {
       lines.push('PRAGMA foreign_keys=OFF;', '')
     } else if (mssql) {
-      // Navicat for SQL Server：先 USE 到目标库，后续语句用 GO 分隔
       lines.push(`USE ${q(db)}`, 'GO', '', 'SET ANSI_NULLS ON', 'GO', 'SET QUOTED_IDENTIFIER ON', 'GO', '')
     } else if (pg) {
       lines.push('SET statement_timeout = 0;', 'SET client_encoding = \'UTF8\';', '')
@@ -622,7 +621,7 @@ export class JobEngine {
     const structureOnly = !!backupOpts.structureOnly
     const dataOnly = !!backupOpts.dataOnly
 
-    // ——— 表：结构 + 数据（版式对齐 Navicat：分段注释 / DROP / Records） ———
+    // ——— 表：结构 + 数据（分段注释 / DROP / Records） ———
     const SEP = '-- ----------------------------'
     for (const table of tables) {
       await this.gate(id)
@@ -636,16 +635,15 @@ export class JobEngine {
         let ddl = meta.ddl || ''
         if (!ddl) { try { ddl = await a.objectDefinition(db, 'table', table) } catch (e) { log.warn('jobs', e); /* ignore */ } }
         if (ddl) {
-          // MySQL：SHOW CREATE TABLE 是服务端自己的排版，这里按 Navicat「转储 SQL」的
+          // MySQL：SHOW CREATE TABLE 是服务端自己的排版
           // 版式做等价改写（显式字符集/排序规则、UNIQUE INDEX、ENGINE = … 等）
           if (mysqlLike) ddl = formatMySqlDdl(ddl, meta.charset, meta.collation)
-          // Navicat 置表前先删旧表，脚本可直接重放到任意库
           if (mssql) {
             // 适配器给的 DDL 带着源库前缀；转储里已 USE 过库，改成 [schema].[name] 才能跨库重放
             const objName = mssqlObjectName(table)
             ddl = ddl
               .replace(/^CREATE\s+TABLE\s+[^(]+\(/i, `CREATE TABLE ${objName} (`)
-              // 适配器的 DDL 用双引号包标识符，转成 Navicat 的方括号写法
+              // 适配器的 DDL 用双引号包标识符
               .replace(/"([^"]*)"/g, (_m, ident: string) => `[${ident.replaceAll(']', ']]')}]`)
             lines.push(
               `IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'${table.replace(/'/g, "''")}') AND type in (N'U'))`,

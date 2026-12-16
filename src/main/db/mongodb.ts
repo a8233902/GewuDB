@@ -31,7 +31,6 @@ export class MongoAdapter extends BaseAdapter {
       maxPoolSize: 5,
       appName: 'GewuDB'
     }
-    // 与 Navicat 的 Standalone 连接一致：单主机时直连目标节点，不做副本集发现。
     // MongoDB 版本差异或成员地址不可达时，驱动默认的拓扑探测会一直重试到超时。
     if (!host.startsWith('mongodb+srv://') && !/[?&]replicaSet=/i.test(host) && host.indexOf(',') < 0) {
       opts.directConnection = true
@@ -292,7 +291,6 @@ export class MongoAdapter extends BaseAdapter {
     try {
       const col = this.db(database).collection(table)
       // 网格/表单里的值一律是字符串，直接 $set 会把 number 写成 "20"（类型被改掉）。
-      // 按现有文档的字段类型还原后再写，与 Navicat 编辑单元格的表现一致。
       const patch = await this.restoreTypes(col, f, doc)
       const r = await col.updateOne(f, { $set: patch })
       // 匹配 0 条时老实现照样回 ok，界面上就是「改了没反应」。明确报错，让用户知道行定位失效。
@@ -400,7 +398,7 @@ export class MongoAdapter extends BaseAdapter {
     await this.db(database).collection(name).deleteMany({})
   }
 
-  /** 复制集合：读取全部文档写入新集合（Navicat「复制集合」等价行为）；targetDb 支持跨库粘贴 */
+  /** 复制集合：读取全部文档写入新集合；targetDb 支持跨库粘贴 */
   async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
     const src = this.db(database)
     const tgt = this.db(targetDb || database)

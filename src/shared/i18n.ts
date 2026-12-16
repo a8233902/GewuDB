@@ -209,7 +209,7 @@ export const DICT: Record<string, { zh: string; en: string
   '删除连接': { zh: '删除连接', en: 'Delete Connection' },
   '复制连接名': { zh: '复制连接名', en: 'Copy Connection Name' },
   '复制名称': { zh: '复制名称', en: 'Copy Name' },
-  // Navicat 连接颜色子菜单 / 数据库右键
+  // 连接颜色子菜单 / 数据库右键
   '颜色': { zh: '颜色', en: 'Color' },
   '红': { zh: '红', en: 'Red' },
   '橙': { zh: '橙', en: 'Orange' },

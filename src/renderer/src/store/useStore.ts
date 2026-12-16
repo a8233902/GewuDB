@@ -16,7 +16,7 @@ export type Tab = {
   file?: string
   /** 预选文件的变更令牌：同一个文件被再次点击时也要重新选中 */
   fileToken?: number
-  /** 查询标签对应的已保存查询 id（Navicat 的查询对象）；空 = 尚未保存的新查询 */
+  /** 查询标签对应的已保存查询 id；空 = 尚未保存的新查询 */
   queryId?: string
   /** 上次保存进库的 SQL 正文：与当前 sql 不同即「有未保存修改」，标签名前加 * */
   savedSql?: string
@@ -30,7 +30,7 @@ type StatusInfo = {
   rowCount?: number
   recordPos?: string
   message?: string
-  /** 查询窗口专用：底部状态栏换成 Navicat 那一条（SQL / 只读 / 运行时间 / 第 N 条记录 / 分页 / 导航） */
+  /** 查询窗口专用：底部状态栏换成那一条（SQL / 只读 / 运行时间 / 第 N 条记录 / 分页 / 导航） */
   mode?: 'query'
   readOnly?: boolean
   /** 只读的具体原因（鼠标悬停在状态栏「只读」上时显示，说明为什么不能改） */
@@ -50,10 +50,10 @@ type State = {
   collapseAllNodes: () => void
   tree: Record<string, DbObject[]>        // key: connId::database ('' = root databases)
   tableMeta: Record<string, TableMeta>    // key: connId::db::table
-  openedDbs: string[]                     // Navicat：打开的数据库 key = connId::db（会话级）
+  openedDbs: string[]                     // 打开的数据库 key = connId::db（会话级）
   tabs: Tab[]
   activeTab: string | null
-  /** 左侧树当前选中的节点（点「新建查询」时用它预选连接 / 数据库，和 Navicat 一致） */
+  /** 左侧树当前选中的节点（点「新建查询」时用它预选连接 / 数据库） */
   treeSel: { connId: string; db: string } | null
   /**
    * 对象列表当前选中的对象（connId/db/category/name 四元组）。
@@ -107,7 +107,7 @@ type State = {
   clearOpenedDbs: (connId?: string) => void
   addTab: (t: Tab) => void
   closeTab: (id: string) => void
-  /** 关闭某个连接下的全部标签页（Navicat：断开连接时它的窗口一起关掉） */
+  /** 关闭某个连接下的全部标签页 */
   closeTabsOf: (connId: string) => void
   setActiveTab: (id: string) => void
   setTreeSel: (v: State['treeSel']) => void
@@ -120,7 +120,7 @@ type State = {
   setStatusBar: (open: boolean) => void
   setFindBar: (open: boolean) => void
   /**
-   * 窗口内查找（对齐 Navicat）：只高亮 SQL 编辑框与结果网格两处。
+   * 窗口内查找：只高亮 SQL 编辑框与结果网格两处。
    * 不能再用 Chromium 的 findInPage —— 它是整页查找，侧栏/状态栏里同样的字也会被涂黄，
    * 而且清空关键字后高亮还在（stopFindInPage 没被调用时就会残留）。
    */
@@ -152,7 +152,7 @@ export const useStore = create<State>((set) => ({
     minimizeToTray: true, notifyOnFailure: true,
     accent: 'auto', palette: 'pearl', uiFont: '', radius: 'default', density: 'default', uiScale: 1,
     fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,
-    // Navicat「选项 → 编辑器」默认值
+    // 「选项 → 编辑器」默认值
     editorLineNumbers: true, editorBracketMatch: true,
     editorSyntaxHighlight: true, editorSyntaxMaxMB: 10, editorWordWrap: true, editorTabSize: 2,
     editorFontFamily: '"Consolas"', editorFontSize: 13
@@ -255,7 +255,7 @@ export const useStore = create<State>((set) => ({
     return { tabs: uniq, activeTab: active }
   }),
   setSettings: settings => set({ settings }),
-  // 右侧「对象信息」常驻（对齐 Navicat，不可关闭），只切换展示的目标对象
+  // 右侧「对象信息」常驻，只切换展示的目标对象
   setInfo: (_open, infoTarget) => set(s => ({ infoOpen: true, infoTarget: infoTarget || s.infoTarget })),
   setSidebar: sidebarOpen => set({ sidebarOpen }),
   setToolbar: toolbarOpen => set({ toolbarOpen }),
@@ -294,7 +294,7 @@ export const useStore = create<State>((set) => ({
     return { favorites: list }
   }),
   clearFavorites: () => set(() => { try { localStorage.setItem('gewudb.favorites', '[]') } catch { /* ignore */ } return { favorites: [] } }),
-  // 右下角浮层提醒已移除（对齐 Navicat）：toast 只写底部状态栏的一行提示，4 秒后自动清掉
+  // 右下角浮层提醒已移除：toast 只写底部状态栏的一行提示，4 秒后自动清掉
   toast: (text, kind = 'info') => {
     const id = Date.now() + Math.random()
     // 统一解码主进程 DBI18N 双语标记：调用方有的已用 m() 解过（幂等），

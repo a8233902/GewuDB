@@ -49,7 +49,7 @@
   /* —— 尺寸 —— */
   --radius: 8px; --radius-xs: 3px; --radius-sm: 5px; --radius-lg: 12px; --radius-pill: 999px;
   --row-h: 27px; --ctl-h: 28px; --toolbar-h: 36px; --titlebar-h: 40px;
-  /* —— 亮色标题抬头（参考 Navicat：深色主体 + 浅色窗口标题栏） —— */
+  /* —— 亮色标题抬头（深色主体 + 浅色窗口标题栏） —— */
   --headbar-h: 32px;
   --headbar-bg: rgb(35 38 43); --headbar-fg: #d3d7df; --headbar-fg-dim: #969daa;
   --headbar-line: rgba(255, 255, 255, .09); --headbar-hover: rgba(255, 255, 255, .07);
@@ -63,7 +63,7 @@
   /* —— 数据网格（取值逐项对齐 DBX DataGrid 的 --data-grid-* 变量） —— */
   --grid-row-h: 26px;
   --grid-rownum-w: 44px;
-  --grid-bg: #282828;                    /* 网格底色（Navicat 结果区就是 #282828，和查询编辑器同一档） */
+  --grid-bg: #282828;                    /* 网格底色（结果区就是 #282828，和查询编辑器同一档） */
   --grid-stripe-bg: rgb(48, 52, 58);      /* 斑马纹行底：与底色拉开一档，宽表逐行更清楚 */
   --grid-hover-bg: rgb(58, 60, 66);       /* 单元格/行悬停 */
   --grid-head-bg: rgb(32, 32, 34);        /* 表头底 */
@@ -86,21 +86,21 @@
   --grid-foot-fg: var(--fg-2);
   /* 禁用态：不用统一低透明度（实测 2.54:1），用专门的色变量保 ≥3:1 */
   --grid-foot-fg-dim: color-mix(in srgb, var(--fg-2) 68%, var(--panel));
-  /* —— 查询编辑器（Navicat 默认配色：Consolas 10pt + 六色） —— */
+  /* —— 查询编辑器（默认配色：Consolas 10pt + 六色） —— */
   --sql-font: 'Consolas', monospace;
   --sql-font-size: 13px;
   --sql-bg: #282828;
   --sql-fg: #f0f0f0;
-  /* 行号列：Navicat 实测仅比代码区浅一档（#2e2e2e / #282828），宽 34px，无分隔线 */
+  /* 行号列：实测仅比代码区浅一档（#2e2e2e / #282828），宽 34px，无分隔线 */
   --sql-gutter-bg: #2f2f2f;
   --sql-gutter-line: #2f2f2f;
   /* 4.78:1（旧 #949499 只有 4.43:1，差一点点没过 WCAG AA 4.5） */
   --sql-gutter-fg: #9a9aa0;
   --sql-gutter-fg-active: #ffffff;
   --sql-active-gutter: #343434;
-  /* 选区：Navicat 深色主题实测 #285078（钢蓝），不透明、方角、只覆盖选中的文字 */
+  /* 选区： 深色主题实测 #285078（钢蓝），不透明、方角、只覆盖选中的文字 */
   --sql-selection: #285078;
-  /* Navicat 的编辑器不高亮当前行（只有行号变白），铺一条浅带反而显脏 */
+  /* 编辑器不高亮当前行（只有行号变白），铺一条浅带反而显脏 */
   --sql-active-line: transparent;
   --sql-caret: #f0f0f0;
   --sql-bracket: #4a86e8;
@@ -111,10 +111,10 @@
   --sql-type: #79c4f0;
   --sql-name: #f0f0f0;
   --sql-function: #79c4f0;
-  --sql-quoted: #f0f0f0;   /* Navicat 里 `列名` 就是普通文本色，不是金色 */
+  --sql-quoted: #f0f0f0;   /* `列名` 就是普通文本色，不是金色 */
   --sql-operator: #79c4f0;
   --sql-punctuation: #f0f0f0;
-  /* 当前语句高亮带：Navicat 编辑器里没有任何底色/蓝条（实测 nav_backq），保持朴素 */
+  /* 当前语句高亮带：编辑器里没有任何底色/蓝条（实测 nav_backq），保持朴素 */
   --sql-stmt-bg: transparent;
   --sql-stmt-edge: transparent;
   --dur: 150ms; --ease: cubic-bezier(.2, 0, .2, 1);
@@ -286,7 +286,7 @@
   --grid-foot-hover: var(--panel-2);
   --grid-foot-fg: var(--fg-2);
   --grid-foot-fg-dim: color-mix(in srgb, var(--fg-2) 68%, var(--panel));
-  /* 查询编辑器（亮色：Navicat 六色语义的浅色版本） */
+  /* 查询编辑器（亮色 六色语义的浅色版本） */
   --sql-font: 'Consolas', monospace;
   --sql-font-size: 13px;
   --sql-bg: #ffffff;

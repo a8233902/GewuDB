@@ -11,7 +11,6 @@ import type {
 const SYSTEM_DBS = new Set(['master', 'tempdb', 'model', 'msdb'])
 
 /**
- * 按 GO 切批（Navicat / SSMS 脚本的客户端批次分隔符）。
  * 单独一行的 GO 才是分隔符，行内出现 GO 当普通文本；没有 GO 时原样返回一段。
  */
 function splitGoBatches(text: string): string[] {
@@ -391,7 +390,6 @@ export class MSSqlAdapter extends BaseAdapter {
     if (database && ownBatch) await this.runSession(`USE ${quoteIdent(database)};`)
     const prefix = database && !ownBatch ? `USE ${quoteIdent(database)};\n` : ''
     const batches = splitGoBatches(sqlText)
-    // GO 是客户端批次分隔符（Navicat / SSMS 脚本都有），SQL Server 本身不认：
     // 直接整段发过去会报语法错误，而且 CREATE VIEW / PROCEDURE 必须独占一个批次。
     if (batches.length > 1) {
       let last: QueryResult | null = null
@@ -418,8 +416,7 @@ export class MSSqlAdapter extends BaseAdapter {
     const dataSets = sets.filter(s => s.length || (s.columns && Object.keys(s.columns).length))
     const withRows = dataSets.filter(s => s.length)
     const rows = withRows.length ? withRows[withRows.length - 1] : (dataSets.length ? dataSets[dataSets.length - 1] : (r.recordset || []))
-    /* 存储过程返回多个记录集时，Navicat 是「结果 1 / 结果 2 …」多个页签；
-       之前只留下最后一个，前几段结果直接丢掉 */
+    /* 存储过程返回多个记录集时，之前只留下最后一个，前几段结果直接丢掉 */
     const multi: QueryResult['resultSets'] = dataSets.length > 1
       ? dataSets.map(s => ({ sql: sqlText, result: makeResult(s, t0, { maxRows: this.maxRowsLimit, columnTypes: typesOfRecordset(s) }) }))
       : undefined

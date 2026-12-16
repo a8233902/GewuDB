@@ -70,7 +70,7 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
   return null
 }
 
-/** 右侧信息窗格：对齐 Navicat 的「对象信息」——常驻显示、不可关闭，页签分区展示 */
+/** 右侧信息窗格：「对象信息」——常驻显示、不可关闭，页签分区展示 */
 type InfoTab = 'general' | 'columns' | 'indexes' | 'fks' | 'ddl' | 'deps'
 
 export function InfoPane() {
@@ -81,7 +81,7 @@ export function InfoPane() {
   const [loadingDeps, setLoadingDeps] = useState(false)
   const tm = infoTarget ? tableMeta[`${infoTarget.connId}::${infoTarget.database}::${infoTarget.table}`] : null
 
-  // 换对象时回到「常规」页，与 Navicat 一致
+  // 换对象时回到「常规」页
   useEffect(() => { setTab('general'); setDeps(null) }, [infoTarget?.connId, infoTarget?.database, infoTarget?.table])
 
   useEffect(() => {
@@ -119,7 +119,7 @@ export function InfoPane() {
       <Icon name="panel" size={30} color="var(--fg-3)" />
       <div>{t('在左侧选中一个对象，这里会显示它的结构、索引、DDL 与依赖关系。')}</div>
     </div> : <>
-      {/* 对象抬头：图标 + 名称 + 类型（Navicat 窗格顶部） */}
+      {/* 对象抬头：图标 + 名称 + 类型 */}
       <div className="info-obj">
         <div className={`io-icon ${tm.kind}`}>
           <Icon name={isKey ? 'key' : tm.kind === 'view' ? 'view' : tm.kind === 'collection' ? 'mongodb' : 'table'} size={20} />

@@ -1,7 +1,7 @@
 /**
- * SQL 美化：照 Navicat 的「美化 SQL」默认配置排版（实测 Navicat 窗口）。
+ * SQL 美化。
  *
- * Navicat 的排版规则（以 SELECT 为例）：
+ *排版规则（以 SELECT 为例）：
  *   SELECT
  *     t.id,
  *     t.track_no
@@ -17,7 +17,6 @@
  * 括号里是子查询时递归展开成缩进块（`(SELECT …) AS aa` 这种派生表也能对齐）；
  * 注释永远单独落地：和内容同行的做成行尾注释，独占行的保持独立行 —— 绝不和 SQL 拼在一起。
  * 非 DML 语句（CREATE TABLE 等）保持原有换行，只把关键字改成大写，
- * 因为 Navicat 也不会把建表语句拆成一行一个字段。
  */
 
 type Tok = {
@@ -65,7 +64,7 @@ const CLAUSES: string[][] = [
   ['DELETE']
 ]
 
-/** 头部与内容同行输出的子句（Navicat：UPDATE t / INSERT INTO t (...)） */
+/** 头部与内容同行输出的子句（UPDATE t / INSERT INTO t (...)） */
 const INLINE_HEAD = new Set(['INSERT INTO', 'INSERT', 'UPDATE', 'DELETE FROM', 'DELETE'])
 
 function tokenize(src: string): Tok[] {

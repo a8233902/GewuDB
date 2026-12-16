@@ -68,7 +68,7 @@ const editorFindDeco = EditorView.decorations.compute([editorFindQuery, editorFi
   return Decoration.set(ranges, true)
 })
 
-/** 去掉 Electron IPC 的包装前缀，只留数据库返回的原始报错（与 Navicat 显示一致） */function errText(e: any): string {
+/** 去掉 Electron IPC 的包装前缀，只留数据库返回的原始报错 */function errText(e: any): string {
   return String(e?.message || e || '')
     .replace(/^Error invoking remote method '[^']*':\s*/i, '')
     .replace(/^(Error|Uncaught Error):\s*/i, '')
@@ -96,7 +96,7 @@ function matchRanges(label: string, typed: string): number[] {
 }
 
 /**
- * Navicat 允许库名/表名用双引号包起来（如 "healthy-shop".product_order），
+ * 允许库名/表名用双引号包起来（如 "healthy-shop".product_order），
  * 库名里可以带连字符、空格。按引号感知拆分限定名，而不是简单地 split('.')。
  */
 function splitQualified(text: string): string[] {
@@ -228,7 +228,7 @@ function qualifierBefore(text: string, base = 0): { parts: string[]; typed: stri
 }
 
 /**
- * 光标是否落在字符串 / 注释里（Navicat 此时不补全）。
+ * 光标是否落在字符串 / 注释里。
  * 不能用 /'[^']*$/ 这种「最后一个引号之后」的写法：遇到 `id = '1' and id`
  * 会把闭合引号当成字符串起点，导致字符串后面的字段全部不再提示。
  * 逐字符扫描才能正确区分成对引号、MySQL 的 \' 与标准 SQL 的 '' 转义。
@@ -273,12 +273,12 @@ function reservedWordHint(sqlText: string, err: string): { word: string } | null
   return null
 }
 
-/** 解析「单表简单查询」，用于判断结果集是否可就地编辑（对齐 Navicat：单表 + 有主键才可改） */
+/** 解析「单表简单查询」，用于判断结果集是否可就地编辑（单表 + 有主键才可改） */
 function parseSingleTable(sqlText: string): { db?: string; table: string } | null {
   const text = sqlText.trim().replace(/;+\s*$/, '')
   if (!/^select\b/i.test(text)) return null
   if (/\b(join|union|group\s+by|having|distinct)\b/i.test(text)) return null
-  // 括号不能一刀切拒绝：Navicat 对 `WHERE id IN ('a','b')` 这类单表查询仍可编辑。
+  // 括号不能一刀切拒绝：对 `WHERE id IN ('a','b')` 这类单表查询仍可编辑。
   // 只拒绝「聚合/标量子查询等会改变行结构」的写法，WHERE 里的值列表括号照常放行。
   if (/\b(?:count|sum|avg|min|max)\s*\(/i.test(text)) return null          // 聚合
   if (/\bfrom\s*\(\s*select\b/i.test(text)) return null                      // FROM 子查询
@@ -295,7 +295,7 @@ function parseSingleTable(sqlText: string): { db?: string; table: string } | nul
   return parts.length === 2 ? { db: parts[0], table: parts[1] } : { table: parts[0] }
 }
 
-/** 选区大小写转换（Navicat 的 Ctrl+Shift+U / Ctrl+Shift+L） */
+/** 选区大小写转换（ Ctrl+Shift+U / Ctrl+Shift+L） */
 const caseSel = (upper: boolean) => (view: EditorView): boolean => {
   const { state } = view
   const ranges = state.selection.ranges.filter(r => !r.empty)

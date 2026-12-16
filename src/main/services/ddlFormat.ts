@@ -1,10 +1,10 @@
 /**
  * MySQL DDL 版式规范化。
  *
- * `SHOW CREATE TABLE` 返回的是 MySQL 自己的排版，而 Navicat 的「转储 SQL 文件」
+ * `SHOW CREATE TABLE` 返回的是 MySQL 自己的排版
  * 会把它重排成自己的一套固定版式。两者语义完全一致，只是写法不同：
  *
- *   MySQL                                    Navicat
+ *   MySQL
  *   CREATE TABLE `t` (                       CREATE TABLE `t`  (        ← 双空格
  *   `name` varchar(255) DEFAULT NULL ...     `name` varchar(255) CHARACTER SET utf8mb4
  *                                              COLLATE utf8mb4_general_ci NULL DEFAULT NULL ...
@@ -22,7 +22,7 @@ const TEXT_TYPES = new Set([
   'char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'enum', 'set'
 ])
 
-/** 数值类型：Navicat 给参数加空格（decimal(18, 2)）、默认值不加引号（DEFAULT 1） */
+/** 数值类型：参数加空格（decimal(18, 2)）、默认值不加引号（DEFAULT 1） */
 const NUMERIC_TYPES = new Set([
   'bit', 'tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint',
   'decimal', 'numeric', 'dec', 'float', 'double', 'real'
@@ -64,7 +64,7 @@ function bareType(typeText: string): string {
   return String(typeText).trim().toLowerCase().replace(/\(.*$/, '')
 }
 
-/** 重建一列的定义（Navicat 的属性顺序：类型 → 字符集 → 排序规则 → 可空 → 默认 → 自增 → ON UPDATE → 注释 → 其它） */
+/** 重建一列的定义（属性顺序：类型 → 字符集 → 排序规则 → 可空 → 默认 → 自增 → ON UPDATE → 注释 → 其它） */
 function formatColumnLine(line: string, tableCharset: string, tableCollation: string): string {
   const m = line.match(/^\s*`((?:[^`]|``)+)`\s*([\s\S]*)$/)
   if (!m) return line
@@ -138,17 +138,17 @@ function formatColumnLine(line: string, tableCharset: string, tableCollation: st
     others.push(toks[i++])
   }
 
-  // MySQL 不写 NOT NULL 就是可空，Navicat 会显式写出来
+  // MySQL 不写 NOT NULL 就是可空，显式写出来
   if (!nullClause) nullClause = 'NULL'
 
-  // 文本列：SHOW CREATE TABLE 只在「与表默认不同」时才写字符集，Navicat 一律写出来
+  // 文本列：SHOW CREATE TABLE 只在「与表默认不同」时才写字符集，一律写出来
   const typeName = bareType(typeToks[0] || '')
   if (!charset && !collate && TEXT_TYPES.has(typeName) && tableCharset) {
     charset = tableCharset
     if (tableCollation) collate = tableCollation
   }
 
-  // 数值类型：Navicat 写 decimal(18, 2)（括号内逗号后带空格），默认值也去掉引号
+  // 数值类型：写 decimal(18, 2)（括号内逗号后带空格），默认值也去掉引号
   let typeText = typeToks.join(' ')
   if (NUMERIC_TYPES.has(typeName)) {
     typeText = typeText.replace(/\(([^()]*)\)/, (_m, inner: string) => `(${inner.replace(/\s*,\s*/g, ', ')})`)
@@ -169,7 +169,7 @@ function formatColumnLine(line: string, tableCharset: string, tableCollation: st
   return `  \`${name}\` ${parts.join(' ')}${line.trimEnd().endsWith(',') ? ',' : ''}`
 }
 
-/** 重建索引/主键行（统一成 Navicat 的 UNIQUE INDEX / INDEX + USING BTREE 写法） */
+/** 重建索引/主键行（统一成  UNIQUE INDEX / INDEX + USING BTREE 写法） */
 function formatKeyLine(line: string): string {
   const trimmed = line.trimEnd()
   const comma = trimmed.endsWith(',') ? ',' : ''

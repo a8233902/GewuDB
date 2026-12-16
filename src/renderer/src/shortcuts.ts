@@ -132,7 +132,7 @@ export function matchCombo(e: KeyboardEvent, combo: string): boolean {
   return p.key === normKey(e.key)
 }
 
-/** 展示用别名：与 Navicat 一致的短文案（内部仍用标准键名匹配） */
+/** 展示用别名 */
 const LABEL_ALIAS: Record<string, string> = {
   Escape: 'Esc', Delete: 'Del', Space: 'Space', Enter: 'Enter',
   ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right'

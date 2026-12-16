@@ -27,7 +27,7 @@ const DEFAULT_SANS = `'Inter', 'Geist', -apple-system, BlinkMacSystemFont, 'Sego
 
 /**
  * SQL 编辑器默认字体与六色（深色）。
- * 字号从 Navicat 的 10px 上调到 13px：10px 在 1080p/2K 屏下过小，
+ * 字号从10px 上调到 13px：10px 在 1080p/2K 屏下过小，
  * 是本工具「文字看不清」的首要来源；用户仍可在选项里调回 10。
  */
 export const NAVICAT_EDITOR_FONT = '"Consolas"'
@@ -52,7 +52,7 @@ export function applyAppearance(s: Partial<AppSettings>): void {
   // 界面字体：写回 --sans，等宽（--mono）保持不变
   root.style.setProperty('--sans', s.uiFont ? `${s.uiFont}, ${DEFAULT_SANS}` : DEFAULT_SANS)
 
-  // SQL 编辑器字体 / 字号（Navicat 默认 Consolas 10）
+  // SQL 编辑器字体 / 字号
   const ef = s.editorFontFamily || NAVICAT_EDITOR_FONT
   root.style.setProperty('--sql-font', `${ef}, 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace`)
   root.style.setProperty('--sql-font-size', `${s.editorFontSize || NAVICAT_EDITOR_FONT_SIZE}px`)

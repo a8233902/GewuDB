@@ -5,10 +5,10 @@ import { bi } from '../../shared/i18n'
 import { NB3_EXT, isNb3Name, readNb3Meta, readBackupBody } from './nb3'
 
 /**
- * Navicat 风格备份库：备份文件存放在应用数据目录下，按 连接/数据库 分子目录。
+ * 备份库：备份文件存放在应用数据目录下，按 连接/数据库 分子目录。
  * 目录：<数据根目录>/backups/<connId>/<db>/<timestamp>.nb3（根目录可在「选项 → 存储」里改）
  *
- * .nb3 是本工具的单文件容器（魔数 + manifest + gzip 正文），与 Navicat 的
+ * .nb3 是本工具的单文件容器（魔数 + manifest + gzip 正文）
  * 备份文件形态一致：一个文件、内部压缩、自带注释与对象清单。
  * .sql / .json 纯文本备份同样可读、可还原、可提取。
  */
@@ -36,7 +36,7 @@ function backupDir(connId: string, db: string): string {
   return dir
 }
 
-/** 生成 Navicat 风格时间戳文件名 yyyyMMddHHmmss */
+/** 时间戳文件名 yyyyMMddHHmmss */
 export function nextBackupName(ext = NB3_EXT): string {
   const d = new Date()
   const p = (n: number) => String(n).padStart(2, '0')
@@ -90,7 +90,7 @@ export function deleteBackup(connId: string, db: string, name: string): void {
   if (existsSync(p)) unlinkSync(p)
 }
 
-/** 重命名备份（可省略扩展名，沿用原扩展名；与 Navicat 的「重命名」一致） */
+/** 重命名备份（可省略扩展名，沿用原扩展名） */
 export function renameBackup(connId: string, db: string, oldName: string, newName: string): string {
   const from = backupPath(connId, db, oldName)
   if (!existsSync(from)) throw new Error(bi('备份文件不存在', 'Backup file not found'))
@@ -105,7 +105,7 @@ export function renameBackup(connId: string, db: string, oldName: string, newNam
   return target
 }
 
-/** 复制备份（<名>_copy，重名自动加序号；对应 Navicat 右键「复制」） */
+/** 复制备份（<名>_copy，重名自动加序号；） */
 export function duplicateBackup(connId: string, db: string, name: string): string {
   const from = backupPath(connId, db, name)
   if (!existsSync(from)) throw new Error(bi('备份文件不存在', 'Backup file not found'))
@@ -119,7 +119,7 @@ export function duplicateBackup(connId: string, db: string, name: string): strin
 }
 
 /**
- * 跨库 / 跨连接粘贴备份 —— 对应 Navicat 备份窗口的「复制 → 粘贴」。
+ * 跨库 / 跨连接粘贴备份 —— 备份窗口的「复制 → 粘贴」。
  * 备份文件本就按 <连接>/<库> 分目录存放，粘贴即把源文件复制到目标库目录，
  * 目标库的备份列表立刻能看到并可还原。同名时按 _copy / _copy2 避让，
  * 同库粘贴也不会覆盖源文件。

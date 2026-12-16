@@ -122,7 +122,7 @@ const api: IpcApi = {
   },
   restore: {
     inspect: filePath => invoke('restore:inspect', filePath),
-    /** 启动还原作业（Navicat 式向导：立刻返回 jobId，进度走 onJobProgress） */
+    /** 启动还原作业（向导：立刻返回 jobId，进度走 onJobProgress） */
     start: opts => invoke('restore:start', opts),
     pause: jobId => invoke('restore:pause', jobId),
     resume: jobId => invoke('restore:resume', jobId),

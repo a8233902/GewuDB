@@ -4,7 +4,7 @@ import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'
 
 /**
- * 「保存为」对话框 —— 逐项对齐 Navicat 的 Save As：
+ * 「保存为」对话框：
  * 查询名 / 保存位置（只读，显示「连接/模式」）/ 连接 / 模式（数据库）/ OK / Cancel。
  * 用于首次保存新查询，以及 Ctrl+Shift+S 另存为。
  */
@@ -31,7 +31,7 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
     if (el) { el.focus(); el.select() }
   }, [])
 
-  // 连接变了就重新取库列表；Navicat 的「模式」下拉只列该连接下的库
+  // 连接变了就重新取库列表；下拉只列该连接下的库
   useEffect(() => {
     if (!conn) { setDbs([]); return }
     let cancelled = false
@@ -48,7 +48,7 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
     return () => { cancelled = true }
   }, [conn])
 
-  // 保存位置文案与 Navicat 一致：连接名/模式
+  // 保存位置文案：连接名/模式
   const location = useMemo(() => [connName, db].filter(Boolean).join('/'), [connName, db])
 
   const confirm = () => {
@@ -81,7 +81,7 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
               {connections.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </label>
-          {/* SQLite / Redis 这类没有「模式」概念，保持与 Navicat 一样的空下拉 */}
+          {/* SQLite / Redis 这类没有「模式」概念 */}
           <label className="saveq-row">
             <span className="saveq-label">{t('模式')}:</span>
             <select className="input saveq-pick" value={db} onChange={e => setDb(e.target.value)} disabled={loading || !dbs.length}>

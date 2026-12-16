@@ -7,7 +7,7 @@ import { confirmOk } from './ConfirmDialog'
 
 type Tab = 'general' | 'objects' | 'advanced' | 'log'
 
-/** 可备份对象类型（实测 Navicat：表 / 视图 / 函数 / 事件，四类各带「全部」与「自定义」） */
+/** 可备份对象类型 */
 const OBJ_TYPES = [
   { kind: 'table', labelKey: '表', icon: 'table', color: 'var(--cyan)' },
   { kind: 'view', labelKey: '视图', icon: 'view', color: 'var(--accent)' },
@@ -28,7 +28,7 @@ interface KindSel {
   available: string[]
 }
 
-/** Navicat 式下拉按钮「保存 ▾」 */
+/** 下拉按钮「保存 ▾」 */
 function SaveSplit({ disabled, onSave, onClear, savedLabel }: {
   disabled?: boolean; onSave: () => void; onClear: () => void; savedLabel: string
 }) {
@@ -52,7 +52,7 @@ function SaveSplit({ disabled, onSave, onClear, savedLabel }: {
 }
 
 /**
- * 「新建备份」向导 —— 按 Navicat Premium 16 实测结构复刻：
+ * 「新建备份」向导：
  * 常规 / 对象选择 / 高级 / 信息日志 四页；运行中标题显示百分比、底部进度条、
  * [BAK] 前缀信息日志、按钮切换为 暂停 / 停止。
  */
@@ -79,7 +79,7 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
   const logRef = useRef<HTMLPreElement>(null)
   const profileKey = `gewudb.backupProfile.${connId}.${db}`
 
-  /** Navicat 备份文件名就是 yyyyMMddHHmmss，与后端 nextBackupName 保持一致 */
+  /**备份文件名就是 yyyyMMddHHmmss，与后端 nextBackupName 保持一致 */
   const timestampName = () => {
     const d = new Date()
     const p = (n: number) => String(n).padStart(2, '0')
@@ -158,7 +158,7 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
     return () => { alive = false; clearInterval(timer) }
   }, [jobId, running])
 
-  // 运行中刷新「时间」（Navicat 精确到 10ms）
+  // 运行中刷新「时间」
   useEffect(() => {
     if (!running) return
     const iv = setInterval(() => setNow(Date.now()), 100)
@@ -188,7 +188,6 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
   const elapsed = () => {
     const st = progress?.startedAt
     if (!st) return '-'
-    // Navicat 的「时间」是 mm:ss.cc（例如 00:02.34）
     const ms = Math.max(0, now - st)
     const p = (n: number) => String(n).padStart(2, '0')
     return `${p(Math.floor(ms / 60000))}:${p(Math.floor(ms / 1000) % 60)}.${p(Math.floor(ms / 10) % 100)}`

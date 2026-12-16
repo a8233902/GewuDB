@@ -4,7 +4,7 @@ import type { BaseAdapter } from '../db/base'
 import { bi } from '../../shared/i18n'
 
 /**
- * 数据生成器引擎 —— 对应 Navicat「数据生成」的核心子集。
+ * 数据生成器引擎。
  * 纯函数实现，不依赖数据库；外键取值由调用方预先查好后通过 context 传入。
  */
 
@@ -71,7 +71,7 @@ function uuid(): string {
 
 // ————————————————— 类型推荐 —————————————————
 
-/** 按列名与类型推荐生成规则（尽量贴近 Navicat 的"智能识别"体验） */
+/** 按列名与类型推荐生成规则 */
 export function recommendConfig(col: ColumnMeta, dialect: string, autoIncrementColumn = false): GeneratorConfig {
   const name = col.name.toLowerCase()
   const type = col.type.toLowerCase()

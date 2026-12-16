@@ -12,7 +12,7 @@ export type MenuItem =
       kind?: 'item'
       /** 前置颜色圆点 */
       dot?: string
-      /** 子菜单（悬停展开，Navicat 风格 ▶），支持一层 */
+      /** 子菜单（悬停展开 ▶），支持一层 */
       children?: MenuItem[]
       onClick?: () => void
     }

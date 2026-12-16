@@ -15,7 +15,7 @@ export const EXPORT_VERSION = 1
 
 const DEFAULT_PORT: Record<DbType, number> = { mysql: 3306, mariadb: 3306, mssql: 1433, mongodb: 27017, postgres: 5432, sqlite: 0, redis: 6379 }
 
-/** Navicat 类型标识 → 本工具类型（Navicat 旧版用数字 ConnType） */
+/**类型标识 → 本工具类型*/
 const TYPE_MAP: Record<string, DbType> = {
   mysql: 'mysql',
   '1': 'mysql',
@@ -40,7 +40,7 @@ export type ImportResult = { connections: ConnectionConfig[]; skipped: number; f
 
 const newId = () => `conn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
 
-// ——— Navicat 密码解密 ———
+// ———  密码解密 ———
 const NAV_KEY = 'libcckeylibcckey'
 const NAV_IV = 'libcciv libcciv '
 
@@ -87,7 +87,6 @@ function collectValues(el: Element): Record<string, string> {
     for (const a of Array.from(child.attributes)) v[`${tag}${normKey(a.name)}`] = a.value
     const text = child.children.length === 0 ? (child.textContent || '').trim() : ''
     if (text) v[tag] = text
-    // Navicat 部分版本用 <Name>/<Value> 键值对承载属性
     const k = (child.getAttribute('Name') || child.getAttribute('Key') || '').trim()
     const val = child.getAttribute('Value') || text
     if (k && val) v[normKey(k)] = val
@@ -133,7 +132,7 @@ function toConfig(base: Partial<ConnectionConfig> & { name: string; type: DbType
   }
 }
 
-/** 解析 Navicat .ncx（XML） */
+/** 解析  */
 export async function parseNavicatNcx(content: string): Promise<ImportResult> {
   const doc = new DOMParser().parseFromString(content, 'application/xml')
   if (doc.querySelector('parsererror')) throw new Error('NCX 文件格式不正确')

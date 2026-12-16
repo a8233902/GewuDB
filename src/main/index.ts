@@ -106,7 +106,7 @@ let tray: Tray | null = null
 let mainWindow: BrowserWindow | null = null
 let isQuitting = false
 /**
- * 退出前的未保存检查流程（对齐 Navicat）：
+ * 退出前的未保存检查流程：
  * - `quitAsked`：已经请渲染层问过一次，正等用户回答，别重复弹
  * - `quitConfirmed`：用户已确认（或本就没有未保存内容），下一次 before-quit 直接放行
  * 渲染层不可用（窗口已销毁 / 加载失败）时不拦，否则应用会永远退不掉。
@@ -439,7 +439,7 @@ function registerIpc(): void {
   handle('object:createDatabase', async (_e, id: string, name: string, charset?: string, collation?: string) => {
     try {
       const conn = store.listConnections().find(c => c.id === id)
-      // Navicat「新建数据库」的字符集 / 排序规则：仅 MySQL 系支持，作为 CREATE DATABASE 子句带上。
+      // 「新建数据库」的字符集 / 排序规则：仅 MySQL 系支持，作为 CREATE DATABASE 子句带上。
       const canSetCharset = conn?.type === 'mysql' || conn?.type === 'mariadb'
       if (canSetCharset && (charset || collation)) {
         if (!/^[A-Za-z0-9_]+$/.test(charset || '') || !/^[A-Za-z0-9_]+$/.test(collation || ''))
@@ -452,7 +452,7 @@ function registerIpc(): void {
       return { ok: true, message: bi('已新建数据库', 'Database created') }
     } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
   })
-  /** 新建数据库的字符集 / 排序规则候选项（Navicat「新建数据库」对话框） */
+  /** 新建数据库的字符集 / 排序规则候选项（「新建数据库」对话框） */
   handle('object:charsetOptions', async (_e, id: string) => {
     try {
       const conn = store.listConnections().find(c => c.id === id)
@@ -481,7 +481,7 @@ function registerIpc(): void {
     try { await (await ensureConnected(id)).dropDatabase(name); return { ok: true, message: bi('已删除数据库', 'Database dropped') } }
     catch (err: any) { return { ok: false, message: err?.message || String(err) } }
   })
-  /** 编辑数据库：读取当前字符集/排序规则及候选项（对齐 Navicat「编辑数据库」属性页） */
+  /** 编辑数据库：读取当前字符集/排序规则及候选项（对齐 「编辑数据库」属性页） */
   handle('object:databaseInfo', async (_e, id: string, database: string) => {
     try {
       const conn = store.listConnections().find(c => c.id === id)
@@ -620,7 +620,7 @@ function registerIpc(): void {
       } catch (e) { log.warn('index', e); /* 窗口已关闭 */ }
     }
     /**
-     * 逐条语句的执行过程（Navicat 的「信息」页是边跑边追加的）。
+     * 逐条语句的执行过程（「信息」页是边跑边追加的）。
      * 脚本一跑几十条时，只等最后那次汇总返回会让用户以为卡死 —— 每开始一条、
      * 每完成一条各推一次，渲染端实时往「信息」表里加行。
      */
@@ -648,7 +648,7 @@ function registerIpc(): void {
         return result
       }
       // 按方言切分：MySQL 认 DELIMITER（存储过程/触发器）、SQL Server 认独占一行的 GO；
-      // 纯注释语句会被剔除（Navicat 同款，否则 `-- 说明` 这种脚本会报 Query was empty）
+      // 纯注释语句会被剔除（ 否则 `-- 说明` 这种脚本会报 Query was empty）
       const statements = splitStatements(sql, cfg?.type)
       if (!statements.length) {
         const empty: QueryResult = {
@@ -663,7 +663,7 @@ function registerIpc(): void {
         sendStmt({ begin: true, index: 0, total: 1, sql: statements[0] ?? sql })
         const result = await runOne(a, statements[0] ?? sql, database)
         writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
-        // 单条语句也带一行清单：Navicat 对单条 DELETE/UPDATE/INSERT 同样在「信息」页签
+        // 单条语句也带一行清单：对单条 DELETE/UPDATE/INSERT 同样在「信息」页签
         // 记一行 `Affected rows: N`，DDL 记 `OK`。默认停在哪个页签由渲染进程按有无结果集决定
         const one = {
           sql: statements[0] ?? sql,
@@ -746,7 +746,7 @@ function registerIpc(): void {
           const r = await runOne(a, st, i === 0 ? database : undefined)
           executed++
           affected += r.affectedRows || 0
-          // 每条产生结果集的语句单独留一份（Navicat 里就是「结果 1 / 结果 2 …」多个页签）
+          // 每条产生结果集的语句单独留一份
           if (r.columns.length || r.rows.length) { last = r; resultSets.push({ sql: st, result: r }) }
           // affectedRows 与 rowCount 分开记：DML 只有受影响行数，SELECT 只有结果行数
           pushBatch({
@@ -814,7 +814,7 @@ function registerIpc(): void {
         writeHistory(false, 0, Date.now() - started, msg, 0)
         throw userError(msg)
       }
-      // 带上错误码（MySQL 1064 / SQL Server 102 / PostgreSQL 42601…），与 Navicat 的报错格式一致
+      // 带上错误码（MySQL 1064 / SQL Server 102 / PostgreSQL 42601…）
       const code = err?.errno ?? err?.number ?? (typeof err?.code === 'string' && /^\d{5}$|^[0-9A-Z]{5}$/.test(err.code) ? err.code : null)
       if (code != null && !msg.startsWith(String(code))) msg = `${code} - ${msg}`
       writeHistory(false, 0, Date.now() - started, msg, 0)
@@ -859,7 +859,7 @@ function registerIpc(): void {
   handle('query:history', (e, limit?: number) => { requireOwn(e); return store.history(limit ?? 300) })
   handle('query:clearHistory', e => { requireOwn(e); store.clearHistory() })
 
-  // ---------- 已保存的查询（Navicat「查询」对象） ----------
+  // ---------- 已保存的查询 ----------
   handle('queries:list', (e, id: string, db: string) => { requireOwn(e); return store.queries(id, db) })
   handle('queries:get', (e, id: string) => { requireOwn(e); return store.getQuery(id) })
   handle('queries:save', (e, input: Parameters<typeof store.saveQuery>[0]) => { requireOwn(e); return store.saveQuery(input) })
@@ -950,7 +950,7 @@ function registerIpc(): void {
   handle('restore:resume', (_e, jobId: string) => jobs.resume(jobId))
   handle('restore:cancel', (_e, jobId: string) => { jobs.cancel(jobId); return true })
 
-  // ---------- Navicat 风格备份库 ----------
+  // ---------- 备份库 ----------
   /** 把向导里的选择原样带进作业配置（对象类型 / 自定义对象名 / 高级选项） */
   const backupJobConfig = (opts: BackupOptions, filePath: string): JobConfig => ({
     kind: 'backup',
@@ -996,7 +996,7 @@ function registerIpc(): void {
       const result = await jobs.runAndWait(guardJobPath(backupJobConfig(opts, picked)), getAdapter)
       return { ...result, name: picked.split(/[\\/]/).pop(), filePath: picked }
     }
-    // Navicat 的备份产物是单个 .nb3 文件（容器内含结构/数据/注释），这里保持一致
+    // 备份产物是单个 .nb3 文件（容器内含结构/数据/注释），这里保持一致
     const stamp = nextBackupName('nb3')
     let name = opts.fileName?.trim() || (opts.table ? `${opts.table}_${stamp.split('.')[0]}.nb3` : stamp)
     if (!/\.[a-z0-9]+$/i.test(name)) name = `${name}.nb3`
@@ -1005,7 +1005,7 @@ function registerIpc(): void {
     return { ...result, name, filePath }
   })
 
-  /** Navicat 式向导：立即返回 jobId，进度与 [BAK] 日志通过 job:progress 推送 */
+  /** 向导：立即返回 jobId，进度与 [BAK] 日志通过 job:progress 推送 */
   handle('backup:start', async (_e, opts: BackupOptions) => {
     const conn = store.listConnections().find(c => c.id === opts.connId)
     if (!conn) throw new Error(bi('连接不存在', 'Connection not found'))
@@ -1026,10 +1026,10 @@ function registerIpc(): void {
   handle('backup:delete', (_e, connId: string, db: string, name: string) => { deleteBackup(connId, db, name); return true })
   handle('backup:rename', (_e, connId: string, db: string, name: string, newName: string) => renameBackup(connId, db, name, newName))
   handle('backup:duplicate', (_e, connId: string, db: string, name: string) => duplicateBackup(connId, db, name))
-  // Navicat 备份窗口的「复制 → 粘贴」：把备份文件复制到另一个数据库（可跨连接）
+  // 备份窗口的「复制 → 粘贴」：把备份文件复制到另一个数据库（可跨连接）
   handle('backup:paste', (_e, srcConnId: string, srcDb: string, name: string, dstConnId: string, dstDb: string) =>
     copyBackupTo(srcConnId, srcDb, name, dstConnId, dstDb))
-  // Navicat「提取 SQL 从…」：选一个备份文件，导成 .sql（不要求在备份目录内）
+  // 提取 SQL 从…」：选一个备份文件，导成 .sql（不要求在备份目录内）
   handle('backup:extractAny', async () => {
     const picked = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow()!, {
       title: bi('选择备份文件', 'Select Backup File'),
@@ -1055,7 +1055,7 @@ function registerIpc(): void {
     writeFileSync(out.filePath, readBackupBody(src), 'utf8')
     return { ok: true, path: out.filePath }
   })
-  // Navicat「打开所在的文件夹...」：带文件名时在资源管理器里选中该备份，否则只打开目录
+  // 「打开所在的文件夹...」：带文件名时在资源管理器里选中该备份，否则只打开目录
   handle('backup:reveal', (_e, connId: string, db: string, name?: string) => {
     const dir = revealBackupDir(connId, db)
     if (name) {
@@ -1134,7 +1134,7 @@ function registerIpc(): void {
       return { ok: true, message: bi(`表已复制为 ${where}${newName}`, `Table copied to ${where}${newName}`), sql }
     } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
   })
-  // Navicat 表右键「维护」：检查/优化/分析/修复
+  // 表右键「维护」：检查/优化/分析/修复
   handle('object:maintainTable', async (_e, id: string, db: string, table: string, op: string) => {
     try {
       const r = await (await ensureConnected(id)).maintainTable(db, table, op)
@@ -1174,7 +1174,7 @@ function registerIpc(): void {
     try {
       const { readFileSync } = await import('node:fs')
       const buf = readFileSync(safePath(filePath))
-      // Navicat 17 (macOS) 导出的 .ncx 可能是 UTF-16 LE，按 BOM 判断编码
+      // 导出的 .ncx 可能是 UTF-16 LE，按 BOM 判断编码
       if (buf[0] === 0xff && buf[1] === 0xfe) return buf.slice(2).toString('utf16le')
       if (buf[0] === 0xfe && buf[1] === 0xff) {
         const swapped = Buffer.from(buf.slice(2))
@@ -1493,7 +1493,7 @@ function createTray(): void {
 }
 
 /**
- * 单实例：参考 Navicat —— 同一时间只允许一个应用实例。
+ * 单实例：同一时间只允许一个应用实例。
  * 再次双击图标时不再开新窗口，而是还原并聚焦已有窗口。
  *
  * 例外：由「应用并重启」自己 spawn 出来的实例带 --relaunch，它启动时旧进程还握着锁

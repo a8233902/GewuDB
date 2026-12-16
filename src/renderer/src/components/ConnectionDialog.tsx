@@ -194,7 +194,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
                   {isRedis
                     ? <input className="input" type="number" min={0} value={cfg.database} placeholder="0" onChange={e => patch({ database: e.target.value })} />
                     : <input className="input" value={cfg.database} placeholder={isMongo ? 'admin' : cfg.type === 'mssql' ? 'master' : t('留空则显示所有数据库')} onChange={e => patch({ database: e.target.value })} />}
-                  {isMongo && <span className="hint">{t('兼容 MongoDB 3.6+（含 4.0）；单主机默认直连，与 Navicat 的 Standalone 一致。副本集请填 mongodb:// 连接串并带 replicaSet 参数。')}</span>}
+                  {isMongo && <span className="hint">{t('兼容 MongoDB 3.6+（含 4.0）；单主机默认直连。副本集请填 mongodb:// 连接串并带 replicaSet 参数。')}</span>}
                   {isRedis && <span className="hint">{t('Redis 的「数据库」是编号（默认 0-15），留空为 0。')}</span>}
                   {isRedis && <span className="hint">{t('Redis 键请在查询窗口用命令读写，例如 GET foo、HGETALL sess:1、SCAN 0 MATCH a* COUNT 100。')}</span>}
                 </div>

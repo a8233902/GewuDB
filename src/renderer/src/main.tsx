@@ -137,21 +137,21 @@ export default function App() {
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null)
   const [ask, setAsk] = useState<{ title: string; value: string; resolve: (v: string | null) => void } | null>(null)
   const askText = (title: string, value = ''): Promise<string | null> => new Promise(resolve => setAsk({ title, value, resolve }))
-  /** 「保存为」对话框：tabId + 默认查询名（对齐 Navicat 的 Save As） */
+  /** 「保存为」对话框：tabId + 默认查询名*/
   const [saveDialog, setSaveDialog] = useState<{ tabId: string; defaultName: string; asNew: boolean; resolve?: (ok: boolean) => void } | null>(null)
 
   /**
-   * 关闭时是否要弹「保存更改」提示（对齐 Navicat）：
+   * 关闭时是否要弹「保存更改」提示：
    * - 已保存过的查询被改动 → 一定提示；
    * - 新建（从未保存过）的查询 → 只在选项里勾了「关闭前提示保存新建的查询」时才提示，
-   *   默认不提示（Navicat 默认就是这个行为：临时查一下就关，不该被打扰）。
+   *   默认不提示。
    * 实现在 utils/dirty.ts，重启应用前也用同一套判断。
    */
   const needsSavePrompt = (tab: { kind: string; sql?: string; queryId?: string; savedSql?: string }) =>
     isDirty(tab, useStore.getState().settings.promptSaveNewQuery === true)
 
   /**
-   * 关闭标签前的保护（对齐 Navicat）：
+   * 关闭标签前的保护：
    * 弹「确认」框，三选项 保存 / 不保存 / 取消；选「保存」先落盘，保存被取消则不关闭。
    */
   const closeTabSafe = async (id?: string | null) => {
@@ -175,7 +175,7 @@ export default function App() {
   }
   /** 关闭全部标签；返回 false 表示用户在某一步点了「取消」，调用方（如退出应用）要中止 */
   const closeAllTabsSafe = async (): Promise<boolean> => {
-    // Navicat 的行为是逐个询问：逐个「保存 / 不保存」才继续关下一个
+    // 逐个询问：逐个「保存 / 不保存」才继续关下一个
     const targets = useStore.getState().tabs.filter(needsSavePrompt)
     for (const tb of targets) {
       const r = await confirmAction({
@@ -196,7 +196,7 @@ export default function App() {
   }
 
   /**
-   * 退出应用前的未保存保护（对齐 Navicat）：主进程拦下 before-quit 后广播
+   * 退出应用前的未保存保护：主进程拦下 before-quit 后广播
    * `app:about-to-quit`，这里复用「关闭所有标签」的逐个询问。用户点「取消」
    * 就回 cancelQuit，应用继续运行而不是白丢一份 SQL。
    */
@@ -212,7 +212,7 @@ export default function App() {
   }, [])
 
   /**
-   * 断开连接前关掉该连接的所有标签页（对齐 Navicat：关闭连接 = 关联窗口一起关）。
+   * 断开连接前关掉该连接的所有标签页（关闭连接 = 关联窗口一起关）。
    * 有未保存的查询逐个询问，选「取消」则整个断开动作中止（返回 false）。
    */
   const closeConnTabsSafe = async (connId: string): Promise<boolean> => {
@@ -235,7 +235,7 @@ export default function App() {
     return true
   }
 
-  /** 把菜单命令广播给当前数据网格（Navicat 编辑菜单依赖网格焦点） */
+  /** 把菜单命令广播给当前数据网格 */
   const gridOp = (op: string, payload: Record<string, any> = {}) =>
     window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op, ...payload } }))
 
@@ -312,12 +312,12 @@ export default function App() {
   }
 
   const newQuery = () => {
-    // 左侧树里选中的连接 / 数据库优先（Navicat：新建查询直接继承当前选中的连接与库）
+    // 左侧树里选中的连接 / 数据库优先
     const sel = useStore.getState().treeSel
     const selConn = sel && connections.find(c => c.id === sel.connId)
     const connId = selConn ? selConn.id : (connectedIds[0] || connections[0]?.id)
     if (!connId) { toast(t('请先创建并连接一个数据库'), 'err'); return }
-    // 库上下文按 Navicat 优先级继承 —— 树选中的库 > 连接配置里的默认库。
+    // 库上下文优先级继承 —— 树选中的库 > 连接配置里的默认库。
     // 旧实现只取树选中的 db，选中连接根节点或刚打开程序（树未选中）时 database 恒为空，
     // 于是每条查询都要手动选库。这里补一层连接配置默认库的兜底。
     const baseConn = connections.find(c => c.id === connId)
@@ -356,7 +356,7 @@ export default function App() {
     addTab({ id, kind: 'history', title: t('历史日志'), connId: '' })
   }
 
-  /** 打开（或聚焦已存在的）Navicat 风格备份工作区 */
+  /** 打开（或聚焦已存在的）备份工作区 */
   const openBackupTab = (connId: string, db: string, file?: string) => {
     const id = `backup-${connId}-${db}`
     if (tabs.some(x => x.id === id)) {
@@ -440,7 +440,7 @@ export default function App() {
   const activeTabObj = tabs.find(x => x.id === activeTab)
   /**
    * 关闭查询 / 切到非数据页时清空状态栏：
-   * 否则关掉查询后底部还挂着「1 个连接在线  SELECT * FROM …」，与 Navicat 不符。
+   * 否则关掉查询后底部还挂着「1 个连接在线  SELECT * FROM …」。
    */
   useEffect(() => {
     const kind = activeTabObj?.kind
@@ -458,7 +458,7 @@ export default function App() {
   const wordWrap = !!(settings.editorWordWrap ?? (settings as any).wordWrap)
   // 当前结果视图（供「查看 → 结果」显示勾选状态）
   const [resultView, setResultView] = useState<'grid' | 'form' | 'text'>('grid')
-  /** 单元格显示格式（Navicat「查看 → 文本/十六进制/图像/网页」） */
+  /** 单元格显示格式（「查看 → 文本/十六进制/图像/网页」） */
   const [cellFmt, setCellFmt] = useState<'text' | 'hex' | 'image' | 'web'>('text')
   useEffect(() => {
     const h = (e: any) => {
@@ -617,7 +617,7 @@ export default function App() {
       id: 'fav', label: t('收藏夹'), mnemonic: 'A', items: [
         { id: 'fav.add', label: t('添加到收藏夹') },
         { kind: 'sep' },
-        // Navicat：收藏夹按序号排列，Ctrl+1..9 直接打开对应收藏
+        // 收藏夹按序号排列，Ctrl+1..9 直接打开对应收藏
         ...(favorites.length
           ? favorites.slice(0, 9).map((f, i) => ({ id: 'fav.open.' + f.at, label: `${i + 1}. ${f.name}`, shortcut: `Ctrl+${i + 1}` }))
           : [1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => ({ id: `fav.empty.${n}`, label: `${n}. ` + t('（空）'), disabled: true }))),
@@ -669,7 +669,7 @@ export default function App() {
     }
   ]
 
-  /** 新建对象：无连接/库时给出明确提示（与 Navicat 一致的行为约束） */
+  /** 新建对象：无连接/库时给出明确提示 */
   const newObjectOf = (kind: 'table' | 'view' | 'function' | 'query' | 'user' | 'model' | 'db') => {
     const cid = activeConn()
     if (!cid) { toast(t('请先新建或选择一个连接'), 'err'); return }
@@ -706,7 +706,7 @@ export default function App() {
   }
 
   /**
-   * 保存查询（对齐 Navicat）：
+   * 保存查询：
    * - 已保存过的查询 → 直接覆盖，按 Ctrl+S 不会有任何弹窗；
    * - 新查询 / 另存为 → 弹「保存为」（查询名 / 保存位置 / 连接 / 模式）。
    */
@@ -766,7 +766,7 @@ export default function App() {
   }
 
   const onCommand = (id: string) => {
-    // 收藏夹编号清空（Navicat：Ctrl+1..9 清空对应收藏）
+    // 收藏夹编号清空
     if (id.startsWith('fav.open.')) {
       const at = Number(id.slice(9))
       const fav = favorites.find(f => f.at === at)
@@ -965,7 +965,7 @@ export default function App() {
       // 查找下一个只在查找条打开时生效（否则 F3 会抢掉别的用途）
       if (cmd === 'findNext' && !st.findBarOpen) return
       /**
-       * 编辑器内部已经由 CodeMirror keymap 处理过 Ctrl+R（Navicat 同款）。
+       * 编辑器内部已经由 CodeMirror keymap 处理过 Ctrl+R。
        * CodeMirror 只 preventDefault、不阻止冒泡，事件仍会来到 window，
        * 这里若再分发一次「运行」，同一个脚本会被执行两遍
        * —— 表现是 INSERT 报重复主键、sleep 耗时翻倍、DELETE 跑两次。
@@ -1003,7 +1003,7 @@ export default function App() {
   })
 
   /**
-   * 查询窗口工具栏的「保存」按钮（对齐 Navicat，就在工具栏第一个）：
+   * 查询窗口工具栏的「保存」按钮：
    * 复用同一套保存流程 —— 已保存的直接覆盖，新查询弹「保存为」。
    */
   useEffect(() => {
@@ -1056,7 +1056,7 @@ export default function App() {
 
   return (
     <div className="app">
-      {/* 亮色标题抬头（参考 Navicat）：窗口标题 + 窗口按钮 */}
+      {/* 亮色标题抬头：窗口标题 + 窗口按钮 */}
       <div className="app-head"
         onDoubleClick={e => {
           if ((e.target as HTMLElement).closest('.win-controls')) return
@@ -1145,7 +1145,7 @@ export default function App() {
             {tabs.map(t => {
               // 外观：按连接颜色给标签页加一条细色条（默认关闭）
               const tabColor = settings.colorTabs && t.connId ? connections.find(c => c.id === t.connId)?.color : undefined
-              // Navicat：查询有未保存修改时标签名前加「*」（已保存的比对 SQL 正文，新查询只要有内容）
+              // 查询有未保存修改时标签名前加「*」（已保存的比对 SQL 正文，新查询只要有内容）
               const dirty = t.kind === 'query' && (t.queryId ? (t.sql || '') !== (t.savedSql ?? '') : !!(t.sql || '').trim())
               // 表标签的标题已折叠为「表名 · 库名」，悬停再给完整信息（表名 @库 (连接) - 表）
               const tabTip = t.kind === 'table' && t.table
@@ -1207,14 +1207,14 @@ export default function App() {
           </div>
           {statusBarOpen && <div className={`statusbar ${statusInfo.mode === 'query' && activeTabObj?.kind === 'query' ? 'sb-query' : ''}`}>
             {statusInfo.mode === 'query' && activeTabObj?.kind === 'query' ? <>
-              {/* 查询标签：整条状态栏照抄 Navicat —— 左「执行的 SQL」，右「只读 / 运行时间 / 第 N 条记录 / 分页 / 导航」 */}
+              {/* 查询标签：整条状态栏 —— 左「执行的 SQL」，右「只读 / 运行时间 / 第 N 条记录 / 分页 / 导航」 */}
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               {notice && <span className={`sb-msg ${notice.kind}`} title={notice.text}>{notice.text}</span>}
               <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(v => !v)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
               {statusInfo.running && <span className="sb-live"><span className="spinner" /> {t('执行中')}</span>}
               <div className="spacer" />
               {statusInfo.running && statusInfo.rowCount != null && <span>{t('已取回 {n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
-              {/* Navicat 只在不可编辑时打「只读」；能改的时候状态栏不挂任何标记 */}
+              {/* 不可编辑时打「只读」；能改的时候状态栏不挂任何标记 */}
               {!statusInfo.running && statusInfo.rowCount != null && statusInfo.readOnly &&
                 <span className="sb-ro" title={statusInfo.roWhy || t('结果集为只读')}>{t('只读')}</span>}
               {/* 没有耗时就不占位 */}
@@ -1328,7 +1328,7 @@ export default function App() {
   )
 }
 
-/** 26.657s（Navicat 状态栏的三位小数秒） */
+/** 状态栏的三位小数秒 */
 function sbSec(ms: number): string {
   return (Math.max(0, ms) / 1000).toFixed(3) + 's'
 }

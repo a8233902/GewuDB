@@ -53,22 +53,22 @@ const paths: Record<string, React.ReactNode> = {
   chart: <><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></>,
   book: <><path d="M4 4h7a3 3 0 013 3v13a2 2 0 00-2-2H4V4z"/><path d="M20 4h-3a3 3 0 00-3 3v13a2 2 0 012-2h4V4z"/></>,
   sparkles: <><path d="M12 3l1.8 4.6L18 9l-4.2 1.4L12 15l-1.8-4.6L6 9l4.2-1.4L12 3z"/><path d="M18.5 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z"/></>,
-  // Navicat 风格分类图标
+  // 分类图标
   query: <><path d="M4 5h16M4 10h11M4 15h16M4 20h8"/><path d="M18 17l3 2-3 2"/></>,
-  /** 「查询」分类：Navicat 用的是漏斗（筛选）图标 */
+  /** 「查询」分类：漏斗（筛选）图标 */
   funnel: <><path d="M3 4.5h18l-6.8 8v6.2l-4.4 2.3V12.5L3 4.5z"/></>,
-  /** 已保存的查询文件：纸张 + 左上蓝色小圆点（对齐 Navicat 树里的查询对象图标） */
+  /** 已保存的查询文件：纸张 + 左上蓝色小圆点 */
   queryFile: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><circle cx="8.6" cy="15.6" r="1.7" fill="#3d8ee0" stroke="none"/><path d="M11.4 15.6H17"/></>,
   backup: <><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3z"/><path d="M9 12h6M12 9v6"/></>,
   clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
   usergroup: <><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0112 0v2"/><path d="M16 5a3 3 0 010 6M17 14a5 5 0 014 5v1"/></>,
   group: <><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></>,
-  // Navicat 风格数据库圆柱：打开=绿色实心，关闭=银灰实心
+  // 数据库圆柱：打开=绿色实心，关闭=银灰实心
   dbOpen: <><path d="M4.5 6v11.5c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2V6" fill="#2fb862" stroke="#218c4c" strokeWidth=".5"/><ellipse cx="12" cy="6" rx="7.5" ry="3" fill="#43cf74" stroke="#218c4c" strokeWidth=".5"/><path d="M4.5 10c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2" fill="none" stroke="#8aecc0" strokeWidth=".7" opacity=".55"/><ellipse cx="12" cy="6" rx="5" ry="1.8" fill="#6ee098" stroke="none" opacity=".5"/></>,
   dbClosed: <><path d="M4.5 6v11.5c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2V6" fill="#8d98a3" stroke="#6f7a85" strokeWidth=".5"/><ellipse cx="12" cy="6" rx="7.5" ry="3" fill="#a7b1bb" stroke="#6f7a85" strokeWidth=".5"/><path d="M4.5 10c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2" fill="none" stroke="#d3dae1" strokeWidth=".7" opacity=".55"/><ellipse cx="12" cy="6" rx="5" ry="1.8" fill="#c4ccd4" stroke="none" opacity=".45"/></>,
   // 线条叶子（MongoDB，与其余线条图标同风格）
   leafLine: <><path d="M12 2.5c3.1 3.1 4.8 6.2 4.8 9.7 0 3.9-1.9 6.8-4.8 9.3-2.9-2.5-4.8-5.4-4.8-9.3 0-3.5 1.7-6.6 4.8-9.7z"/><path d="M12 5v16"/></>,
-  // Navicat 连接方块内的白色图标（带深色细节，直接上色，不用 filter 抹平）
+  // 连接方块内的白色图标（带深色细节，直接上色，不用 filter 抹平）
   dolphinW: <><path d="M3.5 8.2c.3-1.9 1.9-3.3 3.9-3.5.3-1.6 1.5-2.8 3-3.2-.5 1.3-.5 2.6.1 3.8 2.3.5 4.3 1.9 5.6 3.9 1.9-1.1 4-1.5 6.1-1.2-1.2 1.1-2 2.5-2.4 4.1.9.6 1.8.9 2.8 1-2.3.7-4.4.4-6.2-.6-.9 1.9-2.5 3.3-4.5 4-.6-1.7-.7-3.5-.3-5.2-2.3-.3-4.4-1.5-5.8-3.3-.9.5-1.9.6-2.9.4.5-.6.8-1.4.6-2.2z" fill="#fff" stroke="none"/><circle cx="6.7" cy="7.7" r=".95" fill="#1b1b1b" stroke="none"/></>,
   cylinderW: <><path d="M5 6v10c0 1.7 3.1 3 7 3s7-1.3 7-3V6" fill="#f4f5f6" stroke="none"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="#fff" stroke="none"/><path d="M5 10c0 1.7 3.1 3 7 3s7-1.3 7-3" fill="none" stroke="#2e3338" strokeWidth="1.1"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="none" stroke="#2e3338" strokeWidth="1"/></>,
   leafW: <><path d="M12 2c3.2 3.2 5 6.4 5 10 0 4-2 7-5 10-3-3-5-6-5-10 0-3.6 1.8-6.8 5-10z" fill="#fff" stroke="#2f7d26" strokeWidth=".8"/><path d="M12 4v15" stroke="#3d9433" strokeWidth="1.2" fill="none"/></>,
@@ -94,7 +94,7 @@ const paths: Record<string, React.ReactNode> = {
 /**
  * 图标统一最小尺寸。
  * 交付实测里工具栏/树节点图标以 14px 为主，投影与截图下几乎看不清；
- * 统一抬到 16px（与 Navicat / DBX 的线性图标语言一致）。逐个改调用点易遗漏，
+ * 统一抬到 16px（线性图标语言一致）。逐个改调用点易遗漏，
  * 这里在组件层设下限，调用方无需改动；数据网格行内图标也同步升一档。
  */
 export const ICON_MIN = 16

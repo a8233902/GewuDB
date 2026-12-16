@@ -8,9 +8,9 @@ import { confirmOk } from './ConfirmDialog'
 import { getBackupClipboard, setBackupClipboard, onBackupClipboardChange } from '../backupClipboard'
 
 /**
- * Navicat 风格备份工作区：点击左侧树「备份」分类或双击备份条目打开。
- * 工具栏（实测 Navicat 16）：还原备份 / 新建备份 / 删除备份 / 提取 SQL，右侧放大镜筛选。
- * 列表：名 / 修改日期 两列；右键菜单与 Navicat 逐项对齐（行内 / 空白处两套）。
+ * 备份工作区：点击左侧树「备份」分类或双击备份条目打开。
+ * 工具栏：还原备份 / 新建备份 / 删除备份 / 提取 SQL，右侧放大镜筛选。
+ * 列表：名 / 修改日期 两列；右键菜单。
  */
 export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileToken, onNewBackup, onRestore, onRestoreDialog }: {
   connId: string; db: string; refreshToken?: number
@@ -116,7 +116,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
   }
 
   /**
-   * 复制备份到剪贴板 —— 对齐 Navicat 备份窗口的「复制」。
+   * 复制备份到剪贴板 —— 备份窗口的「复制」。
    * 只记录来源，真正落文件在「粘贴」时完成，因此可以把同一份备份
    * 贴到同库、其他库，甚至另一台连接下的库。
    */
@@ -141,7 +141,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
     } finally { setBusy(false) }
   }
 
-  // Navicat 备份窗口的 Ctrl+C / Ctrl+V：只在当前活动标签、且焦点不在输入框时生效
+  // 备份窗口的 Ctrl+C / Ctrl+V：只在当前活动标签、且焦点不在输入框时生效
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
@@ -172,7 +172,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
   const doRestore = () => { if (sel) onRestore(sel.path) }
   const reveal = () => void window.api.backup.reveal(connId, db, sel?.name)
 
-  // ——— 右键菜单（Navicat 实测两套） ———
+  // ——— 右键菜单 ———
   const rowMenu = (): ContextMenuItem[] => [
     { id: 'restore', label: t('还原备份'), icon: 'sync', onClick: doRestore },
     { id: 'new', label: t('新建备份'), icon: 'backup', onClick: onNewBackup },

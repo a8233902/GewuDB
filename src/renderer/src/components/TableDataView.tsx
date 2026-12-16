@@ -14,10 +14,10 @@ import {
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
 
-/** 单元格内容显示格式（对应 Navicat「文本 ▾」下拉：文本 / 十六进制 / 图像 / 网页） */
+/** 单元格内容显示格式 */
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
 
-/** 筛选运算符顺序与 DBX / Navicat 筛选面板一致 */
+/** 筛选运算符顺序 */
 /** 运算符下拉：含「列表内 / 列表外」（DBX 叫法，即 IN / NOT IN），值是逗号分隔的一串，每个值可带单引号 */
 const FILTER_OPS: FilterOp[] = ['=', '<>', '>', '>=', '<', '<=', 'in', 'notIn', 'contains', 'notContains', 'startsWith', 'endsWith', 'isNull', 'isNotNull']
 
@@ -78,11 +78,11 @@ function formatSugText(op: FilterOp | undefined, vals: string[]): string {
   return vals.join(', ')
 }
 
-/* 字段 / 运算符列用固定宽度，各行纵向对齐（对齐 Navicat 的准则面板），长字段名靠省略号截断 */
+/* 字段 / 运算符列用固定宽度，各行纵向对齐，长字段名靠省略号截断 */
 
 /**
  * 表数据查看器：网格视图 / 表单视图（MongoDB 额外支持树视图）。
- * 布局与交互对齐 Navicat 16 实测：
+ * 布局与交互对齐实测：
  *  工具栏 [文本 ▾][筛选][排序][导入][导出][数据生成]
  *  筛选面板（点击「筛选」展开）：准则行（勾选框 / 字段 / 运算符 / 值 / and-or）
  *    + 括号行（`(` / `)` 自成一行，中间的行缩进一级 → 支持 a AND (b OR c)）
@@ -93,7 +93,7 @@ function formatSugText(op: FilterOp | undefined, vals: string[]): string {
 export function TableDataView({ tabId, connId, database, table }: { tabId: string; connId: string; database: string; table: string }) {
   const [data, setData] = useState<DataPageResult | null>(null)
   const [page, setPage] = useState(1)
-  /** 多字段排序：数组顺序即优先级（Navicat 排序面板同样按添加顺序生效） */
+  /** 多字段排序：数组顺序即优先级（排序面板同样按添加顺序生效） */
   const [sorts, setSorts] = useState<SortKey[]>([])
   /** 面板里正在编辑的准则（草稿） */
   const [conds, setConds] = useState<FilterCondition[]>([])
@@ -151,7 +151,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       const pane = rootRef.current?.closest('.tab-pane')
       const isActive = !pane || pane.classList.contains('active')
       if (!isActive) return
-      // 状态栏回显执行的 SQL（Navicat 底部同样显示带库名、WHERE 与 LIMIT 的语句）
+      // 状态栏回显执行的 SQL（底部同样显示带库名、WHERE 与 LIMIT 的语句）
       const qi = conn?.type === 'mysql' || conn?.type === 'mariadb' ? '`' : '"'
       const q = (s: string) => qi + s.replaceAll(qi, qi + qi) + qi
       const offset = (page - 1) * pageSize
@@ -173,7 +173,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     finally { if (seq === loadSeq.current) setLoading(false) }
   }
 
-  // 打开表时只恢复排序 / 面板高度；筛选准则不保留历史（参考 Navicat：每次打开都是全新筛选）
+  // 打开表时只恢复排序 / 面板高度；筛选准则不保留历史（每次打开都是全新筛选）
   useEffect(() => {
     let cancelled = false
     void (async () => {
@@ -181,7 +181,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         const pref = await window.api.prefs.get(prefKey)
         if (pref && !cancelled && typeof pref.filterHeight === 'number') setFilterH(pref.filterHeight)
       } catch { /* 忽略 */ }
-      // Navicat 每次打开表都是裸表：不恢复历史排序（「排序」按钮不应带状态进来），
+      // 每次打开表都是裸表：不恢复历史排序（「排序」按钮不应带状态进来），
       // 筛选准则同样每次从空白开始。
       if (!cancelled) {
         setSorts([])
@@ -271,7 +271,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
   const columns = useMemo(() => data?.columns || [], [data])
 
-  /* —— 筛选面板（对齐 Navicat：准则行 + 括号行 + 行尾 ＋/( )+ + 上移/下移/应用） —— */
+  /* —— 筛选面板（准则行 + 括号行 + 行尾 ＋/( )+ + 上移/下移/应用） —— */
   const fieldNames = useMemo(() => (columns.length ? columns : (tm?.columns.map(c => c.name) || [])), [columns, tm])
   const filteredFields = useMemo(
     () => applied
@@ -289,7 +289,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     return condsToSql(conds, q).trim()
   }, [conds, conn?.type, isMongo])
   /**
-   * 控件宽度：Navicat 的字段 / 运算符是「贴着文字排」的（id 后面紧跟 =，telephone 后面紧跟开头是），
+   * 控件宽度：字段 / 运算符是「贴着文字排」的（id 后面紧跟 =，telephone 后面紧跟开头是），
    * 不做列对齐，值框起点因此各不相同。select 的固有宽度取最长 option，必须按当前值算宽。
    */
   const fitW = (s: string, min: number, max: number) => {
@@ -300,7 +300,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setConds(list => list.map((c, j) => (j === i ? { ...c, ...patch } : c)))
     setFilterDirty(true)
   }
-  /** 勾选/取消勾选一行：括号行连带整组，与 Navicat 的「整组停用」一致 */
+  /** 勾选/取消勾选一行：括号行连带整组，「整组停用」一致 */
   const toggleCond = (i: number, on: boolean) => {
     const [s, e] = groupRange(conds, i)
     setConds(list => list.map((c, j) => (j >= s && j <= e ? { ...c, enabled: on } : c)))
@@ -318,7 +318,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     return i >= 0 && i + 1 < fieldNames.length ? fieldNames[i + 1] : fieldNames[0]
   }
   /**
-   * 「建议值」下拉（对齐 Navicat：点开值框弹出该列已有值，可搜索、勾选，确定后回填）。
+   * 「建议值」下拉（点开值框弹出该列已有值，可搜索、勾选，确定后回填）。
    * pos 是相对筛选面板的定位；一次只开一个，关闭即清空。
    */
   const [sug, setSug] = useState<{ i: number; field: string; x: number; y: number; w: number } | null>(null)
@@ -328,10 +328,10 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const [sugQ, setSugQ] = useState('')
   const [sugLoading, setSugLoading] = useState(false)
 
-  /* —— 字段下拉浮层（对齐 Navicat：一屏十几项 + 敲字即出搜索栏，原生 select 既撑不高也搜不了） —— */
+  /* —— 字段下拉浮层（一屏十几项 + 敲字即出搜索栏，原生 select 既撑不高也搜不了） —— */
   const [fld, setFld] = useState<{ i: number; x: number; y: number; w: number; up: boolean; maxH: number } | null>(null)
   const [fldQ, setFldQ] = useState('')
-  /** 搜索栏默认收起，敲下第一个字符才出现（与 Navicat 一致） */
+  /** 搜索栏默认收起，敲下第一个字符才出现 */
   const [fldSearch, setFldSearch] = useState(false)
   const [fldHi, setFldHi] = useState(0)
   const fldRef = useRef<HTMLDivElement>(null)
@@ -362,7 +362,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   }
 
   /**
-   * 确定：回填值。文本框是权威来源（Navicat 建议值顶部就是这个可编辑的值框），
+   * 确定：回填值。文本框是权威来源，
    * 勾选只是往文本框里追加/移除；「=」按值的个数切到「列表内」，
    * 列表内 / 列表外下按 DBX 格式回填：每个值前后加单引号（'a', 'b'）。
    */
@@ -561,7 +561,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       e.preventDefault()
       if (fldSearch) { setFldQ(q => q.slice(0, -1)); setFldHi(0) }
     } else if (!inSearch && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      // 敲字即出搜索栏（Navicat 同款）：首字符进状态，之后由搜索框自己接管输入
+      // 敲字即出搜索栏：首字符进状态，之后由搜索框自己接管输入
       e.preventDefault()
       setFldSearch(true)
       setFldQ(q => q + e.key)
@@ -597,7 +597,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     if (!filterOpen) { setFld(null); setFldQ(''); setFldSearch(false) }
   }, [filterOpen])
 
-  /** 在第 i 行之后插入一条准则（字段自动取下一个；默认运算符与 Navicat 一致取「=」，主键行就是 id = ?） */
+  /** 在第 i 行之后插入一条准则（字段自动取下一个；默认运算符「=」，主键行就是 id = ?） */
   const addCond = (after: number) => {
     const row: FilterCondition = { kind: 'cond', field: nextField(prevField(after)), op: '=', value: '', join: 'and' }
     const at = after + 1
@@ -667,7 +667,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setFocusIdx(null)
   }, [focusIdx, conds])
 
-  /* —— 面板高度拖拽（Navicat：筛选面板与结果网格之间的分隔线可上下拖） —— */
+  /* —— 面板高度拖拽（筛选面板与结果网格之间的分隔线可上下拖） —— */
   const onRezDown = (e: React.PointerEvent) => {
     const el = filterRef.current
     if (!el) return
@@ -689,7 +689,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
   /** 该行与下一行之间是否显示 and/or（括号行、本层最后一行不显示） */
   const showJoin = (i: number) => nextSibling(conds, i, depths) >= 0
-  /** 行尾 ＋ / ( )+ 是否常显（Navicat 每层最后一行常显，其余行悬停显示） */
+  /** 行尾 ＋ / ( )+ 是否常显（ 每层最后一行常显，其余行悬停显示） */
   const showPlus = (i: number) => isLastOfLevel(conds, i, depths)
 
   /** 运算符在界面上的显示文字（符号直接用，其余走 i18n） */
@@ -700,7 +700,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         : op === 'in' ? t('列表内') : op === 'notIn' ? t('列表外')
           : op === 'isNull' ? t('为空') : op === 'isNotNull' ? t('不为空') : op
 
-  /* —— 表单视图：值编辑（Navicat 表单可直接改值后提交） —— */
+  /* —— 表单视图：值编辑（ 表单可直接改值后提交） —— */
   // MongoDB 集合同样可改：定位键是 _id（tableMeta 里已声明 primaryKeys=['_id']），
   // 主进程按 _id 还原成 ObjectId 后 $set，之前这里一刀切禁用，集合在表单视图里只能看不能改。
   const editable = !!current
@@ -858,7 +858,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setter({ x: r.left, y: r.bottom + 2 })
   }
 
-  /* —— 底部记录栏（网格 / 表单共用，样式对齐 Navicat） —— */
+  /* —— 底部记录栏（网格 / 表单共用） —— */
   const total = Number(data?.total || 0)
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
   const firstOfPage = total ? (page - 1) * pageSize + 1 : 0
@@ -875,7 +875,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     </div>
   )
 
-  /* —— 单元格查看器（Navicat：网格与底部栏之间） —— */
+  /* —— 单元格查看器（网格与底部栏之间） —— */
   const cellViewer = cellPanel ? <div className="cell-viewer">
     <div className="cv-head">
       <span className="cv-col">{active ? active.col : t('（未选择单元格）')}</span>
@@ -891,7 +891,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
   return (
     <div className="query-body tdata" ref={rootRef}>
-      {/* 工具栏：与 Navicat 表数据窗口一致（文本▾ / 筛选 / 排序 / 导入 / 导出 / 数据生成） */}
+      {/* 工具栏：表数据窗口（文本▾ / 筛选 / 排序 / 导入 / 导出 / 数据生成） */}
       <div className="tdata-bar">
         <button className={`tb-btn ${filterOpen || applied.length ? 'on' : ''} ${filterOpen ? 'open' : ''}`} onClick={() => setFilterOpen(v => !v)} title={t('筛选')}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" /></svg>
@@ -910,7 +910,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         <span className="tb-hint">{loading && !columns.length ? t('读取中…') : t('{n} 列', { n: columns.length })}</span>
       </div>
 
-      {/* 筛选面板（点击「筛选」展开，结构对齐 Navicat：每行 勾选 / 字段 / 运算符 / 值 / and-or，
+      {/* 筛选面板（点击「筛选」展开，结构对齐：每行 勾选 / 字段 / 运算符 / 值 / and-or，
           每层最后一行的行尾是 ＋ 与 ( )+，下方 ↑ ↓ ✓ 应用 与「已编辑准则」提示；
           面板底边可上下拖拽调整高度） */}
       {filterOpen && <div className={`tdata-filterbar ${filterH ? 'fixed' : ''}`} ref={filterRef}
@@ -967,7 +967,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         </div>}
         </div>
 
-        {/* 字段下拉浮层：一屏十几项 + 敲字即出搜索栏 + 确定/取消（对齐 Navicat 的字段选择器） */}
+        {/* 字段下拉浮层：一屏十几项 + 敲字即出搜索栏 + 确定/取消（字段选择器） */}
         {fld && conds[fld.i] && <div className={`flt-fpop ${fld.up ? 'up' : ''}`} ref={fldRef} tabIndex={-1}
           style={{ left: fld.x, top: fld.y, width: fld.w, maxHeight: fld.maxH }}
           onKeyDown={onFldKey}>
@@ -999,12 +999,12 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           </div>
         </div>}
 
-        {/* 「建议值」下拉：点值框弹出该列已有值（对齐 Navicat 的取值面板），可搜索、勾选后回填 */}
+        {/* 「建议值」下拉：点值框弹出该列已有值，可搜索、勾选后回填 */}
         {sug && (() => {
           const kw = sugQ.trim().toLowerCase()
           const list = kw ? sugVals.filter(v => v.toLowerCase().includes(kw)) : sugVals
           return <div className="flt-sug" style={{ left: sug.x, top: sug.y, width: sug.w }}>
-            {/* Navicat 建议值面板顶部是一个「当前值」输入框：可以直接改，也可以由下面勾选回填 */}
+            {/* 面板顶部是一个「当前值」输入框：可以直接改，也可以由下面勾选回填 */}
             <div className="flt-sug-val">
               <input value={sugText} onChange={e => setSugText(e.target.value)}
                 placeholder="<?>" spellCheck={false} autoComplete="off"
@@ -1102,7 +1102,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
               </div>
             })}
           </div>
-          {/* 表单视图底部栏：记录操作 + 导航 + 视图切换（对应 Navicat 表单视图底栏） */}
+          {/* 表单视图底部栏：记录操作 + 导航 + 视图切换 */}
           <div className="rec-nav">
             <button className="btn ghost icon" title={t('添加记录 ＋')} onClick={() => void addRecord()}>＋</button>
             <button className="btn ghost icon" title={t('删除记录 −')} disabled={!current} onClick={() => void deleteRecord()}>−</button>
@@ -1120,10 +1120,10 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         </div>}
       </div>
 
-      {/* 单元格查看器已作为 bottomSlot 渲染在网格与底栏之间（Navicat 位置） */}
+      {/* 单元格查看器已作为 bottomSlot 渲染在网格与底栏之间 */}
 
       {fmtMenu && <ContextMenu x={fmtMenu.x} y={fmtMenu.y} items={fmtItems()} onClose={() => setFmtMenu(null)} />}
-      {/* 排序面板：多字段，行顺序即优先级（对齐 Navicat 的排序向导） */}
+      {/* 排序面板：多字段，行顺序即优先级 */}
       {sortOpen && <div className="sort-pop" ref={sortPopRef} style={{ left: sortPos.x, top: sortPos.y }}>
         <div className="sort-rows">
           {!sorts.length && <div className="sort-empty">{t('尚未设置排序字段')}</div>}
@@ -1169,7 +1169,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 }
 
 /**
- * 把筛选准则渲染成可读的 WHERE 片段（仅用于状态栏回显 SQL，与 Navicat 底部语句栏一致）。
+ * 把筛选准则渲染成可读的 WHERE 片段（仅用于状态栏回显 SQL，底部语句栏一致）。
  * 真正的参数化 SQL 由主进程按数据库方言生成；这里复用同一套括号树，保证括号位置一致。
  */
 function condsToSql(conds: FilterCondition[], q: (s: string) => string): string {

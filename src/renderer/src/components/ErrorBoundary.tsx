@@ -13,7 +13,7 @@ type State = { error: Error | null }
 
 /**
  * 渲染错误边界：任何组件抛错时只让该区域变成提示，不再整屏黑掉。
- * 对应 Navicat 的容错行为——单个窗口异常不影响主界面。
+ * 容错行为——单个窗口异常不影响主界面。
  */
 export class ErrorBoundary extends React.Component<Props, State> {
   state: State = { error: null }

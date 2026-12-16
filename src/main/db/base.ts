@@ -20,7 +20,6 @@ export function sortKeys(opts: { sort?: { field: string; order: 'asc' | 'desc' }
 
 /**
  * 是否是无筛选的「裸表浏览」。
- * Navicat 打开表时不跑 COUNT(*)，而是直接读表统计里的行数，所以大表也能秒开；
  * 只有带筛选条件时才需要精确统计。这里统一判定，避免每个适配器各写一遍。
  */
 export function isPlainBrowse(opts: DataQueryOptions): boolean {
@@ -80,7 +79,7 @@ export abstract class BaseAdapter {
   }
 
   /**
-   * 取某列的去重值，供筛选面板的「建议值」下拉使用（对齐 Navicat 点值框弹出值列表）。
+   * 取某列的去重值，供筛选面板的「建议值」下拉使用。
    * 默认走 `SELECT DISTINCT ... LIMIT`（MySQL / PostgreSQL / SQLite）；
    * SQL Server（TOP）与 MongoDB（distinct 命令）各自覆盖。
    */
@@ -397,7 +396,7 @@ export interface WhereDialect {
   ph: (index: number) => string
   /** 文本模糊比较函数（MySQL / MSSQL / SQLite 用 LIKE，PostgreSQL 用 ILIKE） */
   like?: 'LIKE' | 'ILIKE'
-  /** 文本类运算符参与比较前先转文本（数值列也能「包含」，与 Navicat 表现一致） */
+  /** 文本类运算符参与比较前先转文本*/
   text?: (col: string) => string
 }
 
@@ -405,8 +404,6 @@ export interface WhereBuild { sql: string; params: any[] }
 
 /**
  * 把筛选面板的准则列表拼成 WHERE 片段（不含 WHERE 关键字）。
- * 与 Navicat 一致：行首勾选框可临时停用；行尾 and/or 决定与下一行的连接；
- * 值为空的文本准则整行忽略（Navicat 里空值不会改变结果集）；
  * `(` / `)` 行把中间的行括起来，从而支持 a AND (b OR c) 这类组合。
  */
 export function buildWhere(
@@ -496,7 +493,6 @@ export function smartSplit(sql: string, delimiter = ';'): string[] {
 
 /**
  * 这段 SQL 里有没有「真要发给服务器」的内容。
- * 纯注释 / 纯空白返回 false —— Navicat 会跳过这类语句，
  * 不然 `-- 说明` 这种脚本会报 MySQL 1065 `Query was empty`。
  * 引号感知：`SELECT '--x'` 不会被误判成注释。
  */

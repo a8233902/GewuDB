@@ -173,7 +173,7 @@ export interface QueryResult {
   }>
   /** 多语句执行时，每条产生结果集的语句各存一份（渲染端据此生成「结果 1 / 结果 2 …」页签） */
   resultSets?: Array<{ sql: string; result: QueryResult }>
-  /** 用户在查询结束前点了「停止」，这里只有已经取回的部分行（对齐 Navicat） */
+  /** 用户在查询结束前点了「停止」，这里只有已经取回的部分行*/
   partial?: boolean
   /** 多语句被「停止」打断：后续语句未执行，界面上标灰而不是当报错 */
   stopped?: boolean
@@ -205,7 +205,7 @@ export interface QueryQueued {
 }
 
 /**
- * 逐条语句的执行过程（Navicat 的「信息」页是边跑边追加的）。
+ * 逐条语句的执行过程。
  * 一条语句会推两次：开始跑时 `begin=true` 带 sql，跑完后带 `batch` 结果。
  */
 export interface QueryStmtEvent {
@@ -229,15 +229,15 @@ export interface QueryFilter {
   value?: string
 }
 
-/** 数据网格的筛选运算符（对齐 Navicat 筛选面板的运算符下拉） */
+/** 数据网格的筛选运算符 */
 export type FilterOp =
   | '=' | '<>' | '>' | '>=' | '<' | '<='
   | 'contains' | 'notContains' | 'startsWith' | 'endsWith'
-  /** 在列表 / 不在列表（Navicat 的多值运算符，值为逗号分隔） */
+  /** 在列表 / 不在列表 */
   | 'in' | 'notIn'
   | 'isNull' | 'isNotNull'
 
-/** 一条筛选准则（对应 Navicat 筛选面板的一行） */
+/** 一条筛选准则 */
 export interface FilterCondition {
   /**
    * 行的种类（缺省为普通准则）：
@@ -265,7 +265,7 @@ export interface SortKey {
 export interface TablePref {
   /** 单值模糊筛选（按字段名） */
   filters?: Record<string, string>
-  /** Navicat 式多准则筛选 */
+  /** 多准则筛选 */
   conditions?: FilterCondition[]
   /** 单字段排序（旧版本留下的写法，读到时并入 sorts） */
   sort?: SortKey
@@ -514,7 +514,7 @@ export interface RestoreObjectEntry {
   rows: number
 }
 
-/** .nb3 容器自带的备份信息（Navicat 还原向导「备份文件信息」字段来源） */
+/** .nb3 容器自带的备份信息 */
 export interface RestoreFileInfo {
   version: number
   startedAt?: number
@@ -555,7 +555,7 @@ export interface RestoreOptions {
   clearFirst: boolean
   /** 遇到错误继续执行 */
   skipErrors: boolean
-  // ——— 高级（实测 Navicat 还原向导的同名开关） ———
+  // ——— 高级 ———
   createTables?: boolean
   createRecords?: boolean
   createTriggers?: boolean
@@ -580,7 +580,7 @@ export interface DataQueryOptions {
   page: number
   pageSize: number
   filters: Record<string, string>
-  /** 多准则筛选（Navicat 筛选面板）；给出时优先于 filters */
+  /** 多准则筛选；给出时优先于 filters */
   conditions?: FilterCondition[]
   /** 单字段排序（旧调用方 / 传输任务仍用它） */
   sort?: SortKey
@@ -603,7 +603,7 @@ export type RowKey = Record<string, any>
 /** 作业类型 */
 export type JobKind = 'query' | 'backup' | 'transfer' | 'sync' | 'import' | 'export' | 'generate' | 'structsync' | 'restore'
 
-/** 备份文件条目（Navicat 风格备份库） */
+/** 备份文件条目 */
 export interface BackupFile {
   name: string
   size: number
@@ -620,7 +620,7 @@ export interface BackupFile {
   container?: boolean
 }
 
-/** 备份对象类型开关（Navicat「对象选择」页的四类对象） */
+/** 备份对象类型开关（「对象选择」页的四类对象） */
 export interface BackupTypes {
   table?: boolean
   view?: boolean
@@ -637,11 +637,11 @@ export interface BackupOptions {
   lockAllTables?: boolean
   singleTransaction?: boolean
   fileName?: string
-  /** 只转储指定表（Navicat「转储 SQL 文件」用） */
+  /** 只转储指定表（「转储 SQL 文件」用） */
   table?: string
   /** 由用户在保存对话框里选定的落盘路径（.sql 写纯文本脚本，.nb3 写容器） */
   filePath?: string
-  /** 仅结构 / 仅数据（Navicat 转储 SQL 文件的三种模式） */
+  /** 仅结构 / 仅数据（ 转储 SQL 文件的三种模式） */
   structureOnly?: boolean
   dataOnly?: boolean
   /** 勾选了哪些类型（对应「运行期间的全部 X」） */
@@ -655,7 +655,7 @@ export interface BackupOptions {
   events?: string[]
 }
 
-/** 表维护动作（Navicat 表右键「维护」子菜单） */
+/** 表维护动作 */
 export type MaintainOp = 'check' | 'optimize' | 'analyze' | 'repair'
 
 /** 作业进度事件 */
@@ -668,7 +668,7 @@ export interface JobProgress {
   message: string
   done?: boolean
   error?: string
-  /** Navicat 风格信息日志（`[BAK] ...` 逐行累积） */
+  /** 信息日志（`[BAK] ...` 逐行累积） */
   logs?: string[]
   /** 已处理记录数（行/文档） */
   rows?: number
@@ -717,26 +717,26 @@ export interface HistoryEntry {
 }
 
 /**
- * 已保存的查询（对齐 Navicat：查询是连接/库下的对象，不是临时标签）。
- * Navicat 把它存成 `<连接>/<库>/<查询名>.sql`，这里用一份索引统一管理，
- * 支持重名（Navicat 同一库下允许多个同名查询，例如「11」出现两次）。
+ * 已保存的查询（查询是连接/库下的对象，不是临时标签）。
+ * 这里用一份索引统一管理，
+ * 支持重名
  */
 export interface SavedQuery {
   id: string
-  /** 查询名（对应 Navicat 的 .sql 文件名，不含扩展名） */
+  /** 查询名 */
   name: string
   connId: string
-  /** 所属库（Navicat 保存对话框里的「模式」）；SQLite / 无库连接为空串 */
+  /** 所属库；SQLite / 无库连接为空串 */
   database: string
   sql: string
-  /** 分组（Navicat「管理组」）；空 = 直接挂在「查询」分类下 */
+  /** 分组；空 = 直接挂在「查询」分类下 */
   group?: string
   createdAt: number
   updatedAt: number
 }
 
 /**
- * 查询分组（Navicat「查询 → 新建组」建出来的文件夹）。
+ * 查询分组。
  * 组本身也要独立存一份：允许先建空组，再往里放查询。
  */
 export interface QueryGroup {
@@ -790,7 +790,7 @@ export interface AppSettings {
   autoComplete: boolean
   showRowNumbers: boolean
   /**
-   * 关闭前提示保存**新建的**查询（对齐 Navicat「选项 → 常规 → 在关闭前提示保存新建的查询」）。
+   * 关闭前提示保存**新建的**查询（「选项 → 常规 → 在关闭前提示保存新建的查询」）。
    * 默认关闭：新建查询只是临时查一下时，关掉不该被打扰；已保存过的查询被改动仍然会提示。
    */
   promptSaveNewQuery?: boolean
@@ -827,7 +827,7 @@ export interface AppSettings {
   motion?: boolean
   /** 数据网格斑马纹（对齐 DBX 默认开启，行与行更易分辨） */
   gridZebra?: boolean
-  // —— SQL 编辑器（对齐 Navicat「选项 → 编辑器」全部设置项） ——
+  // —— SQL 编辑器 ——
   /** 显示行号 */
   editorLineNumbers?: boolean
   /** 使用括号高亮显示 */
@@ -844,7 +844,7 @@ export interface AppSettings {
   editorFontFamily?: string
   /** 编辑器字号（px） */
   editorFontSize?: number
-  /** 编辑器语法配色：与 Navicat 的六色一一对应 */
+  /** 编辑器语法配色：六色一一对应 */
   editorColors?: {
     normal?: string
     keyword?: string
@@ -985,27 +985,27 @@ export interface IpcApi {
     /** 逐条语句的执行过程（开始 / 完成各推一次），返回取消订阅函数 */
     onStmt(cb: (p: QueryStmtEvent) => void): () => void
   }
-  // 已保存的查询（Navicat 左侧树「查询」分类下的对象）
+  // 已保存的查询（左侧树「查询」分类下的对象）
   queries: {
     /** 某个连接/库下的查询列表（不含 SQL 正文时可传 false 减少传输） */
     list(connId: string, database: string): Promise<SavedQuery[]>
     get(id: string): Promise<SavedQuery | null>
     /**
      * 保存查询：带 id 表示覆盖已有查询，不带 id 表示新建（另存为）。
-     * 名字不与同库已有查询去重 —— Navicat 允许同名，靠 id 区分。
+     * 名字不与同库已有查询去重 ——  允许同名，靠 id 区分。
      */
     save(input: { id?: string; name: string; connId: string; database: string; sql: string; group?: string }): Promise<SavedQuery>
     rename(id: string, name: string): Promise<SavedQuery>
-    /** 复制查询：自动生成「名称 - 副本」（Navicat 的「复制」） */
+    /** 复制查询：自动生成「名称 - 副本」 */
     duplicate(id: string): Promise<SavedQuery>
     remove(id: string): Promise<void>
-    /** 该连接 + 库下的查询组（按创建顺序，对齐 Navicat 树里的排列） */
+    /** 该连接 + 库下的查询组 */
     groups(connId: string, database: string): Promise<QueryGroup[]>
-    /** 新建组：不传名字则用 Navicat 的默认名「New Group」，重名自动加序号 */
+    /** 新建组：不传名字则用默认名「New Group」，重名自动加序号 */
     newGroup(connId: string, database: string, name?: string): Promise<QueryGroup>
     /** 组改名：组内查询的 group 字段一并迁移 */
     renameGroup(connId: string, database: string, from: string, name: string): Promise<QueryGroup>
-    /** 删除组：Navicat 的「删除组」会连组内查询一起删，返回被删掉的查询 id（便于关闭标签） */
+    /** 删除组：「删除组」会连组内查询一起删，返回被删掉的查询 id（便于关闭标签） */
     removeGroup(connId: string, database: string, name: string, withQueries?: boolean): Promise<string[]>
     /** 把查询移进某个组；group 为空表示从组中排除 */
     moveToGroup(id: string, group?: string): Promise<SavedQuery>
@@ -1083,11 +1083,11 @@ export interface IpcApi {
     resume(jobId: string): Promise<boolean>
     cancel(jobId: string): Promise<boolean>
   }
-  // Navicat 风格备份库
+  // 备份库
   backup: {
     list(connId: string, db: string): Promise<BackupFile[]>
     create(opts: BackupOptions): Promise<{ done: boolean; error?: string; name: string; filePath: string }>
-    /** 启动备份作业并立刻返回 jobId，进度/日志通过 onJobProgress 推送（Navicat 式向导） */
+    /** 启动备份作业并立刻返回 jobId，进度/日志通过 onJobProgress 推送 */
     start(opts: BackupOptions): Promise<{ jobId: string; name: string; filePath: string }>
     /** 暂停 / 继续 / 停止正在运行的备份作业 */
     pause(jobId: string): Promise<boolean>
@@ -1099,7 +1099,7 @@ export interface IpcApi {
     rename(connId: string, db: string, name: string, newName: string): Promise<string>
     /** 复制备份（返回新文件名） */
     duplicate(connId: string, db: string, name: string): Promise<string>
-    /** 跨库/跨连接粘贴备份（对应 Navicat「复制 → 粘贴」，返回目标文件名） */
+    /** 跨库/跨连接粘贴备份 */
     paste(srcConnId: string, srcDb: string, name: string, dstConnId: string, dstDb: string): Promise<string>
     /** 从任意备份文件提取 SQL（弹出选择 / 保存对话框） */
     extractAny(): Promise<{ ok: boolean; cancelled?: boolean; path?: string }>

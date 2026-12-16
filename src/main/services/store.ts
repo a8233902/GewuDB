@@ -277,7 +277,7 @@ export const store = {
       // 外观默认值：与 styles.css 的 :root 保持一致
       accent: 'auto', palette: 'pearl', uiFont: '', radius: 'default', density: 'default', uiScale: 1,
       fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,
-      // 编辑器字号：13px 起（原 Navicat 10px 在高清屏上过小）
+      // 编辑器字号：13px 起
       editorFontFamily: '"Consolas"', editorFontSize: 13,
       ...raw
     }
@@ -294,8 +294,8 @@ export const store = {
   },
   clearHistory(): void { writeJson(HISTORY_FILE, []) },
 
-  // ————————————————— 已保存的查询（Navicat「查询」对象 = 真实 .sql 文件） —————————————————
-  /** 连接 + 库下的查询列表；按创建时间升序（与 Navicat 树里的顺序一致） */
+  // ————————————————— 已保存的查询（「查询」对象 = 真实 .sql 文件） —————————————————
+  /** 连接 + 库下的查询列表；按创建时间升序（与树里的顺序一致） */
   queries(connId: string, database: string): SavedQuery[] { return qfList(connId, database) },
   getQuery(id: string): SavedQuery | null { return qfGet(id) },
   /** 覆盖已有查询 / 新建查询（不带 id）；迁移后落到 <数据根>/queries/... 的 .sql 文件 */
@@ -303,7 +303,7 @@ export const store = {
     return qfSave(input)
   },
   renameQuery(id: string, name: string): SavedQuery { return qfRename(id, name) },
-  /** Navicat 的「复制」：生成「原名 - 副本」，再复制则「- 副本 (2)」 */
+  /** 「复制」：生成「原名 - 副本」，再复制则「- 副本 (2)」 */
   duplicateQuery(id: string): SavedQuery { return qfDuplicate(id) },
   removeQuery(id: string): void { qfRemove(id) },
   /** 连接被删除时一并清掉它名下的查询目录，避免留下孤儿 */
@@ -313,10 +313,10 @@ export const store = {
   /** 打开某连接 + 库的查询目录 */
   openQueryFolder(connId: string, database: string): Promise<boolean> { return qfOpenFolder(connId, database) },
 
-  // ————————————————— 查询分组（Navicat「新建组 / 管理组」= 查询目录下的子文件夹） —————————————————
-  /** 该连接 + 库下的组；按创建时间升序（Navicat 树里组排在查询之前，排序由渲染层处理） */
+  // ————————————————— 查询分组（「新建组 / 管理组」= 查询目录下的子文件夹） —————————————————
+  /** 该连接 + 库下的组；按创建时间升序（ 树里组排在查询之前，排序由渲染层处理） */
   queryGroups(connId: string, database: string): QueryGroup[] { return qfGroups(connId, database) },
-  /** 新建组：默认名与 Navicat 一致（New Group），同库重名自动加序号 */
+  /** 新建组：默认名，同库重名自动加序号 */
   newQueryGroup(connId: string, database: string, name?: string): QueryGroup {
     return qfNewGroup(connId, database, name)
   },
@@ -326,7 +326,7 @@ export const store = {
   },
   /**
    * 删除组。withQueries=true 时组内查询一并删除（返回被删查询的 id 让渲染层关掉标签），
-   * 否则把组内查询提到库根目录（Navicat 的「删除组」不会静默毁数据）。
+   * 否则把组内查询提到库根目录（「删除组」不会静默毁数据）。
    */
   removeQueryGroup(connId: string, database: string, name: string, withQueries = false): string[] {
     return qfRemoveGroup(connId, database, name, withQueries)

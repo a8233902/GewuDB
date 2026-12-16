@@ -33,16 +33,6 @@ function typesOfFields(fields: FieldPacket[] | undefined): Record<string, string
   return out
 }
 
-/**
- * Navicat 生成的 SQL 用双引号包标识符："healthy-shop".product_order。
- * MySQL 默认把双引号当字符串，这里只把紧跟/紧跟在 `.` 后面的双引号标识符
- * 换成反引号，不影响 `'字符串'` 和普通 SQL。
- *
- * 注意：这里**不再**替用户补反引号。窗口句柄实测 Navicat：
- *   `healthy-shop.order` / `healthy-shop.`order`` 都会被原样发给 MySQL 并报 1064，
- * 只有 `` `healthy-shop`.`order` `` 能执行。之前自动加反引号会把写错的 SQL
- * 悄悄改对（本该 0.01s 报错却跑 27s 全表），与 Navicat 行为不一致，已撤销。
- */
 function navicatQuotes(sql: string): string {
   return sql
     .replace(/"((?:[^"]|"")+)"(?=\s*\.)/g, (_m, n) => '`' + String(n).replace(/""/g, '"') + '`')
@@ -50,7 +40,7 @@ function navicatQuotes(sql: string): string {
 }
 
 /**
- * 给最外层 SELECT 追加/收紧 LIMIT，从源头限制服务端传输量（Navicat / DBeaver 同款）。
+ * 给最外层 SELECT 追加/收紧 LIMIT，从源头限制服务端传输量。
  *
  * 原来只在客户端收到第 maxRows+1 行时 destroy 连接，Mysql 服务端仍要把整张结果集发完；
  * `SELECT * FROM big_table` 因此要等几十秒，用户感受到的「卡顿」主要来自这里。
@@ -187,7 +177,7 @@ export class MysqlAdapter extends BaseAdapter {
         meta: { mtime: r.MTIME || null }
       })
     }
-    // 触发器 / 事件：Navicat 在对象树里单独成类
+    // 触发器 / 事件
     try {
       const [trgs] = await this.exec(
         `SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION,
@@ -340,7 +330,6 @@ export class MysqlAdapter extends BaseAdapter {
       ddl = row['Create Table'] || row['Create View'] || ''
     } catch (e) { log.warn('mysql', e); /* 视图可能没有 */ }
     // 表默认字符集/排序规则：SHOW CREATE TABLE 只在非默认时写 COLLATE，
-    // 转储要对齐 Navicat 的「每列都写全」，得先拿到这两项。
     if (kind === 'table') {
       try {
         const [tr] = await this.exec(
@@ -386,7 +375,7 @@ export class MysqlAdapter extends BaseAdapter {
   }
 
   /**
-   * 流式执行（对齐 Navicat）：结果行边到边推送进度，用户中途「停止」时
+   * 流式执行：结果行边到边推送进度，用户中途「停止」时
    * 把已经取回的行原样返回（partial: true），而不是丢掉整个结果。
    */
   async queryStream(
@@ -442,7 +431,7 @@ export class MysqlAdapter extends BaseAdapter {
         settled = true
         this.cancelHook = null
         const elapsed = Date.now() - t0
-        // 用户点过「停止」：把已取回的行当成结果返回（Navicat 也是这样保留半截数据）
+        // 用户点过「停止」：把已取回的行当成结果返回
         if (err && !this.cancelled && !limitHit) { reject(err); return }
         // 最后一段缓冲也要收走，否则多结果集里最后一张网格是空的
         flushSet()
@@ -455,7 +444,7 @@ export class MysqlAdapter extends BaseAdapter {
           }))
           return
         }
-        // 一条 CALL 里有多段结果集：Navicat 是「结果 1 / 结果 2 …」多个页签，不能拼成一张表
+        // 一条 CALL 里有多段结果集
         if (sets.length > 1) {
           const first = sets[0].result
           const total = sets.reduce((n, s) => n + s.result.rowCount, 0)
@@ -561,7 +550,7 @@ export class MysqlAdapter extends BaseAdapter {
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
     const sortSql = orderBySql(opts, s => quoteIdent(s, '`'))
     const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
-    // Navicat 同款：无筛选的裸表浏览直接读 information_schema 的表统计行数。
+    // 无筛选的裸表浏览直接读 information_schema 的表统计行数。
     // InnoDB 的 TABLE_ROWS 是估算值（截图里 2,697,366 就是它），但查询是元数据级、毫秒返回；
     // 带筛选时必须 COUNT(*) 才能得到命中总数，否则页码会错。
     const plain = isPlainBrowse(opts)
@@ -920,7 +909,7 @@ export class MysqlAdapter extends BaseAdapter {
     return sql
   }
 
-  /** 复制表：CREATE TABLE ... LIKE 复制结构，可选 INSERT ... SELECT 复制数据（与 Navicat 一致） */
+  /** 复制表：CREATE TABLE ... LIKE 复制结构，可选 INSERT ... SELECT 复制数据 */
   async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
     const src = this.q(database)
     const tgt = this.q(targetDb || database)

@@ -5,7 +5,7 @@ import { tags as tg } from '@lezer/highlight'
 import { statementAt } from './sqlStatements'
 
 /**
- * 查询编辑器外观：对齐 Navicat 的六色方案（常规 / 关键字 / 字符串 / 数字 / 注释 / 背景），
+ * 查询编辑器外观：六色方案（常规 / 关键字 / 字符串 / 数字 / 注释 / 背景），
  * 具体颜色放在 styles.css 的 --sql-* 变量里；「选项 → 编辑器」的取色直接覆盖这些变量。
  */
 const highlight = HighlightStyle.define([
@@ -47,13 +47,13 @@ function buildChrome(dark: boolean): Extension {
     },
     '.cm-line': { padding: '0 16px 0 17px' },
     '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--sql-caret)', borderLeftWidth: '2px' },
-    // 选区：Navicat 深色主题实测是偏深的钢蓝（#285078），不能带透明度，否则压不住底色；
-    // 且 Navicat 只画这一层，不会再给「相同文字的其他位置」涂色（selectionMatches 已关）
+    // 选区：深色主题实测是偏深的钢蓝（#285078），不能带透明度，否则压不住底色；
+    // 画这一层，不会再给「相同文字的其他位置」涂色（selectionMatches 已关）
     '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-content ::selection': {
       backgroundColor: 'var(--sql-selection) !important'
     },
     '.cm-activeLine': { backgroundColor: 'var(--sql-active-line)' },
-    // 行号列：Navicat 实测只有 34px 宽、比代码区浅一点点、且没有竖直分隔线（靠底色分界）
+    // 行号列：实测只有 34px 宽、比代码区浅一点点、且没有竖直分隔线（靠底色分界）
     '.cm-gutters': {
       backgroundColor: 'var(--sql-gutter-bg)',
       color: 'var(--sql-gutter-fg)',
@@ -98,8 +98,8 @@ function buildChrome(dark: boolean): Extension {
 }
 
 /**
- * 当前语句高亮：光标所在语句整段铺一层淡底 + 左侧竖条（Navicat 的「当前语句」观感）。
- * 用浅色高亮带，对齐 Navicat 的「当前语句」观感。
+ * 当前语句高亮：光标所在语句整段铺一层淡底 + 左侧竖条。
+ * 用浅色高亮带。
  */
 const MAX_BAND_LINES = 240
 /** 超大脚本不做高亮带探测（每次按键都要序列化全文，代价太高） */
@@ -146,7 +146,7 @@ const statementBand = ViewPlugin.fromClass(class {
 }, { decorations: v => v.decorations })
 
 /**
- * Ctrl + 滚轮缩放字号（Navicat 的交互）：只用 CSS 改字号、不重建编辑器，
+ * Ctrl + 滚轮缩放字号：只用 CSS 改字号、不重建编辑器，
  * 所以补全弹窗、撤销历史都不会丢；done 回调负责把新字号写进设置。
  */
 function zoomOnWheel(onZoom?: (size: number) => void): Extension {

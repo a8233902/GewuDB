@@ -6,7 +6,7 @@ import type { DbObject, GeneratorConfig, GeneratorProfile, GeneratorType, JobPro
 import { GENERATOR_LABELS, generatorFields } from '@shared/generator-meta'
 import { confirmOk } from './ConfirmDialog'
 
-/** 数据生成：按列配置生成器 → 预览 → 批量写入（对应 Navicat「数据生成」核心子集） */
+/** 数据生成：按列配置生成器 → 预览 → 批量写入（「数据生成」核心子集） */
 export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onClose }: {
   initialConn?: string; initialDb?: string; initialTable?: string; onClose: () => void
 }) {
