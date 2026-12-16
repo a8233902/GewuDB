@@ -22,6 +22,7 @@ const paths: Record<string, React.ReactNode> = {
   stop: <rect x="6" y="6" width="12" height="12" rx="1"/>,
   save: <><path d="M5 3h12l4 4v14H3V3h2z"/><path d="M7 3v6h10V3M7 21v-7h10v7"/></>,
   download: <><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 21h16"/></>,
+  cloudDownload: <><path d="M12 13v8l-4-4"/><path d="m12 21 4-4"/><path d="M4.393 15.269A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.436 8.284"/></>,
   upload: <><path d="M12 21V9M7 14l5-5 5 5"/><path d="M4 3h16"/></>,
   copy: <><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></>,
   trash: <><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14"/></>,

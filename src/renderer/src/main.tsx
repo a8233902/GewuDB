@@ -1108,7 +1108,7 @@ export default function App() {
         <button type="button" className={`tb-btn update-btn ${updateAvailable ? 'available' : ''}`}
           title={updateAvailable ? t('发现新版本，点击更新') : t('检查更新')} aria-label={t('检查更新')}
           onClick={() => void checkForUpdate(false)}>
-          <Icon name={updateAvailable ? 'download' : 'refresh'} size={15} />
+          <Icon name="cloudDownload" size={15} />
           {updateAvailable && <span>{t('更新')}</span>}
         </button>
         {/* 历史：顶部「历史」按钮，打开历史日志工作区 */}
