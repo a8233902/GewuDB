@@ -1236,7 +1236,10 @@ function registerIpc(): void {
   /** 检查更新：请求内置更新清单（地址写死在 services/updater.ts），比对版本 */
   handle('app:checkUpdate', async () => {
     const s = store.settings()
-    return checkUpdate(app.getVersion(), s.ignoredUpdateVersion)
+    const r = await checkUpdate(app.getVersion(), s.ignoredUpdateVersion)
+    // 静默检查失败不会弹界面，日志是唯一能查清「为什么没提示」的线索
+    log.info('update:check', `current=${r.current} latest=${r.latest || '-'} available=${r.available}${r.error ? ` error=${r.error}` : ''}`)
+    return r
   })
   /** 关于我们：版本 + 运行环境信息 */
   handle('app:systemInfo', () => ({
