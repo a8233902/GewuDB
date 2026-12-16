@@ -27,7 +27,7 @@
 需要 Node.js 18+。
 
 ```bash
-git clone https://github.com/<your-name>/GewuDB.git
+git clone https://github.com/a8233902/GewuDB.git
 cd GewuDB
 npm install
 npm run dev
