@@ -1233,10 +1233,10 @@ function registerIpc(): void {
     applySettingsToAdapters(store.settings())
   })
   handle('app:version', () => app.getVersion())
-  /** 检查更新：请求用户提供的外部接口（设置里的 updateUrl），比对版本 */
-  handle('app:checkUpdate', async (_e, url?: string) => {
+  /** 检查更新：请求内置更新清单（地址写死在 services/updater.ts），比对版本 */
+  handle('app:checkUpdate', async () => {
     const s = store.settings()
-    return checkUpdate(url ?? s.updateUrl, app.getVersion(), s.ignoredUpdateVersion)
+    return checkUpdate(app.getVersion(), s.ignoredUpdateVersion)
   })
   /** 关于我们：版本 + 运行环境信息 */
   handle('app:systemInfo', () => ({

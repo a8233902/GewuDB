@@ -855,12 +855,10 @@ export interface AppSettings {
   }
   /** 快捷键覆盖项：命令 id → 组合键（空串 = 取消绑定；未列出的走默认值） */
   shortcuts?: Record<string, string>
-  // —— 检查更新（接口地址由用户提供，主进程只做请求与版本比对） ——
-  /** 更新检查接口 URL（空 = 未配置，按钮只提示未配置）；仅允许 http/https */
-  updateUrl?: string
+  // —— 检查更新（更新清单地址内置，用户无需配置） ——
   /** 已忽略的版本号：该版本不再提示有更新 */
   ignoredUpdateVersion?: string
-  /** 启动时自动静默检查更新（默认关闭，避免外网请求打扰） */
+  /** 启动时自动静默检查更新（默认开启） */
   autoCheckUpdate?: boolean
 }
 
@@ -874,11 +872,11 @@ export interface UpdateCheckResult {
   available: boolean
   /** 更新说明 / 发布说明（接口 notes 字段） */
   notes?: string
-  /** 下载页 URL（接口 url 字段），未提供时回退到 updateUrl 所在站点 */
+  /** 下载页 URL（接口 url 字段） */
   downloadUrl?: string
   /** 发布日期（接口 publishedAt 字段，原样透传） */
   publishedAt?: string
-  /** 是否已配置接口地址 */
+  /** 是否已配置接口地址（地址已内置，恒为 true；保留字段兼容） */
   configured: boolean
   /** 检查失败时的用户可读错误（成功为空） */
   error?: string
@@ -1130,8 +1128,8 @@ mapping: {
     settings(): Promise<AppSettings>
     saveSettings(s: AppSettings): Promise<void>
     version(): Promise<string>
-    /** 请求更新接口并比对版本（url 省略时用设置里的 updateUrl） */
-    checkUpdate(url?: string): Promise<UpdateCheckResult>
+    /** 请求内置更新清单并比对版本 */
+    checkUpdate(): Promise<UpdateCheckResult>
     /** 应用与运行环境信息（关于我们页） */
     systemInfo(): Promise<SystemInfo>
     openExternal(url: string): Promise<void>

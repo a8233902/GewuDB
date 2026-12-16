@@ -9,20 +9,21 @@ const ISSUES_URL = 'https://gitee.com/explore/dbmanager?order=starred'
 
 /**
  * 设置 → 关于我们：应用版本 / 运行环境 / 数据目录 / 一键复制支持信息 /
- * 项目链接 / 更新接口配置。链接改为本项目自己的。
+ * 项目链接 / 检查更新。更新地址已内置，无需用户配置。
  */
 export function AboutPanel() {
   const { t, m } = useI18n()
   const { settings, setSettings, toast } = useStore()
   const [info, setInfo] = useState<SystemInfo | null>(null)
   const [copied, setCopied] = useState(false)
-  const [urlDraft, setUrlDraft] = useState(settings.updateUrl || '')
-  const [saved, setSaved] = useState(false)
   const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
   const [checking, setChecking] = useState(false)
 
   useEffect(() => {
     void window.api.app.systemInfo().then(setInfo).catch(() => setInfo(null))
+    // 打开页面即检查一次，直接展示当前是否最新版本
+    setChecking(true)
+    void window.api.app.checkUpdate().then(setUpdate).catch(() => setUpdate(null)).finally(() => setChecking(false))
   }, [])
 
   const supportText = info
@@ -41,23 +42,15 @@ export function AboutPanel() {
     setTimeout(() => setCopied(false), 1800)
   }
 
-  const saveUpdateSettings = async () => {
-    const url = urlDraft.trim()
-    const s = useStore.getState().settings
-    const next = { ...s, updateUrl: url } as any
-    setSettings(next)
-    await window.api.app.saveSettings(next)
-    setSaved(true)
-    setTimeout(() => setSaved(false), 1800)
-    // 配置变更后顺手检查一次，让设置者立刻看到接口是否可用
+  const checkNow = async () => {
     setChecking(true)
-    try { setUpdate(await window.api.app.checkUpdate(url || undefined)) } catch { setUpdate(null) }
+    try { setUpdate(await window.api.app.checkUpdate()) } catch { setUpdate(null) }
     setChecking(false)
   }
 
   const toggleAuto = async () => {
     const s = useStore.getState().settings
-    const next = { ...s, autoCheckUpdate: !s.autoCheckUpdate } as any
+    const next = { ...s, autoCheckUpdate: s.autoCheckUpdate === false } as any
     setSettings(next)
     await window.api.app.saveSettings(next)
   }
@@ -121,25 +114,21 @@ export function AboutPanel() {
 
     <div className="opt-card">
       <div className="form-section-title" style={{ marginTop: 0 }}>{t('检查更新')}</div>
-      <div className="hint-line" style={{ margin: '0 0 8px' }}>{t('填写你自己的更新接口，返回 JSON（version 必填，notes / url / publishedAt 可选）。留空则禁用更新检查。')}</div>
+      <div className="hint-line" style={{ margin: '0 0 8px' }}>{t('更新地址已内置（读取仓库 update/latest.json），无需配置。发现新版本时启动会自动提醒并显示更新内容。')}</div>
       <div className="about-update-row">
-        <input className="input" value={urlDraft} onChange={e => { setUrlDraft(e.target.value); setSaved(false) }}
-          placeholder="https://example.com/version.json" spellCheck={false} />
-        <button type="button" className="btn primary" disabled={checking} onClick={() => void saveUpdateSettings()}>
-          {checking ? t('检查中…') : saved ? t('已保存') : t('保存并检查')}
-        </button>
-      </div>
-      <div className="about-update-row" style={{ marginTop: 8 }}>
         <label className="checkbox" style={{ margin: 0 }}>
-          <input type="checkbox" checked={!!settings.autoCheckUpdate} onChange={() => void toggleAuto()} />
+          <input type="checkbox" checked={settings.autoCheckUpdate !== false} onChange={() => void toggleAuto()} />
           {t('启动时自动检查更新')}
         </label>
+        <button type="button" className="btn" style={{ marginLeft: 'auto' }} disabled={checking} onClick={() => void checkNow()}>
+          <Icon name="refresh" size={13} /> {checking ? t('检查中…') : t('立即检查')}
+        </button>
       </div>
       {update && <div className={`about-update-state ${update.available ? 'has' : ''}`} style={{ marginTop: 10 }}>
-        <Icon name={update.available ? 'download' : update.error ? 'warning' : 'check'} size={14} />
+        <Icon name={update.available ? 'cloudDownload' : update.error ? 'warning' : 'check'} size={14} />
         <span>{m(update.error || (update.available
           ? t('发现新版本 v{v}', { v: update.latest })
-          : update.configured ? t('已是最新版本 v{v}', { v: update.latest || update.current }) : t('未配置更新接口')))}</span>
+          : t('已是最新版本 v{v}', { v: update.latest || update.current })))}</span>
         {update.available && update.downloadUrl && <button type="button" className="btn" onClick={() => open(update.downloadUrl!)}>{t('前往下载')}</button>}
       </div>}
     </div>

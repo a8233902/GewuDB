@@ -1903,7 +1903,10 @@ export const DICT: Record<string, { zh: string; en: string
   '版本 {v}': { zh: '版本 {v}', en: 'Version {v}' },
   '未提供更新说明，请前往下载页查看。': { zh: '未提供更新说明，请前往下载页查看。', en: 'No release notes provided. Please check the download page.' },
   '检查更新依赖外部接口，请在下方确认接口地址是否正确、可访问。': { zh: '检查更新依赖外部接口，请在下方确认接口地址是否正确、可访问。', en: 'Update checks rely on an external endpoint. Verify the URL below is correct and reachable.' },
-  '未配置更新接口，请在下方填写接口地址后保存。': { zh: '未配置更新接口，请在下方填写接口地址后保存。', en: 'No update endpoint configured. Enter a URL below and save.' }
+  '未配置更新接口，请在下方填写接口地址后保存。': { zh: '未配置更新接口，请在下方填写接口地址后保存。', en: 'No update endpoint configured. Enter a URL below and save.' },
+  '检查更新依赖外部网络，请确认网络可访问后重试。': { zh: '检查更新依赖外部网络，请确认网络可访问后重试。', en: 'Update checks require network access. Check your connection and try again.' },
+  '更新地址已内置（读取仓库 update/latest.json），无需配置。发现新版本时启动会自动提醒并显示更新内容。': { zh: '更新地址已内置（读取仓库 update/latest.json），无需配置。发现新版本时启动会自动提醒并显示更新内容。', en: 'The update source is built in (reads update/latest.json in the repository); no configuration needed. New versions are flagged on startup with release notes.' },
+  '立即检查': { zh: '立即检查', en: 'Check now' }
 }
 
 /** 静态文案翻译 + {param} 插值；未收录的 key 原样返回（中文回退） */

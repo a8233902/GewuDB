@@ -274,6 +274,8 @@ export const store = {
     return {
       theme: 'dark', language: 'zh', maxRows: 1000, pageSize: 100, autoComplete: true,
       showRowNumbers: true, minimizeToTray: true, notifyOnFailure: true,
+      // 启动自动检查更新默认开启（更新清单地址内置，见 services/updater.ts）
+      autoCheckUpdate: true,
       // 外观默认值：与 styles.css 的 :root 保持一致
       accent: 'auto', palette: 'pearl', uiFont: '', radius: 'default', density: 'default', uiScale: 1,
       fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,

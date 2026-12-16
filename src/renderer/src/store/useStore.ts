@@ -149,7 +149,7 @@ export const useStore = create<State>((set) => ({
   objectSel: null,
   settings: {
     theme: 'dark', language: 'zh', maxRows: 5000, pageSize: 100, autoComplete: true, showRowNumbers: true,
-    minimizeToTray: true, notifyOnFailure: true,
+    minimizeToTray: true, notifyOnFailure: true, autoCheckUpdate: true,
     accent: 'auto', palette: 'pearl', uiFont: '', radius: 'default', density: 'default', uiScale: 1,
     fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,
     // 「选项 → 编辑器」默认值

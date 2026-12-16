@@ -30,7 +30,7 @@ import { HistoryPanel } from './components/HistoryPanel'
 import { UpdateDialog } from './components/UpdateDialog'
 import { isDirty } from './utils/dirty'
 import { getFocusArea } from './utils/uiFocus'
-import type { ConnectionConfig, HistoryEntry } from '@shared/types'
+import type { ConnectionConfig, HistoryEntry, UpdateCheckResult } from '@shared/types'
 import { useStore } from './store/useStore'
 import { useI18n, pluralize } from './i18n'
 import { applyAppearance, watchSystemTheme } from './appearance'
@@ -77,6 +77,9 @@ export default function App() {
   /** 检查更新：标题栏按钮在发现新版本时变蓝色「更新」 */
   const [updateAvailable, setUpdateAvailable] = useState(false)
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
+  const [updateInitial, setUpdateInitial] = useState<UpdateCheckResult | null>(null)
+  /** 本次运行已自动提醒过的版本：避免同一版本反复弹窗 */
+  const updateNotifiedRef = useRef<Set<string>>(new Set())
   /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新 */
   useEffect(() => window.api.onTreeInvalidated(() => useStore.getState().refreshTree()), [])
   /** LRU keep-alive：只挂载最近访问的 N 个重型标签，其余用轻量占位，控制多标签 DOM/内存增长 */
@@ -914,22 +917,29 @@ export default function App() {
     }
   }
 
-  /** 检查更新：手动打开对话框；静默检查只更新按钮状态，不弹窗打扰 */
+  /** 检查更新：手动打开对话框；启动静默检查发现新版本时自动弹出提醒（版本 + 更新说明） */
   const checkForUpdate = React.useCallback(async (silent: boolean) => {
-    if (!silent) { setUpdateDialogOpen(true); return }
-    if (!useStore.getState().settings.updateUrl || !useStore.getState().settings.autoCheckUpdate) return
+    if (!silent) { setUpdateInitial(null); setUpdateDialogOpen(true); return }
+    if (useStore.getState().settings.autoCheckUpdate === false) return
     try {
       const r = await window.api.app.checkUpdate()
       setUpdateAvailable(r.available)
+      // 发现新版本：自动提醒一次（同一版本本次运行只弹一次；「忽略此版本」后接口返回 available=false）
+      if (r.available && r.latest && !updateNotifiedRef.current.has(r.latest)) {
+        updateNotifiedRef.current.add(r.latest)
+        setUpdateInitial(r)
+        setUpdateDialogOpen(true)
+      }
     } catch { /* 静默检查失败不影响使用 */ }
   }, [])
 
   useEffect(() => {
     // 启动后延迟 3 秒做一次静默检查，避免占用启动路径
-    if (!useStore.getState().settings.autoCheckUpdate || !useStore.getState().settings.updateUrl) return
+    // 注意依赖 settings：设置是异步从主进程加载的，若用户在设置里关掉了自动检查，加载后要取消定时器
+    if (settings.autoCheckUpdate === false) return
     const timer = setTimeout(() => void checkForUpdate(true), 3000)
     return () => clearTimeout(timer)
-  }, [checkForUpdate])
+  }, [checkForUpdate, settings.autoCheckUpdate])
 
   useEffect(() => {
     // 更新对话框重新检查后同步标题栏按钮状态（不弹窗）
@@ -1320,7 +1330,7 @@ export default function App() {
         <ModalLazy><JobWizard kind={wizard.kind} initialConn={wizard.init?.conn} initialDb={wizard.init?.db} initialTable={wizard.init?.table} onClose={() => setWizard(null)} /></ModalLazy>
       </ErrorBoundary>}
       <UtilityPanel kind={panel} onClose={() => setPanel(null)} />
-      {updateDialogOpen && <UpdateDialog onClose={() => setUpdateDialogOpen(false)} />}
+      {updateDialogOpen && <UpdateDialog initial={updateInitial} onClose={() => { setUpdateDialogOpen(false); setUpdateInitial(null) }} />}
       {/* 全局确认框宿主（替代 window.confirm，样式跟随主题） */}
       <ConfirmHost />
       <CopyToastHost />
