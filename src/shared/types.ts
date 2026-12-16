@@ -870,6 +870,8 @@ export interface UpdateCheckResult {
   latest: string
   /** 是否有新版本（latest > current，且未被忽略） */
   available: boolean
+  /** latest 比当前新，但用户点过「忽略此版本」——界面据此说明原因，而不是显示「已是最新版本」 */
+  ignored?: boolean
   /** 更新说明 / 发布说明（接口 notes 字段） */
   notes?: string
   /** 下载页 URL（接口 url 字段） */

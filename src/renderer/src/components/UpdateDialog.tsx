@@ -8,6 +8,7 @@ import type { UpdateCheckResult } from '@shared/types'
  * 更新中心（更新清单地址内置，无需配置）：
  * - 打开即检查；启动静默检查发现新版本时会传入 initial 直接展示
  * - 有新版本：显示版本对比 + 更新说明 + 「前往下载」/「忽略此版本」
+ * - 已忽略：说明忽略的是哪个版本，并给出「恢复提示」，不再假装「已是最新版本」
  * - 已是最新 / 检查失败：各自给出明确说明，不静默
  */
 export function UpdateDialog({ onClose, initial }: { onClose: () => void; initial?: UpdateCheckResult | null }) {
@@ -43,7 +44,19 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
     const next = { ...s, ignoredUpdateVersion: state.latest } as any
     setSettings(next)
     void window.api.app.saveSettings(next)
-    setState({ ...state, available: false })
+    const r = { ...state, available: false, ignored: true }
+    setState(r)
+    // 标题栏按钮靠这个事件同步，否则「忽略」后按钮还亮着
+    window.dispatchEvent(new CustomEvent('gewudb:update-state', { detail: r }))
+  }
+
+  /** 取消忽略：清掉记录后立刻重新检查，被忽略的版本会重新提示 */
+  const restore = async () => {
+    const s = { ...useStore.getState().settings } as any
+    delete s.ignoredUpdateVersion
+    setSettings(s)
+    void window.api.app.saveSettings(s)
+    await runCheck()
   }
 
   const openDownload = () => {
@@ -52,6 +65,7 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
   }
 
   const hasUpdate = !!state?.available
+  const isIgnored = !!state?.ignored && !hasUpdate
   return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal update-modal">
       <div className="modal-head"><Icon name="cloudDownload" size={17} color="var(--accent)" /> {t('检查更新')}
@@ -62,7 +76,7 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
         <div className="update-hero">
           <div className="update-hero-icon"><Icon name={hasUpdate ? 'cloudDownload' : 'check'} size={30} strokeWidth={1.6} color={hasUpdate ? 'var(--accent)' : 'var(--green)'} /></div>
           <div className="update-hero-text">
-            <div className="update-hero-title">{loading ? t('正在检查更新…') : hasUpdate ? t('发现新版本') : state?.error ? t('检查失败') : t('已是最新版本')}</div>
+            <div className="update-hero-title">{loading ? t('正在检查更新…') : hasUpdate ? t('发现新版本') : state?.error ? t('检查失败') : isIgnored ? t('已忽略此版本') : t('已是最新版本')}</div>
             <div className="update-hero-sub">{t('当前版本')} <code>v{state?.current || '1.0.0'}</code>{state?.latest ? <> · {t('最新版本')} <code>v{state.latest}</code></> : null}</div>
           </div>
         </div>
@@ -71,6 +85,13 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
           {m(state.error)}
           <div className="hint-line" style={{ marginTop: 6 }}>{t('检查更新依赖外部网络，请确认网络可访问后重试。')}</div>
         </div>}
+
+        {isIgnored && <>
+          <div className="hint-line" style={{ marginTop: 14 }}>{t('已忽略 v{v}，启动时不再提示。', { v: state?.latest || '' })}</div>
+          <div className="update-actions">
+            <button type="button" className="btn" onClick={() => void restore()}>{t('恢复提示')}</button>
+          </div>
+        </>}
 
         {hasUpdate && <>
           <div className="update-notes">

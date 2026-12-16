@@ -128,7 +128,9 @@ export function AboutPanel() {
         <Icon name={update.available ? 'cloudDownload' : update.error ? 'warning' : 'check'} size={14} />
         <span>{m(update.error || (update.available
           ? t('发现新版本 v{v}', { v: update.latest })
-          : t('已是最新版本 v{v}', { v: update.latest || update.current })))}</span>
+          : update.ignored
+            ? t('已忽略新版本 v{v}', { v: update.latest })
+            : t('已是最新版本 v{v}', { v: update.latest || update.current })))}</span>
         {update.available && update.downloadUrl && <button type="button" className="btn" onClick={() => open(update.downloadUrl!)}>{t('前往下载')}</button>}
       </div>}
     </div>

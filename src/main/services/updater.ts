@@ -15,13 +15,11 @@ import type { UpdateCheckResult } from '../../shared/types'
  */
 
 /**
- * 内置更新清单地址（写死）：jsDelivr CDN（国内可达性好，但按分支缓存，会落后）与 GitHub raw（实时）。
- * 两者并发请求，取版本号更高的那份 —— 只用「第一个成功」会被 CDN 的旧缓存拖住。
+ * 内置更新清单地址（写死）：GitHub raw，实时无缓存。
+ * 不用 jsDelivr：它按分支缓存 12 小时，发版后客户端会一直拿到旧清单；
+ * raw 偶发断连时宁可报「检查失败」，也不拿过期版本号冒充最新。
  */
-export const UPDATE_MANIFEST_URLS = [
-  'https://cdn.jsdelivr.net/gh/a8233902/GewuDB@master/update/latest.json',
-  'https://raw.githubusercontent.com/a8233902/GewuDB/master/update/latest.json'
-] as const
+export const UPDATE_MANIFEST_URL = 'https://raw.githubusercontent.com/a8233902/GewuDB/master/update/latest.json'
 
 type AnyObj = Record<string, any>
 
@@ -95,10 +93,11 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
     const publishedAt = pick(d, ['publishedAt', 'published_at', 'date'])
 
     const newer = compareVersion(latest, current) > 0
-    const isIgnored = !!ignored && compareVersion(latest, ignored) <= 0
+    const isIgnored = newer && !!ignored && compareVersion(latest, ignored) <= 0
     return {
       current, latest,
       available: newer && !isIgnored,
+      ignored: isIgnored,
       notes: notes || undefined,
       downloadUrl: downloadUrl || undefined,
       publishedAt: publishedAt || undefined,
@@ -110,32 +109,21 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
 }
 
 /**
- * 请求全部内置更新清单并比对本机版本：并发请求所有地址，取版本号最高的一份；
- * 全部失败才返回错误。
+ * 请求内置更新清单并比对本机版本。
  * 注意：任何失败都返回「带 error 的结果」而不是抛错 —— 更新检查是附带功能，
  * 不该让标题栏按钮因为网络抖动就崩掉；调用方据此显示错误提示。
  */
 export async function checkUpdate(current: string, ignored?: string): Promise<UpdateCheckResult> {
-  const settled = await Promise.allSettled(
-    UPDATE_MANIFEST_URLS.map(url => fetchManifest(url, current, ignored))
-  )
-  let best: UpdateCheckResult | null = null
-  let lastErr = ''
-  for (const r of settled) {
-    if (r.status === 'fulfilled') {
-      if (!best || compareVersion(r.value.latest, best.latest) > 0) best = r.value
-      continue
+  try {
+    return await fetchManifest(UPDATE_MANIFEST_URL, current, ignored)
+  } catch (e: any) {
+    return {
+      current, latest: '', available: false, configured: true,
+      error: e instanceof ManifestError
+        ? e.message
+        : e?.name === 'AbortError'
+          ? bi('请求更新接口超时（10 秒）', 'Update endpoint timed out (10s)')
+          : bi(`请求更新接口失败：${e?.message || e}`, `Failed to reach update endpoint: ${e?.message || e}`)
     }
-    const e: any = r.reason
-    lastErr = e instanceof ManifestError
-      ? e.message
-      : e?.name === 'AbortError'
-        ? bi('请求更新接口超时（10 秒）', 'Update endpoint timed out (10s)')
-        : bi(`请求更新接口失败：${e?.message || e}`, `Failed to reach update endpoint: ${e?.message || e}`)
-  }
-  if (best) return best
-  return {
-    current, latest: '', available: false, configured: true,
-    error: lastErr || bi('请求更新接口失败', 'Failed to reach update endpoint')
   }
 }
