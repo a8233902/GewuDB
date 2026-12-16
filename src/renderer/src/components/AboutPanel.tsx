@@ -21,9 +21,6 @@ export function AboutPanel() {
 
   useEffect(() => {
     void window.api.app.systemInfo().then(setInfo).catch(() => setInfo(null))
-    // 打开页面即检查一次，直接展示当前是否最新版本
-    setChecking(true)
-    void window.api.app.checkUpdate().then(setUpdate).catch(() => setUpdate(null)).finally(() => setChecking(false))
   }, [])
 
   const supportText = info

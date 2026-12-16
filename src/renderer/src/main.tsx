@@ -934,12 +934,12 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    // 启动后延迟 3 秒做一次静默检查，避免占用启动路径
-    // 注意依赖 settings：设置是异步从主进程加载的，若用户在设置里关掉了自动检查，加载后要取消定时器
-    if (settings.autoCheckUpdate === false) return
+    // 启动后延迟 3 秒做一次静默检查，避免占用启动路径；整个运行期只跑这一次
+    // 是否启用在触发时读设置（checkForUpdate 内部判断），这里不依赖 settings，
+    // 免得用户在设置里切换「启动时自动检查更新」时又触发一次检查
     const timer = setTimeout(() => void checkForUpdate(true), 3000)
     return () => clearTimeout(timer)
-  }, [checkForUpdate, settings.autoCheckUpdate])
+  }, [checkForUpdate])
 
   useEffect(() => {
     // 更新对话框重新检查后同步标题栏按钮状态（不弹窗）
