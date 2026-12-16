@@ -749,7 +749,7 @@ export interface QueryGroup {
 /** 应用设置 */
 /** 外观：强调色预设（保留以兼容旧配置；界面已改用「配色主题」） */
 export type AccentColor = 'auto' | 'blue' | 'violet' | 'teal' | 'green' | 'amber' | 'rose'
-/** 外观：配色主题（成套的背景 + 主色，逐项对齐 DBX 的 theme palette） */
+/** 外观：配色主题 */
 export type ThemePalette =
   | 'pearl' | 'mist' | 'graphite' | 'cobalt' | 'sage' | 'amber' | 'blush'
   | 'vscode' | 'idea' | 'xcode' | 'jetbrains' | 'cursor' | 'claude'
@@ -794,7 +794,7 @@ export interface AppSettings {
    * 默认关闭：新建查询只是临时查一下时，关掉不该被打扰；已保存过的查询被改动仍然会提示。
    */
   promptSaveNewQuery?: boolean
-  /** 记录 SQL 执行历史（DBX 历史日志面板的「保存历史」开关） */
+  /** 记录 SQL 执行历史（历史日志面板的「保存历史」开关） */
   historyEnabled?: boolean
   /** 关闭主窗口时最小化到系统托盘（调度器继续运行） */
   minimizeToTray: boolean
@@ -825,7 +825,7 @@ export interface AppSettings {
   colorTabs?: boolean
   /** 界面动效（过渡动画） */
   motion?: boolean
-  /** 数据网格斑马纹（对齐 DBX 默认开启，行与行更易分辨） */
+  /** 数据网格斑马纹` */
   gridZebra?: boolean
   // —— SQL 编辑器 ——
   /** 显示行号 */

@@ -58,7 +58,7 @@ function TabDormant({ title, onActivate }: { title: string; onActivate: () => vo
 }
 
 /**
- * 复制成功浮层（对齐 DBX）：网格复制后底部居中弹出勾选卡片「已添加到剪贴板」。
+ * 复制成功浮层：网格复制后底部居中弹出勾选卡片「已添加到剪贴板」。
  * 独立订阅 copyToast，避免 App 因这次短暂浮层跟着整树重渲染。
  */
 function CopyToastHost() {
@@ -74,7 +74,7 @@ export default function App() {
   const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, noticeHistory, clearNoticeHistory, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore()
   /** 状态栏「消息历史」浮层：toast 4 秒消失后仍可回看最近的提示 */
   const [msgHistoryOpen, setMsgHistoryOpen] = useState(false)
-  /** 检查更新：标题栏按钮在发现新版本时变蓝色「更新」（对齐 DBX） */
+  /** 检查更新：标题栏按钮在发现新版本时变蓝色「更新」 */
   const [updateAvailable, setUpdateAvailable] = useState(false)
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
   /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新 */
@@ -325,7 +325,7 @@ export default function App() {
     addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: t('新建查询'), connId, database, sql: '' })
   }
 
-  /** 首页「快速开始」：未连接则先连接，然后开一个查询标签（DBX 的 open-connection-query） */
+  /** 首页「快速开始」：未连接则先连接，然后开一个查询标签 */
   const openFromHome = async (c: ConnectionConfig) => {
     if (!useStore.getState().connectedIds.includes(c.id)) {
       const r = await window.api.connections.connect(c.id)
@@ -349,7 +349,7 @@ export default function App() {
     })
   }
 
-  /** 历史日志标签（DBX 版式）：已打开就切过去，不重复开 */
+  /** 历史日志标签：已打开就切过去，不重复开 */
   const openHistoryTab = () => {
     const id = 'history'
     if (tabs.some(x => x.id === id)) { setActiveTab(id); return }
@@ -1081,7 +1081,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* 顶部栏（对齐 DBX）：左侧 新建连接 / 新建查询 / 窗口置顶，右侧 设置（含外观） */}
+      {/* 顶部栏：左侧 新建连接 / 新建查询 / 窗口置顶，右侧 设置（含外观） */}
       <div className="titlebar"
         onContextMenu={e => { e.preventDefault(); setMenuPop({ x: e.clientX, y: e.clientY }) }}
         onDoubleClick={e => {
@@ -1104,14 +1104,14 @@ export default function App() {
           <Icon name="pin" size={15} />
         </button>
         <div className="spacer" />
-        {/* 检查更新：未配置/无更新时是普通图标，发现新版本时变成蓝色「更新」按钮（对齐 DBX） */}
+        {/* 检查更新：未配置/无更新时是普通图标，发现新版本时变成蓝色「更新」按钮 */}
         <button type="button" className={`tb-btn update-btn ${updateAvailable ? 'available' : ''}`}
           title={updateAvailable ? t('发现新版本，点击更新') : t('检查更新')} aria-label={t('检查更新')}
           onClick={() => void checkForUpdate(false)}>
           <Icon name={updateAvailable ? 'download' : 'refresh'} size={15} />
           {updateAvailable && <span>{t('更新')}</span>}
         </button>
-        {/* 历史：对齐 DBX 顶部「历史」按钮，打开 DBX 版式的历史日志工作区 */}
+        {/* 历史：顶部「历史」按钮，打开历史日志工作区 */}
         <button type="button" className="tb-btn" title={`${t('历史')} (Ctrl+L)`} aria-label={t('历史')}
           onClick={openHistoryTab}><Icon name="history" size={15} /><span>{t('历史')}</span></button>
         {/* 设置：齿轮 + 文字（外观等全部配置在「选项 → 常规」里） */}
@@ -1131,7 +1131,7 @@ export default function App() {
             onDoubleClick={() => { setSbWidth(268); localStorage.setItem('gewudb.sidebarWidth', '268') }} />
         </>}
         <div className="workarea">
-          {/* 启动首页不显示标签栏（DBX 首页顶部就没有标签栏），有标签后再出现 */}
+          {/* 启动首页不显示标签栏，有标签后再出现 */}
           <div ref={tabsRef} className="tabs" style={tabs.length === 0 ? { display: 'none' } : undefined}
             onWheel={e => {
               // 标签过多时鼠标滚轮横向滚动标签栏（对齐主流编辑器），
@@ -1276,7 +1276,7 @@ export default function App() {
       </ErrorBoundary>}
       {/* 主工具栏已移除（顶部栏只保留最小集合），大图标/标题开关不再需要 */}
       {tabMenu && <ContextMenu x={tabMenu.x} y={tabMenu.y} onClose={() => setTabMenu(null)} items={[
-        // 表列表（原「对象」窗格）也能关闭，对齐 DBX 的标签行为
+        // 表列表（原「对象」窗格）也能关闭
         { id: 'close', label: t('关闭'), onClick: () => closeTabSafe(tabMenu.tabId) },
         { id: 'closeOthers', label: t('关闭其它'), disabled: tabs.length < 2, onClick: () => setTabs(tabs.filter(x => x.id === tabMenu.tabId), tabMenu.tabId) },
         { id: 'closeAll', label: t('关闭全部'), onClick: () => closeAllTabsSafe() },

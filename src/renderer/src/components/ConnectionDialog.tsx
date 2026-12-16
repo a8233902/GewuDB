@@ -16,7 +16,7 @@ const empty = (type: DbType = 'mysql'): ConnectionConfig => ({
 
 /**
  * 新建连接可选类型：与产品实际支持的驱动一一对应（MySQL / SQL Server / MongoDB / Redis）。
- * 分类沿用 DBX 的 databaseCategory：sql = 关系型数据库，document = 文档/缓存/检索。
+ * sql = 关系型数据库，document = 文档/缓存/检索。
  */
 const TYPES: Array<{ type: DbType; label: string; category: 'sql' | 'document' }> = [
   { type: 'mysql', label: 'MySQL', category: 'sql' },
@@ -44,7 +44,7 @@ function pickType(c: ConnectionConfig, type: DbType): Partial<ConnectionConfig> 
 
 export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: ConnectionConfig; onClose: () => void; onSaved: () => void }) {
   const [cfg, setCfg] = useState<ConnectionConfig>(edit ? { ...edit, ssh: edit.ssh ? { ...edit.ssh } : undefined, ssl: edit.ssl ? { ...edit.ssl } : undefined } : empty())
-  // 对齐 DBX：先选类型（左侧分类 + 右侧卡片），再填参数；编辑已有连接直接进入参数页
+  // 先选类型（左侧分类 + 右侧卡片），再填参数；编辑已有连接直接进入参数页
   const [step, setStep] = useState<'select' | 'form'>(edit ? 'form' : 'select')
   const [cat, setCat] = useState<'sql' | 'document'>(
     edit ? (TYPES.find(x => x.type === edit.type)?.category || 'sql') : 'sql'
@@ -111,7 +111,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
                     aria-current={cat === c.key ? 'page' : undefined}
                     onClick={() => {
                       setCat(c.key)
-                      // 对齐 DBX：切分类时若当前类型不属于该分类，自动选中该分类的第一项
+                      // 切分类时若当前类型不属于该分类，自动选中该分类的第一项
                       const first = TYPES.find(x => x.category === c.key)
                       if (first && TYPES.find(x => x.type === cfg.type)?.category !== c.key) {
                         setCfg(prev => ({ ...prev, ...pickType(prev, first.type) }))

@@ -91,8 +91,8 @@ const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
 /**
- * DDL 着色（对齐 DBX 的 Shiki 配色）：关键字与类型名红、带引号的标识符和字符串蓝，其余原样。
- * DEFAULT / COMMENT 故意不归进关键字 —— DBX 里这两个词是正文色，染红反而对不上。
+ * DDL 着色：关键字与类型名红、带引号的标识符和字符串蓝，其余原样。
+ * DEFAULT / COMMENT 故意不归进关键字 ——这两个词是正文色，染红反而对不上。
  */
 const DDL_KEYWORDS = new Set((
   'CREATE TABLE NOT NULL PRIMARY KEY UNIQUE INDEX AUTO_INCREMENT ENGINE CHARSET COLLATE CONSTRAINT FOREIGN ' +

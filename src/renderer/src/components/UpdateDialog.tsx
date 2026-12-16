@@ -5,7 +5,7 @@ import { useStore } from '../store/useStore'
 import type { UpdateCheckResult } from '@shared/types'
 
 /**
- * 更新中心（对齐 DBX 的更新对话框）：
+ * 更新中心：
  * - 打开即自动检查一次（除非明确点了「稍后检查」）
  * - 有新版本：显示版本对比 + 更新说明 + 「前往下载」/「忽略此版本」
  * - 已是最新 / 未配置接口 / 检查失败：各自给出明确说明，不静默

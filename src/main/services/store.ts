@@ -283,7 +283,7 @@ export const store = {
     }
   },
   saveSettings(s: AppSettings): void { writeJson(SETTINGS_FILE, s) },
-  /** 历史日志：保留最近 300 条（DBX 同款面板要能往下翻，50 条太少） */
+  /** 历史日志：保留最近 300 条 */
   history(limit = HISTORY_MAX): HistoryEntry[] {
     return readJson<HistoryEntry[]>(HISTORY_FILE, []).slice(-Math.min(HISTORY_MAX, Math.max(1, limit))).reverse()
   },

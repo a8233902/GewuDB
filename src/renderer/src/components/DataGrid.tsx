@@ -39,7 +39,7 @@ type Props = {
   columnTypeMap?: Record<string, string>
   /** 单元格写库成功后的回调（查询结果集就地更新，避免整段 SQL 重跑丢失滚动位置） */
   onCellPatched?: (row: number, col: string, value: any) => void
-  /** 查询耗时（毫秒）：查询结果集底栏显示，对齐 DBX 的「行 · 列 · 耗时」 */
+  /** 查询耗时（毫秒）：查询结果集底栏显示「行 · 列 · 耗时」 */
   durationMs?: number
   /** 查询结果：编辑先暂存，点「应用」才写库 */
   stageEdits?: boolean
@@ -89,7 +89,7 @@ function formatOfPath(path: string, fallback: ExportFmt): ExportFmt {
   return fallback
 }
 
-/** 默认行高，与 .dtable td 的 --grid-row-h（DBX 的 26px）保持一致，避免虚拟滚动首帧跳动 */
+/** 默认行高，与 .dtable td 的 --grid-row-h保持一致，避免虚拟滚动首帧跳动 */
 const ROW_H = 26
 const VIRTUAL_THRESHOLD = 120
 /** 虚拟滚动上下缓冲行数（越大越不容易滚出白屏，代价是每帧多渲染 OVERSCAN*2 行） */
@@ -221,10 +221,10 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const [menu, setMenu] = useState<{ x: number; y: number; row: number; col: string } | null>(null)
   /** 最近一次点选的单元格：菜单命令（编辑 / 查询菜单）作用于它 */
   const [activeCell, setActiveCell] = useState<{ row: number; col: string } | null>(null)
-  /** 矩形选区的起点；与 activeCell（终点）合起来就是单元格块选区（对齐 DBX） */
+  /** 矩形选区的起点；与 activeCell（终点）合起来就是单元格块选区 */
   const [cellAnchor, setCellAnchor] = useState<{ row: number; col: string } | null>(null)
   /**
-   * Ctrl/Cmd 点选的离散单元格（`行\u0000列`），对齐 DBX 的 selectedCellKeys：
+   * Ctrl/Cmd 点选的离散单元格（`行\u0000列`）：
    * 可跨行跨列累加，再点一次取消；与矩形块选区互斥，复制时按行分组、列升序输出 TSV。
    */
   const [sparseCells, setSparseCells] = useState<Set<string>>(new Set())
@@ -408,7 +408,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   /** 行号基准：查询结果分页时由外层给出（跨页连续），表数据视图按页码推算 */
   const baseOffset = rowOffset ?? (total != null ? (page - 1) * pageSize : 0)
   /**
-   * 数值列右对齐（DBX 按列类型判断）。
+   * 数值列右对齐。
    * 查询结果没有列类型元数据，退化成「按数据推断」：整列非空值都是数字才算数值列，
    * 否则字符串型 ID、日期这些会被误当数字右对齐。
    */
@@ -449,7 +449,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     ? selectedRows.slice().sort((a, b) => a - b)
     : selected != null ? [selected] : activeCell ? [activeCell.row] : [])
   /**
-   * 单元格选区（对齐 DBX）：
+   * 单元格选区：
    * - 普通点击 → 只选中这一格（不再顺带整行蓝底）；
    * - Shift+点击 / 按住左键拖拽 → 从锚点扩展成矩形选区；
    * - Ctrl/Cmd+点击 → 离散点选（可跨行列累加，再点取消，见 toggleSparseCell）；
@@ -468,7 +468,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     setSelMode('cell')
   }
   /**
-   * Ctrl/Cmd+点击单元格：离散多选（对齐 DBX toggleCellSelection）。
+   * Ctrl/Cmd+点击单元格：离散多选。
    * - 已有矩形块时先把块内格子并入离散集，再切换当前格 → 「框选一块后再 Ctrl 加/减一格」也能接上；
    * - 点已选中的格 → 取消；点未选中的格 → 加入；
    * - 集合非空时把锚点落在最后点选的格上（之后 Shift+点击从它扩展），不保留活动格高亮；
@@ -498,7 +498,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     }
     setSelMode('cell')
   }
-  /** 离散选区 → 按行分组、同列升序的 TSV 文本（对齐 DBX extractSelectedCellKeys，行内只含被点选的格） */
+  /** 离散选区 → 按行分组、同列升序的 TSV 文本 */
   const sparseSelectionText = () => {
     const picked: Array<{ row: number; ci: number; col: string }> = []
     sparseCells.forEach(k => {
@@ -588,7 +588,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       void copy(columns.map(c => cellText(rows[idxs[0]][c])).join('\t'), t('已复制整行'))
       return
     }
-    // Ctrl 离散点选：按行分组输出被点选的格（不补空格占位，与 DBX 一致）
+    // Ctrl 离散点选：按行分组输出被点选的格
     if (sparseCells.size) {
       const { text, count } = sparseSelectionText()
       if (count) {
@@ -1121,7 +1121,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     const match = (raw: string) => {
       if (re) {
         if (!wholeWord) return re.test(raw)
-        // 正则 + 全字匹配：逐个命中检查整词边界（DBX 的 wholeWord 与 regexp 可同开）
+        // 正则 + 全字匹配：逐个命中检查整词边界
         for (const m of raw.matchAll(reG!)) {
           if (!m[0]) continue
           if (wordBoundary(raw, m.index!, m.index! + m[0].length)) return true
@@ -1206,7 +1206,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   }, [hits])
 
   const copy = async (text: string, label?: string) => {
-    // 写剪贴板成功后再弹 DBX 风格勾选卡片：失败时只有状态栏红字提示，不误报成功
+    // 写剪贴板成功后再弹勾选卡片：失败时只有状态栏红字提示，不误报成功
     if (await copyToClipboard(text, label)) useStore.getState().flashCopyToast(t('已添加到剪贴板'))
   }
 
@@ -1429,9 +1429,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     const isNew = newSet.has(absoluteIndex)
     // 多选时只高亮 selectedRows 里的行，避免「高亮行 ≠ 待复制/删除行」
     const rowHl = selectedRows.length ? isRowSelected(absoluteIndex) : selected === absoluteIndex
-    // 块选区跨到的行整行压一层浅底（DBX 的做法，光标行不单独打行号色条）
+    // 块选区跨到的行整行压一层浅底
     const inBand = !!cellRange && absoluteIndex >= cellRange.r1 && absoluteIndex <= cellRange.r2
-    // Ctrl 离散点选：不铺行底带、不画外框，由每个选中格各自描边（对齐 DBX sparse 选区）
+    // Ctrl 离散点选：不铺行底带、不画外框，由每个选中格各自描边
     const sparse = sparseCells.size > 0
     return (
     <tr key={absoluteIndex} data-row={absoluteIndex} className={[rowHl ? 'selected' : '', selectedRows.length > 1 && isRowSelected(absoluteIndex) ? 'multisel' : '', inBand ? 'cell-band' : '', isNew ? 'row-new' : '', delSet.has(absoluteIndex) ? 'row-del' : ''].filter(Boolean).join(' ')}>
@@ -1464,7 +1464,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
             // 编辑框里按下是拖选文字，不是拉选区
             if ((e.target as HTMLElement).closest?.('input, textarea')) return
             e.stopPropagation()
-            // Ctrl/Cmd+点击：离散多选（对齐 DBX），不进入拖选
+            // Ctrl/Cmd+点击：离散多选，不进入拖选
             if (e.ctrlKey || e.metaKey) { toggleSparseCell(absoluteIndex, c); return }
             selectCell(absoluteIndex, c, e.shiftKey)
             dragSelect.current = true
@@ -1515,7 +1515,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
                   style={finalWidths[c] ? { width: finalWidths[c], minWidth: finalWidths[c], maxWidth: finalWidths[c] } : undefined}
                   onClick={e => clickHeader(c, e)}
                   onContextMenu={e => { e.preventDefault(); setHeaderMenu({ x: e.clientX, y: e.clientY, col: c }) }}>
-                  {/* 两行表头：列名 + 类型（对齐 DBX 的 name / type 双行） */}
+                  {/* 两行表头：列名 + 类型 */}
                   <span className="th-name">{c}{(() => {
                     const i = (sorts || []).findIndex(s => s.field === c)
                     if (i < 0) return null
@@ -1548,7 +1548,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         </table>
       </div>
       {bottomSlot}
-      {/* 查询结果集：底栏对齐 DBX 的「行 · 列 · 耗时」+ 右侧提示，不再重复记录导航 */}
+      {/* 查询结果集：底栏「行 · 列 · 耗时」+ 右侧提示，不再重复记录导航 */}
       {total == null && rows.length > 0 && !hideStatus && <div className="grid-status">
         <span className="gs-strong">{t('{n} 行', { n: rows.length.toLocaleString() })}</span>
         <i>·</i>

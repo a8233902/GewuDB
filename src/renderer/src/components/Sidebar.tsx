@@ -81,7 +81,7 @@ const kindsOfCat = (kind: string): string[] => (kind === 'function' ? ['function
 const NO_PANE_CATS = new Set(['view', 'function', 'event', 'query', 'backup'])
 const catLabel = (kind: string): string => CAT_LIB[kind]?.label || kind
 /** 树层级缩进（整行高亮，所以缩进放在行内 padding，背景才能铺满整行） */
-// 每下一级 = 18px（与 15px 品牌图标 / 16px 小三角的视觉节奏对齐，参考 DBX 树）
+// 每下一级 = 18px（与 15px 品牌图标 / 16px 小三角的视觉节奏对齐）
 const IND = { conn: 8, db: 24, cat: 43, leaf: 69 }
 /** 备份文件名去掉扩展名 */
 const bkBase = (n: string) => n.replace(/\.(nb3|sql|json)$/i, '')
@@ -98,9 +98,9 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   /** 首次进入时库列表还在路上，别急着说「没有可访问的数据库」 */
   const [treeLoading, setTreeLoading] = useState(true)
   const dbErrNotified = useRef<Set<string>>(new Set())
-  /** 导入/导出 下拉菜单的锚点（对齐 DBX 侧栏顶部的那一枚下拉） */
+  /** 导入/导出 下拉菜单的锚点 */
   const [transferMenu, setTransferMenu] = useState<{ x: number; y: number } | null>(null)
-  /** 导出连接：先弹连接勾选（对齐 DBX 的两步式导出） */
+  /** 导出连接：先弹连接勾选 */
   const [exportPick, setExportPick] = useState<ConnectionConfig[] | null>(null)
   // 整棵树同一时刻只有一个高亮行（选中的节点），展开与否不参与高亮。
   // 用单一 key 记录当前选中项：conn:: / db:: / cat:: / obj:: / bak::
@@ -1524,7 +1524,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
 
   return (
     <aside className="sidebar" onMouseDownCapture={() => setFocusArea('tree')}>
-      {/* 侧栏工具条（对齐 DBX）：左侧「导入/导出」下拉，右侧 一键折叠 / 收起侧边栏 */}
+      {/* 侧栏工具条：左侧「导入/导出」下拉，右侧 一键折叠 / 收起侧边栏 */}
       <div className="sb-top">
         <button type="button" className={`sb-transfer ${transferMenu ? 'open' : ''}`}
           title={t('导入/导出')} aria-label={t('导入/导出')} aria-haspopup="menu" aria-expanded={!!transferMenu}

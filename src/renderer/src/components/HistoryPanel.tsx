@@ -8,7 +8,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { sqlErrorCode } from '../sqlHelp'
 
 /**
- * 历史日志（按 DBX 的版式重做）：
+ * 历史日志：
  * 头部「历史 + 条数」+ 清空/刷新/关闭 ┃ 筛选 chips（全部/查询/数据变更/结构变更/失败）
  * ┃ 搜索框 ┃ 卡片列表（标签 + 操作 + 时间 / SQL 单行 / 连接·库 + 耗时）┃ 点卡片开详情弹窗。
  */

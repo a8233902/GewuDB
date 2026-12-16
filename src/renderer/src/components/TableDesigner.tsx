@@ -19,7 +19,7 @@ const TYPES: Record<string, string[]> = {
 
 const isAutoType = (t: string) => /^(int|integer|bigint|smallint|tinyint)/i.test(t.trim())
 
-/** 默认值候选（对齐 DBX：输入框右侧的下拉预设，按字段类型给出可选项） */
+/** 默认值候选（输入框右侧的下拉预设，按字段类型给出可选项） */
 const defaultPresets = (type: string): Array<{ label: string; value: string }> => {
   const ty = (type || '').toLowerCase()
   const out: Array<{ label: string; value: string }> = [{ label: 'NULL', value: 'NULL' }]
@@ -34,7 +34,7 @@ const defaultPresets = (type: string): Array<{ label: string; value: string }> =
   return out
 }
 
-/** 默认值的配色（对齐 DBX 的 structure-data-type tone）：NULL 灰、函数琥珀、字符串绿、数字常规 */
+/** 默认值的配色：NULL 灰、函数琥珀、字符串绿、数字常规 */
 const defaultTone = (v: string | null | undefined): string => {
   const text = (v ?? '').trim()
   if (!text) return 'tone-empty'
@@ -447,7 +447,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                 </span>
                 <span className="c-null"><input type="checkbox" checked={r.nullable} onChange={e => patch(i, { nullable: e.target.checked })} /></span>
                 <span className="c-def">
-                  {/* 默认值：输入框 + 预设下拉 + 按值类型着色（对齐 DBX 表设计器） */}
+                  {/* 默认值：输入框 + 预设下拉 + 按值类型着色*/}
                   <div className={`def-cell ${defaultTone(r.defaultValue)}`}>
                     <input className="input" placeholder={t('NULL / 值 / 函数')} value={r.defaultValue ?? ''} onChange={e => patch(i, { defaultValue: e.target.value })} />
                     <button type="button" className="def-caret" title={t('默认值预设')} aria-label={t('默认值预设')}
@@ -489,7 +489,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
           </button>
         </div>
       </div>
-      {/* 默认值预设（DBX 同款：NULL / 0 / 1 / 空串 / CURRENT_TIMESTAMP …，按字段类型过滤） */}
+      {/* 默认值预设（NULL / 0 / 1 / 空串 / CURRENT_TIMESTAMP …，按字段类型过滤） */}
       {defMenu && <ContextMenu x={defMenu.x} y={defMenu.y} alignRight={defMenu.x} onClose={() => setDefMenu(null)} items={presetItems(defMenu.i)} />}
     </div>
   )

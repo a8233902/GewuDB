@@ -89,7 +89,7 @@ const RESERVED_IDENTS = new Set([
   'check', 'foreign', 'add', 'all', 'distinct', 'case', 'when', 'then', 'else', 'end', 'like', 'in', 'is'
 ])
 
-/** filter:false 时由我们给出匹配高亮区间（对齐 DBX 的蓝色前缀高亮） */
+/** filter:false 时由我们给出匹配高亮区间 */
 function matchRanges(label: string, typed: string): number[] {
   const at = typed ? label.toLowerCase().indexOf(typed.toLowerCase()) : -1
   return at < 0 ? [] : [at, at + typed.length]
@@ -162,7 +162,7 @@ function usedAliasNames(aliases: Map<string, TableAliasHit>): Set<string> {
 const ALIAS_UNSAFE = new Set([...RESERVED_IDENTS, ...'SELECT FROM WHERE AND OR NOT IN IS NULL AS BY ON JOIN LEFT RIGHT INNER OUTER FULL CROSS UNION ORDER GROUP HAVING LIMIT OFFSET USING SET VALUES FOR LOCK ASC DESC INSERT UPDATE DELETE CREATE DROP ALTER USE SHOW DESCRIBE INTO TABLE'.toLowerCase().split(' ')])
 
 /**
- * 表别名（对齐 DBX）：order_pe_service → ops（各段首字母），tb_add → ta，
+ * 表别名：order_pe_service → ops（各段首字母），tb_add → ta，
  * 单词表名优先「首字母+首个辅音」（user → usr），都被占用就加 2、3…
  */
 function aliasCandidates(table: string): string[] {
@@ -754,12 +754,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }, [connId, getTableIndex])
 
   /**
-   * 异步补全（对齐 DBX）：库名. → 该库表（带中文注释）；表名. / 别名. → 字段；
+   * 异步补全：库名. → 该库表（带中文注释）；表名. / 别名. → 字段；
    * db.table. → 字段；前缀、包含、注释都能匹配，实在没命中时保留全表供选择。
    */
   const completion = useMemo(() => {
     const KEYWORDS = ('SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE DROP ALTER ADD COLUMN INDEX JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER HAVING LIMIT OFFSET AS AND OR NOT NULL IS IN LIKE BETWEEN DISTINCT COUNT SUM AVG MIN MAX CASE WHEN THEN ELSE END UNION ALL EXISTS USE SHOW DESCRIBE').split(' ')
-    /** 内置片段（对齐 DBX 的 snippet）：敲前缀就给出整段模板，回车直接铺开多行 */
+    /** 内置片段：敲前缀就给出整段模板，回车直接铺开多行 */
     const SNIPPETS = [
       { body: 'INSERT INTO table (columns)\nVALUES (values);' },
       { body: 'UPDATE table\nSET column = value\nWHERE condition;' },
@@ -772,7 +772,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     type Opt = { label: string; type: string; detail?: string; boost?: number; apply?: string }
     /** 需要反引号才能执行的标识符：保留字，或含连字符/空格等非 [\w$] 字符（如 healthy-shop） */
     const needsQuote = (s: string) => !/^[\w$]+$/.test(s) || RESERVED_IDENTS.has(s.toLowerCase())
-    /** detail = 弹窗右侧信息（库.表 / 「表  [类型]  -- 注释」），与 DBX 同一套排法 */
+    /** detail = 弹窗右侧信息（库.表 / 「表  [类型]  -- 注释」），同一套排法 */
     const mk = (label: string, type: string, detail?: string, boost = 0, note?: string, alias?: string): Opt => {
       let apply: string | undefined
       if (type === 'namespace') {
@@ -786,7 +786,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       }
       return {
         label, type,
-        // DBX 把注释直接接在 detail 尾巴上（`表  [类型]  -- 注释`），一行读完；
+        // 把注释直接接在 detail 尾巴上（`表  [类型]  -- 注释`），一行读完；
         // 之前单开第三列定宽，短名字的行右侧会留一大片空白，弹窗被撑到 620px。
         detail: note ? (detail ? `${detail}  -- ${note}` : note) : detail,
         boost, apply
@@ -852,7 +852,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         const metaTable = isMs && names.length === 2 ? `${names[0]}.${last}` : last
         const tm = await ensureTableMeta(metaDb, metaTable)
         if (ctx.aborted) return null
-        // DBX 的字段行第二列是「表名 [类型]」，第三列是注释，比只显示类型更好认
+        // 字段行第二列是「表名 [类型]」，第三列是注释，比只显示类型更好认
         const opts = (tm?.columns || []).map((c: any) => mk(
           c.name, 'property',
           `${last}  [${c.type}]`, 0,
@@ -919,7 +919,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       const stmt = stmtOf(ctx)
 
       const word = ctx.matchBefore(/[\w$-]+$/)
-      // DBX 的触发时机：停在 WHERE / AND / ON / SELECT 列表、逗号或左括号后面，
+      // 触发时机：停在 WHERE / AND / ON / SELECT 列表、逗号或左括号后面，
       // 一个字母都没敲也直接弹字段列表。这里以前只认「已经敲了字符」，
       // 所以 `WHERE ▮` 这种位置必须按 Ctrl+Space 才出候选。
       const valueSlot = /(?:^|\s)(?:select|where|and|or|on|having|group\s+by|order\s+by|set|values)\s+$/i.test(before)
@@ -970,7 +970,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       }
       for (const d of dbList) opts.push(mk(d, 'namespace', tPlain('数据库'), tableFirst ? 1 : 0))
       if (!tableFirst) {
-        // 语句里已定义的表别名本身也是候选（DBX：WHERE o▮ → ops / 表别名 · order_pe_service），
+        // 语句里已定义的表别名本身也是候选（WHERE o▮ → ops / 表别名 · order_pe_service），
         // 排在字段前面；没敲前缀时不列，否则空位上会多出一排用不上的别名
         if (typed && !dbOnly) {
           for (const hit of aliasesIn(stmt).values()) {
@@ -1003,7 +1003,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             c.comment
           ))
         }
-        // DBX 的片段建议（ins → INSERT INTO table (columns) VALUES (values);）：只在已经敲了前缀时才给，
+        // 片段建议（ins → INSERT INTO table (columns) VALUES (values);）：只在已经敲了前缀时才给，
         // 否则 `WHERE ▮` 这种空位会把整段模板排到字段列表最前面，反而挡住要补的字段。
         if (typed) {
           const q = typed.toLowerCase()
@@ -1116,7 +1116,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       maxRenderedOptions: 50,
       icons: true,
       // 行 class 带上类型：表行（class）与字段行（property）用同一套两列排布，
-      // 与 DBX 一致（对象名 | 「库.表  [类型]  -- 注释」），不再单开定宽注释列
+      // （对象名 | 「库.表  [类型]  -- 注释」），不再单开定宽注释列
       optionClass: (c: any) => `q-opt q-opt-${c.type || 'text'}`
     }),
     // 必须抢在 CodeMirror 默认 Mod-Enter（插入换行）之前，否则 Ctrl+Enter 会先塞空行

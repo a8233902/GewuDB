@@ -72,7 +72,7 @@ const paths: Record<string, React.ReactNode> = {
   dolphinW: <><path d="M3.5 8.2c.3-1.9 1.9-3.3 3.9-3.5.3-1.6 1.5-2.8 3-3.2-.5 1.3-.5 2.6.1 3.8 2.3.5 4.3 1.9 5.6 3.9 1.9-1.1 4-1.5 6.1-1.2-1.2 1.1-2 2.5-2.4 4.1.9.6 1.8.9 2.8 1-2.3.7-4.4.4-6.2-.6-.9 1.9-2.5 3.3-4.5 4-.6-1.7-.7-3.5-.3-5.2-2.3-.3-4.4-1.5-5.8-3.3-.9.5-1.9.6-2.9.4.5-.6.8-1.4.6-2.2z" fill="#fff" stroke="none"/><circle cx="6.7" cy="7.7" r=".95" fill="#1b1b1b" stroke="none"/></>,
   cylinderW: <><path d="M5 6v10c0 1.7 3.1 3 7 3s7-1.3 7-3V6" fill="#f4f5f6" stroke="none"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="#fff" stroke="none"/><path d="M5 10c0 1.7 3.1 3 7 3s7-1.3 7-3" fill="none" stroke="#2e3338" strokeWidth="1.1"/><ellipse cx="12" cy="6" rx="7" ry="3" fill="none" stroke="#2e3338" strokeWidth="1"/></>,
   leafW: <><path d="M12 2c3.2 3.2 5 6.4 5 10 0 4-2 7-5 10-3-3-5-6-5-10 0-3.6 1.8-6.8 5-10z" fill="#fff" stroke="#2f7d26" strokeWidth=".8"/><path d="M12 4v15" stroke="#3d9433" strokeWidth="1.2" fill="none"/></>,
-  // —— 标题栏 / 侧栏工具按钮（对齐 DBX 的 lucide 线性图标）——
+  // —— 标题栏 / 侧栏工具按钮——
   /** 「窗口置顶」：图钉（上一版造型，按用户要求不动）。
       置顶与未置顶共用同一枚，靠按钮底色区分——小尺寸上叠一道斜线只会糊成「X」 */
   pin: <><path d="M12 17.5V22"/><path d="M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9A2 2 0 0 1 15 10.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></>,
@@ -117,7 +117,7 @@ export function DbBrandIcon({ type, size = 16 }: { type: string; size?: number }
   return <img className="db-brand" src={src} alt="" draggable={false} style={{ width: size, height: size }} />
 }
 
-/** 连接类型：DBX 的品牌图标（内联 data URI）+ 在线状态点 */
+/** 连接类型：图标（内联 data URI）+ 在线状态点 */
 const CONN_ASSET: Record<string, string> = {
   mysql: 'mysql', mariadb: 'mariadb', mssql: 'sqlserver', postgres: 'postgres', mongodb: 'mongodb', sqlite: 'sqlite', redis: 'redis'
 }

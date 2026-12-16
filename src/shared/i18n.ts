@@ -512,7 +512,7 @@ export const DICT: Record<string, { zh: string; en: string
   'SQL 执行记录': { zh: 'SQL 执行记录', en: 'SQL Execution History' },
   '暂无历史': { zh: '暂无历史', en: 'No history' },
   '历史已清空': { zh: '历史已清空', en: 'History cleared' },
-  // 历史日志（对齐 DBX 的卡片列表 + 详情）
+  // 历史日志
   '历史': { zh: '历史', en: 'History' },
   '数据变更': { zh: '数据变更', en: 'Data change' },
   '结构变更': { zh: '结构变更', en: 'Schema change' },
@@ -1581,7 +1581,7 @@ export const DICT: Record<string, { zh: string; en: string
   '与其它命令的快捷键冲突': { zh: '与其它命令的快捷键冲突', en: 'Conflicts with another command' },
   '网格显示': { zh: '网格显示', en: 'Grid display' },
   '斑马纹行背景': { zh: '斑马纹行背景', en: 'Striped rows' },
-  '隔行浅色底纹，宽表逐行读数更清楚（对齐 DBX 默认开启）。': { zh: '隔行浅色底纹，宽表逐行读数更清楚（对齐 DBX 默认开启）。', en: 'Alternating row shading makes wide result sets easier to scan (on by default, like DBX).' },
+  '隔行浅色底纹，宽表逐行读数更清楚（默认开启）。': { zh: '隔行浅色底纹，宽表逐行读数更清楚（默认开启）。', en: 'Alternating row shading makes wide result sets easier to scan (on by default).' },
   '显示行号列': { zh: '显示行号列', en: 'Show row numbers' },
   '在数据网格最左侧显示记录序号。': { zh: '在数据网格最左侧显示记录序号。', en: 'Show record numbers in the leftmost grid column.' },
 

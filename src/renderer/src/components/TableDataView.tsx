@@ -18,13 +18,13 @@ import { copyToClipboard } from '../utils/clipboard'
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
 
 /** 筛选运算符顺序 */
-/** 运算符下拉：含「列表内 / 列表外」（DBX 叫法，即 IN / NOT IN），值是逗号分隔的一串，每个值可带单引号 */
+/** 运算符下拉：含「列表内 / 列表外」（即 IN / NOT IN），值是逗号分隔的一串，每个值可带单引号 */
 const FILTER_OPS: FilterOp[] = ['=', '<>', '>', '>=', '<', '<=', 'in', 'notIn', 'contains', 'notContains', 'startsWith', 'endsWith', 'isNull', 'isNotNull']
 
 /** 该运算符是否需要输入值 */
 const opNeedsValue = (op: FilterOp) => op !== 'isNull' && op !== 'isNotNull'
 
-/** 列表内 / 列表外：多值运算符（值按逗号 / 换行分隔，每个值可带单引号，对齐 DBX） */
+/** 列表内 / 列表外：多值运算符（值按逗号 / 换行分隔，每个值可带单引号） */
 const isListOp = (op: FilterOp) => op === 'in' || op === 'notIn'
 
 /**
@@ -62,7 +62,7 @@ function parsePastedList(text: string): string[] {
 
 /**
  * 建议值面板的文本展示：
- *  - 列表内 / 列表外：每个值前后加单引号（'a', 'b'，与 DBX 的取值面板回填格式一致）；
+ *  - 列表内 / 列表外：每个值前后加单引号（'a', 'b'，取值面板回填格式一致）；
  *  - =：单个值保持原文（含逗号 / 首尾空白时加引号保护），多个值按列表格式（确定后切到列表内）；
  *  - 其它运算符：沿用逗号拼接。
  */
@@ -364,7 +364,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   /**
    * 确定：回填值。文本框是权威来源，
    * 勾选只是往文本框里追加/移除；「=」按值的个数切到「列表内」，
-   * 列表内 / 列表外下按 DBX 格式回填：每个值前后加单引号（'a', 'b'）。
+   * 列表内 / 列表外下回填：每个值前后加单引号（'a', 'b'）。
    */
   const applySug = () => {
     if (!sug) return
@@ -693,7 +693,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const showPlus = (i: number) => isLastOfLevel(conds, i, depths)
 
   /** 运算符在界面上的显示文字（符号直接用，其余走 i18n） */
-  /** 运算符显示名：与 DBX 中文版一致（列表内 / 列表外 就是 IN / NOT IN） */
+  /** 运算符显示名：（列表内 / 列表外 就是 IN / NOT IN） */
   const opLabel = (op: FilterOp) =>
     op === 'contains' ? t('包含') : op === 'notContains' ? t('不包含')
       : op === 'startsWith' ? t('开头是') : op === 'endsWith' ? t('结尾是')
@@ -1034,7 +1034,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           </div>
         })()}
 
-        {/* SQL 条件预览条（对齐 DBX 筛选面板底部：标签 + WHERE 片段 + 复制按钮，随草稿准则实时更新） */}
+        {/* SQL 条件预览条（筛选面板底部：标签 + WHERE 片段 + 复制按钮，随草稿准则实时更新） */}
         {!isMongo && <div className="flt-sqlbar">
           <span className="flt-sql-label">{t('SQL 条件预览')}</span>
           <code className={`flt-sql-code ${previewSql ? '' : 'empty'}`} title={previewSql || t('尚未生成有效筛选条件')}>

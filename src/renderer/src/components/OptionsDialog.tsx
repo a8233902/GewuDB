@@ -11,7 +11,7 @@ import { AboutPanel } from './AboutPanel'
 
 type Section = 'general' | 'editor' | 'data' | 'storage' | 'shortcuts' | 'about'
 
-/** 配色主题：与 styles.css 的 data-palette 一一对应（逐项对齐 DBX 的 theme palette，色卡取 DBX 的预览色）
+/** 配色主题：与 styles.css 的 data-palette 一一对应
  *  desc 说明「主色 + 底色倾向」，不点开也能知道这套配色是什么 */
 const PALETTES: Array<{ id: NonNullable<AppSettings['palette']>; label: string; preview: string; desc: string }> = [
   { id: 'pearl', label: '珍珠', preview: '#7ea6d8', desc: '冷调淡蓝底' },
@@ -69,7 +69,7 @@ const EDITOR_FONTS = [
 ]
 const EDITOR_SIZES = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24]
 
-/** 快捷键设置（对齐 DBX）：可按名称/组合键搜索，点组合键进入录入态，Esc 取消，Delete 取消绑定 */
+/** 快捷键设置：可按名称/组合键搜索，点组合键进入录入态，Esc 取消，Delete 取消绑定 */
 function ShortcutSettings({ value, onChange }: { value?: Record<string, string>; onChange: (v: Record<string, string>) => void }) {
   const { t } = useI18n()
   const map = resolveShortcuts(value)
@@ -304,13 +304,13 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
     { id: 'about', label: t('关于我们'), icon: 'info' }
   ]
 
-  /** 开关：dbx 风格的胶囊 switch */
+  /** 开关：风格胶囊 switch */
   const Switch = ({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) => (
     <button type="button" className={`switch ${on ? 'on' : ''}`} role="switch" aria-checked={on}
       onClick={() => onChange(!on)}><span className="knob" /></button>
   )
 
-  /** 配色主题下拉（DBX 同款：色点预览 + 名称 + 选中勾；每项补一行「主色 + 底色倾向」） */
+  /** 配色主题下拉（色点预览 + 名称 + 选中勾；每项补一行「主色 + 底色倾向」） */
   const PaletteSelect = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => {
     const [open, setOpen] = useState(false)
     const cur = PALETTES.find(p => p.id === value) || PALETTES[0]
@@ -338,7 +338,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
     </div>
   }
 
-  /** 界面字体选择器（DBX 同款：可搜索、每项用自己的字体渲染、悬停即预览整个界面） */
+  /** 界面字体选择器（可搜索、每项用自己的字体渲染、悬停即预览整个界面） */
   const FontPicker = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => {
     const [open, setOpen] = useState(false)
     const [q, setQ] = useState('')
@@ -392,7 +392,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
         <div className="opt-body">
           {section === 'general' && <>
             {/* —— 外观（原「外观」页并入常规页） —— */}
-            {/* 布局对齐 DBX「外观」页：行1 语言/配色主题/缩放；行2 平滑/界面字体/动效；行3 主题/圆角 */}
+            {/* 布局对齐 「外观」页：行1 语言/配色主题/缩放；行2 平滑/界面字体/动效；行3 主题/圆角 */}
             <div className="opt-grid three">
               <div className="opt-cell">
                 <label className="opt-label">{t('界面语言')}</label>
@@ -439,13 +439,13 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
             </div>
-            {/* 字体样例：悬停字体列表时整段文字会实时跟着变（DBX 的即时预览） */}
+            {/* 字体样例：悬停字体列表时整段文字会实时跟着变（即时预览） */}
             <div className="font-preview">{t('字体预览：数据库 表 视图 函数 索引 · 0123456789 · AaBbCc')}</div>
 
             <div className="opt-grid two" style={{ marginTop: 12 }}>
               <div className="opt-cell">
                 <label className="opt-label">{t('主题')}</label>
-                {/* DBX 同款三段式：亮色 / 暗色 / 跟随系统（带图标） */}
+                {/* 同款三段式：亮色 / 暗色 / 跟随系统（带图标） */}
                 <div className="opt-seg fill">
                   {([
                     ['light', t('亮色'), 'sun'], ['dark', t('暗色'), 'moon'], ['system', t('跟随系统'), 'monitor']
@@ -622,7 +622,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
             <div className="opt-switch-row" style={{ padding: '2px 0 8px' }}>
               <div className="opt-row-text">
                 <div className="opt-row-title">{t('斑马纹行背景')}</div>
-                <div className="opt-row-desc">{t('隔行浅色底纹，宽表逐行读数更清楚（对齐 DBX 默认开启）。')}</div>
+                <div className="opt-row-desc">{t('隔行浅色底纹，宽表逐行读数更清楚。')}</div>
               </div>
               <Switch on={settings.gridZebra !== false} onChange={v => update({ gridZebra: v })} />
             </div>

@@ -606,7 +606,7 @@ function registerIpc(): void {
       } catch (e) { log.warn('index', e); /* 窗口已关闭 */ }
     }
     const writeHistory = (ok: boolean, rowCount: number, durationMs: number, error?: string, affectedRows?: number) => {
-      // 「保存历史」关掉后不再落盘（DBX 的开关行为）
+      // 「保存历史」关掉后不再落盘
       if (store.settings().historyEnabled === false) return
       store.addHistory({
         id: randomUUID(), connId: id, connName: cfg?.name || id, sql, at: Date.now(),

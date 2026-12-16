@@ -5,11 +5,11 @@ import { useStore } from '../store/useStore'
 import type { ConnectionConfig, HistoryEntry } from '@shared/types'
 
 /**
- * 启动首页（对齐 DBX 的 WelcomeScreen「工作台」模式）：
+ * 启动首页：
  * 统计卡 → 快速开始 + 常用操作 → 历史查询 → 版本信息。
  *
  * 启动时不再默认铺一个空的「对象」标签，没有打开任何标签时主区域就是这里；
- * 左侧点分类/表时才创建「对象」标签（与 DBX 一致：先看到工作台，再进入具体对象）。
+ * 左侧点分类/表时才创建「对象」标签（先看到工作台，再进入具体对象）。
  */
 
 const TYPE_LABEL: Record<string, string> = {

@@ -46,7 +46,7 @@ type State = {
   connections: ConnectionConfig[]
   connectedIds: string[]
   expanded: Set<string>
-  /** 一键折叠：清空所有已展开节点（对齐 DBX 侧栏的「折叠全部」） */
+  /** 一键折叠：清空所有已展开节点 */
   collapseAllNodes: () => void
   tree: Record<string, DbObject[]>        // key: connId::database ('' = root databases)
   tableMeta: Record<string, TableMeta>    // key: connId::db::table
@@ -92,7 +92,7 @@ type State = {
   notice: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } | null
   /** 消息历史：状态栏提示 4 秒消失，这里保留最近 50 条供回看（含取消/失败等提示） */
   noticeHistory: Array<{ text: string; kind: 'ok' | 'err' | 'info'; at: number }>
-  /** 复制成功浮层（对齐 DBX 的「已添加到剪贴板」勾选卡片）：与状态栏 notice 并存，自动淡出 */
+  /** 复制成功浮层：与状态栏 notice 并存，自动淡出 */
   copyToast: { id: number; text: string } | null
   flashCopyToast: (text: string) => void
   clearNoticeHistory: () => void

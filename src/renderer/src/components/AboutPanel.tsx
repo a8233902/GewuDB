@@ -9,7 +9,7 @@ const ISSUES_URL = 'https://gitee.com/explore/dbmanager?order=starred'
 
 /**
  * 设置 → 关于我们：应用版本 / 运行环境 / 数据目录 / 一键复制支持信息 /
- * 项目链接 / 更新接口配置。文案与 DBX 的 About 页对齐，链接改为本项目自己的。
+ * 项目链接 / 更新接口配置。链接改为本项目自己的。
  */
 export function AboutPanel() {
   const { t, m } = useI18n()

@@ -4,7 +4,7 @@ import { useI18n } from '../i18n'
 import type { ConnectionConfig } from '@shared/types'
 
 /**
- * 导出前的连接选择（对齐 DBX 的「导出连接」第一步）：
+ * 导出前的连接选择：
  * 先勾选要导出的连接，再选保存位置；默认全选，可按分组/名称搜索。
  */
 export function ConnectionExportDialog({ connections, onClose, onConfirm }: {
