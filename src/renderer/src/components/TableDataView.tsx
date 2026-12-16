@@ -6,9 +6,10 @@ import { DataGrid } from './DataGrid'
 import { DocTreeView } from './DocTreeView'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import type { DataPageResult, TablePref, FilterCondition, FilterOp, SortKey } from '@shared/types'
+import { adoptResult } from '../resultWire'
 import {
   buildFilterTree, treeToSql, filterDepths, nextSibling, isLastOfLevel, rowKind,
-  matchClose, matchOpen, groupRange
+  matchClose, matchOpen, groupRange, splitFilterList, formatFilterList
 } from '@shared/filters'
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
@@ -16,12 +17,66 @@ import { copyToClipboard } from '../utils/clipboard'
 /** 单元格内容显示格式（对应 Navicat「文本 ▾」下拉：文本 / 十六进制 / 图像 / 网页） */
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
 
-/** 筛选运算符顺序与 Navicat 筛选面板一致 */
-/** 运算符下拉：与 Navicat 一致（含「在列表 / 不在列表」这对多值运算符，值是逗号分隔的一串） */
+/** 筛选运算符顺序与 DBX / Navicat 筛选面板一致 */
+/** 运算符下拉：含「列表内 / 列表外」（DBX 叫法，即 IN / NOT IN），值是逗号分隔的一串，每个值可带单引号 */
 const FILTER_OPS: FilterOp[] = ['=', '<>', '>', '>=', '<', '<=', 'in', 'notIn', 'contains', 'notContains', 'startsWith', 'endsWith', 'isNull', 'isNotNull']
 
 /** 该运算符是否需要输入值 */
 const opNeedsValue = (op: FilterOp) => op !== 'isNull' && op !== 'isNotNull'
+
+/** 列表内 / 列表外：多值运算符（值按逗号 / 换行分隔，每个值可带单引号，对齐 DBX） */
+const isListOp = (op: FilterOp) => op === 'in' || op === 'notIn'
+
+/**
+ * 从粘贴文本解析多值：
+ *  - 网格里 Ctrl 多选复制出来的是 TSV（单元格用制表符、行用换行），逐格拆成值，单元格里的逗号不拆；
+ *  - 多行纯文本按行拆（同样保留单元格里的逗号，如 north,east），每行可带引号；
+ *  - 单行文本按列表格式解析（逗号 / 换行分隔，支持 'a', 'b' 与引号内的逗号、'' 转义）。
+ */
+function parsePastedList(text: string): string[] {
+  const raw = String(text ?? '').replace(/\r\n?/g, '\n')
+  const strip = (s: string) => {
+    const t = s.trim()
+    if (!t) return ''
+    const first = t[0]
+    const last = t[t.length - 1]
+    if (t.length >= 2 && ((first === "'" && last === "'") || (first === '"' && last === '"'))) {
+      return t.slice(1, -1).replaceAll(first + first, first)
+    }
+    return t
+  }
+  if (raw.includes('\t')) return raw.split(/[\t\n]+/).map(strip).filter(Boolean)
+  if (raw.includes('\n')) {
+    const out: string[] = []
+    for (const line of raw.split('\n')) {
+      const t = line.trim()
+      if (!t) continue
+      // 一行里可能是多个带引号的值（'a', 'b'），也可能是单个含逗号的单元格值（north,east）
+      if (t.startsWith("'") || t.startsWith('"')) out.push(...splitFilterList(t))
+      else out.push(strip(t))
+    }
+    return out
+  }
+  return splitFilterList(raw)
+}
+
+/**
+ * 建议值面板的文本展示：
+ *  - 列表内 / 列表外：每个值前后加单引号（'a', 'b'，与 DBX 的取值面板回填格式一致）；
+ *  - =：单个值保持原文（含逗号 / 首尾空白时加引号保护），多个值按列表格式（确定后切到列表内）；
+ *  - 其它运算符：沿用逗号拼接。
+ */
+function formatSugText(op: FilterOp | undefined, vals: string[]): string {
+  if (!vals.length) return ''
+  if (isListOp(op as FilterOp)) return formatFilterList(vals)
+  if (op === '=') {
+    if (vals.length > 1) return formatFilterList(vals)
+    const v = vals[0]
+    const wrapped = v.length >= 2 && ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"')))
+    return /[,\r\n]/.test(v) || v.trim() !== v || wrapped ? `'${v.replaceAll("'", "''")}'` : v
+  }
+  return vals.join(', ')
+}
 
 /* 字段 / 运算符列用固定宽度，各行纵向对齐（对齐 Navicat 的准则面板），长字段名靠省略号截断 */
 
@@ -85,11 +140,11 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     const useConds = override ?? applied
     setLoading(true); setError(null)
     try {
-      const r = await window.api.data.page(connId, {
+      const r = adoptResult<DataPageResult>(await window.api.data.page(connId, {
         database, table, page, pageSize, filters: {},
         conditions: useConds.filter(c => c.enabled !== false),
         sorts: sorts.length ? sorts : undefined, mongoFilter: mongoMode && mongoFilter.trim() ? mongoFilter : undefined
-      })
+      }))
       if (seq !== loadSeq.current) return
       setData(r)
       // 状态栏只由当前激活的表标签写；后台标签取数不污染底部
@@ -226,13 +281,20 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   )
   /** 每行缩进层级（括号行与它的子行差一级） */
   const depths = useMemo(() => filterDepths(conds), [conds])
+  /** 筛选面板底部的 SQL 条件预览：按当前草稿准则实时生成（与状态栏回显同一套括号树与方言引用） */
+  const previewSql = useMemo(() => {
+    if (isMongo) return ''
+    const qi = conn?.type === 'mysql' || conn?.type === 'mariadb' ? '`' : '"'
+    const q = (s: string) => qi + s.replaceAll(qi, qi + qi) + qi
+    return condsToSql(conds, q).trim()
+  }, [conds, conn?.type, isMongo])
   /**
    * 控件宽度：Navicat 的字段 / 运算符是「贴着文字排」的（id 后面紧跟 =，telephone 后面紧跟开头是），
    * 不做列对齐，值框起点因此各不相同。select 的固有宽度取最长 option，必须按当前值算宽。
    */
   const fitW = (s: string, min: number, max: number) => {
-    const w = [...(s || '')].reduce((acc, ch) => acc + (/[\u4e00-\u9fa5]/.test(ch) ? 12.5 : 6.9), 0)
-    return Math.min(max, Math.max(min, Math.round(w) + 16))
+    const w = [...(s || '')].reduce((acc, ch) => acc + (/[\u4e00-\u9fa5]/.test(ch) ? 14 : 7.8), 0)
+    return Math.min(max, Math.max(min, Math.round(w) + 20))
   }
   const patchCond = (i: number, patch: Partial<FilterCondition>) => {
     setConds(list => list.map((c, j) => (j === i ? { ...c, ...patch } : c)))
@@ -281,10 +343,10 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     if (!bar || !field) return
     const r = el.getBoundingClientRect()
     const br = bar.getBoundingClientRect()
-    setSug({ i, field, x: Math.max(0, r.left - br.left), y: r.bottom - br.top + 2, w: Math.max(240, Math.round(r.width)) })
+    setSug({ i, field, x: Math.max(0, r.left - br.left), y: r.bottom - br.top + 2, w: Math.max(280, Math.round(r.width)) })
     setSugQ('')
     const cur = String(conds[i]?.value || '')
-    setSugSel(cur ? cur.split(',').map(s => s.trim()).filter(Boolean) : [])
+    setSugSel(cur ? splitFilterList(cur) : [])
     setSugText(cur)
     if (sug?.field === field && sugVals.length) return
     setSugVals([])
@@ -301,26 +363,128 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
   /**
    * 确定：回填值。文本框是权威来源（Navicat 建议值顶部就是这个可编辑的值框），
-   * 勾选只是往文本框里追加/移除；只有「=」这类取值域运算符才按值的个数切到「在列表」（多值，逗号分隔）。
+   * 勾选只是往文本框里追加/移除；「=」按值的个数切到「列表内」，
+   * 列表内 / 列表外下按 DBX 格式回填：每个值前后加单引号（'a', 'b'）。
    */
   const applySug = () => {
     if (!sug) return
     const text = sugText.trim()
-    const vals = text ? text.split(',').map(s => s.trim()).filter(Boolean) : []
+    const vals = text ? splitFilterList(text) : []
     const cur = conds[sug.i]
-    if (cur && (cur.op === '=' || cur.op === 'in')) {
-      patchCond(sug.i, { op: vals.length > 1 ? 'in' : '=', value: text })
+    if (cur && (cur.op === '=' || isListOp(cur.op))) {
+      if (cur.op === '=' && vals.length <= 1) {
+        patchCond(sug.i, { op: '=', value: vals[0] ?? '' })
+      } else {
+        patchCond(sug.i, { op: cur.op === '=' ? 'in' : cur.op, value: formatFilterList(vals) })
+      }
     } else {
       patchCond(sug.i, { value: text })
     }
     setSug(null)
   }
 
-  /** 勾选某个建议值：与顶部文本框保持同步（多值用「, 」拼接，与 Navicat 一致） */
+  /** 勾选某个建议值：与顶部文本框保持同步（列表内 / 列表外下每个值带单引号） */
   const toggleSugVal = (v: string, on: boolean) => {
     const next = on ? [...sugSel, v] : sugSel.filter(x => x !== v)
     setSugSel(next)
-    setSugText(next.join(', '))
+    setSugText(formatSugText(sug ? conds[sug.i]?.op : undefined, next))
+  }
+
+  /** 切换运算符：切到列表内 / 列表外时把已有值整理成带引号格式（'a', 'b'），切走时去掉引号恢复普通文本 */
+  const changeOp = (i: number, op: FilterOp) => {
+    const cur = conds[i]
+    if (!cur) return
+    const patch: Partial<FilterCondition> = { op }
+    const v = String(cur.value ?? '')
+    if (v) {
+      if (!isListOp(cur.op) && isListOp(op)) {
+        const vals = splitFilterList(v)
+        if (vals.length) patch.value = formatFilterList(vals)
+      } else if (isListOp(cur.op) && !isListOp(op)) {
+        const vals = splitFilterList(v)
+        if (vals.length) patch.value = vals.join(', ')
+      }
+    }
+    patchCond(i, patch)
+    if (sug?.i === i) setSugText(String(patch.value ?? v))
+  }
+
+  /**
+   * 值框粘贴（所有需要值的运算符都接管，避免单行 input 把换行折成空格、丢掉多值边界）：
+   *  - 列表内 / 列表外：网格复制的多格 TSV / 多行 / 逗号分隔统一整理成 'v1', 'v2'；
+   *  - = / <>：粘贴多行（复制多个单元格）自动切到 列表内 / 列表外 并按同样格式回填；
+   *  - 其它运算符：多行粘贴折叠成「, 」分隔的单行文本，单行保持原生粘贴。
+   */
+  const onValPaste = (i: number, e: React.ClipboardEvent<HTMLInputElement>) => {
+    const cur = conds[i]
+    if (!cur || !opNeedsValue(cur.op)) return
+    const text = e.clipboardData.getData('text/plain') || e.clipboardData.getData('text')
+    if (!text || !text.trim()) return
+    const multiLine = /[\t\r\n]/.test(text)
+    const vals = parsePastedList(text)
+    if (!vals.length) return
+    if (isListOp(cur.op)) {
+      e.preventDefault()
+      const value = formatFilterList(vals)
+      patchCond(i, { value })
+      if (sug?.i === i) { setSugText(value); setSugSel(vals) }
+      return
+    }
+    if (cur.op === '=' || cur.op === '<>') {
+      if (!multiLine) {
+        // 单行粘贴：只有明显是带引号的多值列表（'a', 'b'）才按列表处理；普通文本（哪怕含逗号）保持原生粘贴
+        const t = text.trim()
+        if (!/^['"]/.test(t) || splitFilterList(t).length <= 1) return
+      }
+      const op: FilterOp = cur.op === '<>' ? 'notIn' : 'in'
+      const value = formatFilterList(vals)
+      e.preventDefault()
+      patchCond(i, { op, value })
+      if (sug?.i === i) { setSugText(value); setSugSel(vals) }
+      return
+    }
+    if (multiLine) {
+      e.preventDefault()
+      const value = vals.join(', ')
+      patchCond(i, { value })
+      if (sug?.i === i) setSugText(value)
+    }
+  }
+
+  /**
+   * 建议值面板顶部值框粘贴：与主值框同一套规则（多值自动加引号），
+   * 并同步勾选下面列表里对应的建议值。
+   */
+  const onSugPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    if (!sug) return
+    const cur = conds[sug.i]
+    if (!cur) return
+    const text = e.clipboardData.getData('text/plain') || e.clipboardData.getData('text')
+    if (!text || !text.trim()) return
+    const multiLine = /[\t\r\n]/.test(text)
+    const vals = parsePastedList(text)
+    if (!vals.length) return
+    if (isListOp(cur.op)) {
+      e.preventDefault()
+      setSugText(formatFilterList(vals))
+      setSugSel(vals)
+      return
+    }
+    if (cur.op === '=' || cur.op === '<>') {
+      if (!multiLine) {
+        const t = text.trim()
+        if (!/^['"]/.test(t) || splitFilterList(t).length <= 1) return
+      }
+      e.preventDefault()
+      setSugText(formatFilterList(vals))
+      setSugSel(vals)
+      return
+    }
+    if (multiLine) {
+      e.preventDefault()
+      setSugText(vals.join(', '))
+      setSugSel(vals)
+    }
   }
 
   /** 点面板其它位置 / Esc 关闭建议值 */
@@ -357,7 +521,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       i,
       x: Math.max(2, Math.round(r.left - br.left)),
       y: Math.round((up ? r.top - br.top - 2 : r.bottom - br.top + 2)),
-      w: Math.max(236, Math.round(Math.min(330, r.width + 52))),
+      w: Math.max(260, Math.round(Math.min(360, r.width + 56))),
       up,
       maxH: Math.max(220, Math.min(420, Math.round(up ? above : below)))
     })
@@ -529,11 +693,11 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const showPlus = (i: number) => isLastOfLevel(conds, i, depths)
 
   /** 运算符在界面上的显示文字（符号直接用，其余走 i18n） */
-  /** 运算符显示名：与 Navicat 中文版一致（在列表 / 不在列表 就是 IN / NOT IN） */
+  /** 运算符显示名：与 DBX 中文版一致（列表内 / 列表外 就是 IN / NOT IN） */
   const opLabel = (op: FilterOp) =>
     op === 'contains' ? t('包含') : op === 'notContains' ? t('不包含')
       : op === 'startsWith' ? t('开头是') : op === 'endsWith' ? t('结尾是')
-        : op === 'in' ? t('在列表') : op === 'notIn' ? t('不在列表')
+        : op === 'in' ? t('列表内') : op === 'notIn' ? t('列表外')
           : op === 'isNull' ? t('为空') : op === 'isNotNull' ? t('不为空') : op
 
   /* —— 表单视图：值编辑（Navicat 表单可直接改值后提交） —— */
@@ -762,26 +926,27 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
               onChange={e => toggleCond(i, e.target.checked)} title={t('启用/停用该准则')} />
             {k === 'cond' ? <>
               <button type="button" className={`flt-field ${fld?.i === i ? 'on' : ''}`} title={c.field || t('选择字段')}
-                style={{ width: fitW(c.field, 34, 190) }}
+                style={{ width: fitW(c.field, 38, 210) }}
                 onClick={e => { const el = e.currentTarget; if (fld?.i === i) { setFld(null); setFldQ(''); setFldSearch(false) } else openFld(i, el) }}>
                 {c.field}
               </button>
               <select className="flt-op" value={c.op} title={opLabel(c.op)}
-                style={{ width: fitW(opLabel(c.op), 26, 88) }}
-                onChange={e => patchCond(i, { op: e.target.value as FilterOp })}>
+                style={{ width: fitW(opLabel(c.op), 30, 98) }}
+                onChange={e => changeOp(i, e.target.value as FilterOp)}>
                 {FILTER_OPS.map(o => <option key={o} value={o}>{opLabel(o)}</option>)}
               </select>
               {opNeedsValue(c.op)
                 ? <input className={`flt-val ${sug?.i === i ? 'open' : ''}`} placeholder="<?>" value={c.value || ''}
-                  style={{ width: fitW(c.value || '<?>', 34, 3000) }}
+                  style={{ width: fitW(c.value || '<?>', 38, 3600) }}
                   onChange={e => patchCond(i, { value: e.target.value })}
+                  onPaste={e => onValPaste(i, e)}
                   onClick={e => { const el = e.currentTarget; if (sug?.i === i) setSug(null); else void openSug(i, c.field, el) }}
                   onKeyDown={e => {
                     if (e.key === 'Enter') { setSug(null); applyConds() }
                     else if (e.key === 'Escape') setSug(null)
                     else if (e.key === 'ArrowDown') { e.preventDefault(); void openSug(i, c.field, e.currentTarget) }
                   }} />
-                : <input className="flt-val" placeholder="" value="" disabled style={{ width: 34 }} />}
+                : <input className="flt-val" placeholder="" value="" disabled style={{ width: 38 }} />}
             </> : <span className={`flt-paren ${k}`}>{k === 'open' ? '(' : ')'}</span>}
             {showJoin(i) && <select className="flt-join" value={c.join || 'and'} onChange={e => patchCond(i, { join: e.target.value as 'and' | 'or' })}>
               <option value="and">and</option>
@@ -814,11 +979,11 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
               onMouseEnter={() => setFldHi(j)}
               onClick={() => pickField(f)}>
               <span className="flt-fpop-name">{f}</span>
-              {f === conds[fld.i]?.field && <Icon name="check" size={11} />}
+              {f === conds[fld.i]?.field && <Icon name="check" size={13} />}
             </div>)}
           </div>
           {fldSearch && <div className="flt-fpop-search">
-            <Icon name="search" size={12} />
+            <Icon name="search" size={14} />
             {/* 键盘统一由浮层容器处理（输入框的按键会冒泡上来），这里不再重复挂 onKeyDown，
                 否则 ↓ 一次会走两格 */}
             <input ref={fldSearchRef} value={fldQ} spellCheck={false} autoComplete="off" autoCorrect="off"
@@ -843,6 +1008,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
             <div className="flt-sug-val">
               <input value={sugText} onChange={e => setSugText(e.target.value)}
                 placeholder="<?>" spellCheck={false} autoComplete="off"
+                onPaste={onSugPaste}
                 onKeyDown={e => { if (e.key === 'Enter') applySug(); else if (e.key === 'Escape') setSug(null) }} />
             </div>
             <div className="flt-sug-title">{t('建议值:')}</div>
@@ -856,7 +1022,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
               </label>)}
             </div>
             <div className="flt-sug-search">
-              <Icon name="search" size={12} />
+              <Icon name="search" size={14} />
               <input value={sugQ} onChange={e => setSugQ(e.target.value)} placeholder={t('搜索')} autoComplete="off" spellCheck={false}
                 onKeyDown={e => { if (e.key === 'Enter') applySug(); else if (e.key === 'Escape') setSug(null) }} />
               {!!sugQ && <button className="flt-sug-x" title={t('清除')} onClick={() => setSugQ('')}>×</button>}
@@ -868,10 +1034,22 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           </div>
         })()}
 
+        {/* SQL 条件预览条（对齐 DBX 筛选面板底部：标签 + WHERE 片段 + 复制按钮，随草稿准则实时更新） */}
+        {!isMongo && <div className="flt-sqlbar">
+          <span className="flt-sql-label">{t('SQL 条件预览')}</span>
+          <code className={`flt-sql-code ${previewSql ? '' : 'empty'}`} title={previewSql || t('尚未生成有效筛选条件')}>
+            {previewSql || t('尚未生成有效筛选条件')}
+          </code>
+          <button className="flt-sql-copy" disabled={!previewSql} title={t('复制 SQL 条件')}
+            onClick={() => { if (previewSql) void copyToClipboard(previewSql, t('已复制到剪贴板')) }}>
+            <Icon name="copy" size={14} />
+          </button>
+        </div>}
+
         <div className="flt-actions">
           <button className="flt-mini" disabled={activeCond <= 0} title={t('上移准则')} onClick={() => moveCond(-1)}>↑</button>
           <button className="flt-mini" disabled={activeCond >= conds.length - 1} title={t('下移准则')} onClick={() => moveCond(1)}>↓</button>
-          <button className="flt-apply" onClick={applyConds}><Icon name="check" size={12} color="var(--green)" />{t('应用')}</button>
+          <button className="flt-apply" onClick={applyConds}><Icon name="check" size={14} color="var(--green)" />{t('应用')}</button>
           <span className="flt-status">{filterDirty ? t('已编辑准则') : applied.length ? t('共 {n} 条准则', { n: applied.length }) : ''}</span>
           <div style={{ flex: 1 }} />
           {isMongo && <button className={`flt-link ${mongoMode ? 'on' : ''}`} onClick={() => setMongoMode(v => !v)}>{t('JSON 筛选')}</button>}
@@ -896,6 +1074,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           view="grid" onView={v => setView(v)} bottomSlot={cellViewer}
           onActiveCell={c => setActive(c)}
           onViewCell={() => setCellPanel(true)}
+          onExport={() => void exportTable()}
           onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => void load()} />}
 
         {data && view === 'tree' && <DocTreeView rows={data.rows} />}

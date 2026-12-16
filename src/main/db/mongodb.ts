@@ -2,7 +2,7 @@
 import { log } from '../services/log'
 import { BaseAdapter, makeResult, sortKeys, isPlainBrowse } from './base'
 import { bi } from '../../shared/i18n'
-import { buildFilterTree, treeToMongo } from '../../shared/filters'
+import { buildFilterTree, treeToMongo, splitFilterList } from '../../shared/filters'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
   ColumnDef, TableDesignPlan, IndexMeta, DbUser, ServerStatusItem, FilterCondition
@@ -255,9 +255,9 @@ export class MongoAdapter extends BaseAdapter {
           case 'endsWith': return { [c.field]: { $regex: escapeRegex(v) + '$', $options: 'i' } }
           case '=': return { [c.field]: v }
           case '<>': return { [c.field]: { $ne: v } }
-          // 多值：值里逗号分隔多个候选（来自建议值多选），生成 $in 条件
-          case 'in': return { [c.field]: { $in: v.split(',').map(x => x.trim()).filter(Boolean) } }
-          case 'notIn': return { [c.field]: { $nin: v.split(',').map(x => x.trim()).filter(Boolean) } }
+          // 多值：逗号/换行分隔，兼容 'a', 'b' 带引号格式（来自建议值多选 / 粘贴），生成 $in 条件
+          case 'in': return { [c.field]: { $in: splitFilterList(v) } }
+          case 'notIn': return { [c.field]: { $nin: splitFilterList(v) } }
           default: return { [c.field]: { [`$${c.op}`]: v } }
         }
       })

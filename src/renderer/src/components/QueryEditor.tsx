@@ -14,14 +14,19 @@ import { sqlEditorExtensions } from '../sqlTheme'
 import { beautifySql } from '../sqlFormat'
 import { explainSqlError } from '../sqlHelp'
 import { buildTableDdl, createTableHoverDom, identifierAt } from '../tableHover'
+import { insertPairHighlight } from '../insertPair'
 import type { QueryResult } from '@shared/types'
-import { DataGrid } from './DataGrid'
+import { adoptResult } from '../resultWire'
+import { DataGrid, type ExportFmt } from './DataGrid'
 import { StatementGrid } from './StatementGrid'
 import { copyToClipboard } from '../utils/clipboard'
 import { setFocusArea } from '../utils/uiFocus'
 
 /** 全库表名索引的一条记录：补全的「表名候选 / 表→库定位」都基于它 */
 type TableIdxEntry = { database: string; name: string; kind: string; comment?: string }
+
+/** INSERT 字段 ↔ 值 联动高亮：模块级单例，扩展数组重建时不丢装饰状态 */
+const insertPairExt = insertPairHighlight()
 
 /**
  * 窗口内查找（Ctrl+F）在编辑框里的高亮。
@@ -116,13 +121,17 @@ const unquoteIdent = (s: string) => s.replace(/^([`"[])|([`"\]])$/g, '').replace
 /** FROM/JOIN 后面这些词是子句关键字，不是别名 */
 const ALIAS_STOP = new Set('WHERE ORDER GROUP HAVING LIMIT OFFSET ON JOIN LEFT RIGHT INNER OUTER FULL CROSS UNION USING SET VALUES FOR LOCK ASC DESC AND OR NOT SELECT'.split(' '))
 
+type TableAliasHit = { db?: string; table: string; alias?: string; aliasSql?: string }
+
 /**
  * 从语句里提取 表名/别名 → 库.表。补全与悬停共用：
  * `FROM health.tb_dept d` 之后敲 `d.` 要能出字段，鼠标停在 `d` 上也要能弹表结构。
  * 带引号的标识符一律当表名，不拿 ALIAS_STOP 过滤 —— `order`、`set` 都是常见表名。
+ * 别名键单独挂一份带 alias / aliasSql 的记录：补全要把别名本身当候选列出来，
+ * 选中后原样写回（带引号的别名不能被拆坏）。
  */
-function tableAliasesIn(text: string): Map<string, { db?: string; table: string }> {
-  const map = new Map<string, { db?: string; table: string }>()
+function tableAliasesIn(text: string): Map<string, TableAliasHit> {
+  const map = new Map<string, TableAliasHit>()
   const id = '(`[^`]*`|"[^"]*"|\\[[^\\]]+\\]|[\\w$-]+)'
   const re = new RegExp(`\\b(?:from|join|update|into)\\s+${id}(?:\\s*\\.\\s*${id})?(?:\\s+(?:as\\s+)?${id})?`, 'gi')
   let m: RegExpExecArray | null
@@ -132,16 +141,18 @@ function tableAliasesIn(text: string): Map<string, { db?: string; table: string 
     const table = second || first
     const quoted = /^[`"[]/.test((second ? m[2] : m[1]) || '')
     if (!table || (!quoted && ALIAS_STOP.has(table.toUpperCase()))) continue
-    const hit = { db: second ? first : undefined, table }
+    const hit: TableAliasHit = { db: second ? first : undefined, table }
     map.set(table.toLowerCase(), hit)
     const alias = m[3] ? unquoteIdent(m[3]) : ''
-    if (alias && alias.toLowerCase() !== table.toLowerCase() && !ALIAS_STOP.has(alias.toUpperCase())) map.set(alias.toLowerCase(), hit)
+    if (alias && alias.toLowerCase() !== table.toLowerCase() && !ALIAS_STOP.has(alias.toUpperCase())) {
+      map.set(alias.toLowerCase(), { ...hit, alias, aliasSql: m[3] })
+    }
   }
   return map
 }
 
 /** 已占用的别名（表名本身不算别名） */
-function usedAliasNames(aliases: Map<string, { db?: string; table: string }>): Set<string> {
+function usedAliasNames(aliases: Map<string, TableAliasHit>): Set<string> {
   const out = new Set<string>()
   for (const [key, hit] of aliases) if (key !== hit.table.toLowerCase()) out.add(key)
   return out
@@ -307,8 +318,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   // 不能等后续 effect 再灌进来（先渲染空编辑器再补内容，会闪一下且丢掉初始焦点）
   const [sqlText, setSqlText] = useState(() =>
     useStore.getState().tabs.find(x => x.id === tabId)?.sql || '')
-  const [result, setResult] = useState<QueryResult | null>(null)
+  const [result, setResult] = useState<QueryResult | null>(() =>
+    useStore.getState().tabs.find(x => x.id === tabId)?.cachedResult || null)
   const [error, setError] = useState<string | null>(null)
+  /** 本次执行是否被用户停止：结果区显示持久「已取消」标记，不随 toast 4 秒消失 */
+  const [cancelled, setCancelled] = useState(false)
   const [running, setRunning] = useState(false)
   /** 多语句执行时每个结果集各占一个页签（Navicat：结果 1 / 结果 2 …） */
   const [resultSets, setResultSets] = useState<ResultSet[]>([])
@@ -747,7 +761,6 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     const KEYWORDS = ('SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE DROP ALTER ADD COLUMN INDEX JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER HAVING LIMIT OFFSET AS AND OR NOT NULL IS IN LIKE BETWEEN DISTINCT COUNT SUM AVG MIN MAX CASE WHEN THEN ELSE END UNION ALL EXISTS USE SHOW DESCRIBE').split(' ')
     /** 内置片段（对齐 DBX 的 snippet）：敲前缀就给出整段模板，回车直接铺开多行 */
     const SNIPPETS = [
-      { body: 'SELECT *\nFROM table\nLIMIT 100;' },
       { body: 'INSERT INTO table (columns)\nVALUES (values);' },
       { body: 'UPDATE table\nSET column = value\nWHERE condition;' },
       { body: 'DELETE FROM table\nWHERE condition;' },
@@ -957,6 +970,18 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       }
       for (const d of dbList) opts.push(mk(d, 'namespace', tPlain('数据库'), tableFirst ? 1 : 0))
       if (!tableFirst) {
+        // 语句里已定义的表别名本身也是候选（DBX：WHERE o▮ → ops / 表别名 · order_pe_service），
+        // 排在字段前面；没敲前缀时不列，否则空位上会多出一排用不上的别名
+        if (typed && !dbOnly) {
+          for (const hit of aliasesIn(stmt).values()) {
+            if (!hit.alias) continue
+            opts.push({
+              label: hit.alias, type: 'text',
+              detail: `${tPlain('表别名')} · ${hit.db ? `${hit.db}.${hit.table}` : hit.table}`,
+              boost: 20, apply: hit.aliasSql ?? hit.alias
+            })
+          }
+        }
         // 语句里已提到的表/别名：把字段也放进来（SELECT / WHERE 里直接敲列名）
         // 同一张表会同时以「表名」和「别名」两个键登记，这里按 库.表 去重，否则字段列两遍
         const seenTables = new Set<string>()
@@ -978,7 +1003,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             c.comment
           ))
         }
-        // DBX 的片段建议（sel → select * from table LIMIT 100;）：只在已经敲了前缀时才给，
+        // DBX 的片段建议（ins → INSERT INTO table (columns) VALUES (values);）：只在已经敲了前缀时才给，
         // 否则 `WHERE ▮` 这种空位会把整段模板排到字段列表最前面，反而挡住要补的字段。
         if (typed) {
           const q = typed.toLowerCase()
@@ -1083,6 +1108,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (u.selectionSet || u.docChanged) setHasSelection(!u.state.selection.main.empty)
     }),
     tableHover,
+    // INSERT 的字段清单与 VALUES 联动：光标在字段上点亮同列所有值，在值上点亮字段
+    insertPairExt,
     autocompletion({
       override: [completion],
       activateOnTyping: settings.autoComplete !== false,
@@ -1282,14 +1309,15 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (!hasPanelRef.current && !localStorage.getItem('gewudb.queryEditorPct')) setEditorPct(40)
     runIdRef.current = runId
     startedAtRef.current = Date.now()
-    setRunning(true); setStopping(false); setError(null); setResult(null); setResultSets([]); setBatches([]); setActiveRs(0); setLastMs(null)
+    setRunning(true); setStopping(false); setError(null); setCancelled(false); setResult(null); setResultSets([]); setBatches([]); setActiveRs(0); setLastMs(null)
     setFailedSql('')
     // 清掉上一次的实时清单：这次的「信息」表从空开始，一条条长出来
     setLiveBatches([]); setLiveStmt(null)
     setEditCtx(null); setEditWhy(''); setPendingSql('')
     setLiveRows(0); setElapsed(0); setMessage(''); setPage(1); setPendingCount(0); setEditDirty(false); setQueuePos(0)
     try {
-      const r = await window.api.query.run(connId, sqlToSend, database || undefined, runId, tabId)
+      // 主进程按列式传输结果（shared/resultWire.ts），这里还原成带惰性 rows 的 QueryResult
+      const r = adoptResult<QueryResult>(await window.api.query.run(connId, sqlToSend, database || undefined, runId, tabId))
       // 期间切了连接 / 又执行了一次：这次的结果已经过时，直接丢掉（Navicat 也不会把旧结果留到新连接）
       if (runIdRef.current !== runId) return
       // 主进程的 info 是中英双语编码串，显示前必须解码
@@ -1299,6 +1327,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           ? t('已停止，显示已取回的 {n} 行', { n: r.rowCount })
           : (r.info ? m(r.info) : (r.affectedRows != null ? t('受影响 {n} 行', { n: r.affectedRows }) : t('{n} 行', { n: r.rowCount })))
       setMessage(info)
+      // 用户停止：结果区保留持久「已取消」标记（不随 toast 消失），已取回的行仍可查看
+      if (r.stopped) setCancelled(true)
       // 多语句某条失败：前序结果仍保留，错误以红条展示；「停止」不算错误
       if (r.error && !r.stopped) {
         setError(m(r.error))
@@ -1314,7 +1344,10 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 只有语句清单、没有结果集时默认停在「信息」页签（Navicat 同款）；
       // 被「停止」的脚本停在信息页签，让用户先看到哪几条没跑
       setActiveRs(r.stopped || !sets.length ? -1 : 0)
-      setResult(sets[0]?.result || null)
+      const nextResult = sets[0]?.result || null
+      setResult(nextResult)
+      // keep-alive：小结果集缓存进 tab，标签被 LRU 卸载后切回仍能看到结果；大结果集不缓存（内存优先）
+      updateTab(tabId, { cachedResult: nextResult && nextResult.rows.length <= 2000 ? nextResult : undefined })
       setPage(1)
       useStore.getState().setStatusInfo({
         sql: text.replace(/\s+/g, ' ').slice(0, 120),
@@ -1331,6 +1364,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 这里不要把「连接被关闭」当成 SQL 报错弹给用户
       if (stoppingRef.current && /connection|closed|lost|socket|aborted|取消/i.test(msg)) {
         setMessage(t('已停止'))
+        setCancelled(true)
         useStore.getState().setStatusInfo({ sql: text.replace(/\s+/g, ' ').slice(0, 120), message: t('已停止'), durationMs: undefined, rowCount: undefined })
         return
       }
@@ -1446,7 +1480,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     }
     setRunning(true); setError(null); setResult(null); setEditCtx(null); setEditWhy(''); setPendingSql('')
     try {
-      const r = await window.api.query.explain(connId, text, database || undefined, tabId)
+      const r = adoptResult<QueryResult>(await window.api.query.explain(connId, text, database || undefined, tabId))
       // 状态栏的 sql 是由下面的 effect 按 lastSqlRef 回写的；这里不改的话
       // 解释完状态栏还挂着上一次「执行」的语句（看着像解释了别的东西）
       lastSqlRef.current = 'EXPLAIN ' + text
@@ -1610,11 +1644,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 只响应当前活动标签的右键菜单，避免别的查询标签跟着导出
       const pane = rootRef.current?.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
-      if (result) void exportResult(result)
+      if (result) void exportResult(result, 'xlsx', editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)
     }
     window.addEventListener('gewudb:export-table', onExport)
     return () => window.removeEventListener('gewudb:export-table', onExport)
-  }, [result])
+  }, [result, conn])
 
   return (
     <div className="query-body" ref={rootRef} onKeyDown={onKeyDown} onMouseDownCapture={() => setFocusArea('other')}>
@@ -1700,6 +1734,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       <div className="result-panel">
         {/* 执行中顶部 2px 不确定进度条：即使查询没有流式进度，用户也能确认「还在跑」 */}
         {running && <div className="q-runbar" aria-hidden><span /></div>}
+        {/* 已取消：持久标记，覆盖状态栏 toast 4 秒消失的空档；已取回的行仍可查看 */}
+        {cancelled && !running && <div className="q-cancelled-strip">
+          <Icon name="stop" size={12} />
+          <span>{t('已取消执行')}{result?.rowCount ? ` · ${t('已取回 {n} 行', { n: result.rowCount })}` : ''}</span>
+          <span className="q-cancelled-note">{t('取消前的执行记录仍保留在查询历史中')}</span>
+        </div>}
         {/* 结果页签：信息 / 结果 1 / 结果 2 …（Navicat 版式；单条 SELECT 不出页签条） */}
         {!singleSelectOnly && (stmtRows.length > 0 || resultSets.length > 1) && <div className="result-bar">
           {stmtRows.length > 0 && <div className={`rb-tab ${activeRs < 0 ? 'active' : ''}`}
@@ -1781,6 +1821,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           {result && !showStmt && <DataGrid columns={result.columns} rows={pagedRows}
             readOnly={!editCtx} ctx={editCtx || undefined} virtual
             tableName={editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result'} durationMs={result.durationMs}
+            onExport={fmt => void exportResult(result, fmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)}
             columnTypeMap={result.columnTypes}
             stageEdits={!!editCtx} onRefresh={refreshResult} rowOffset={pageStart} hideStatus onPendingCount={setPendingCount} singleHeader
             onPendingSql={setPendingSql} onEditingDirty={setEditDirty}
@@ -1804,9 +1845,22 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'cancelPending' } }))}>
                 <Icon name="close" size={14} strokeWidth={3} />
               </button>
+              {/* 导出放在网格自己的底栏（＋ − ✓ ✕ 同排，右端）：多结果集时跟着当前网格走，不会认错 */}
+              <button className="ge-export" disabled={running}
+                title={t('导出当前结果集（Excel / CSV / JSON / INSERT 语句）')}
+                onClick={() => window.dispatchEvent(new CustomEvent('gewudb:export-table'))}>
+                <Icon name="download" size={14} /> {t('导出')}
+              </button>
             </div>}
             onCellPatched={(ri, col, v) => {
-              const patch = (r: QueryResult): QueryResult => ({ ...r, rows: r.rows.map((row, i) => i === pageStart + ri ? { ...row, [col]: v } : row) })
+              // 只改目标那一行：大结果集的 rows 是惰性数组（列式传输），整表 map 会把几万行全部物化一遍
+              const idx = pageStart + ri
+              const patch = (r: QueryResult): QueryResult => {
+                const rows = r.rows as Record<string, any>[]
+                const cur = rows[idx]
+                if (cur !== undefined) rows[idx] = { ...cur, [col]: v }
+                return { ...r, rows }
+              }
               setResult(prev => (prev ? patch(prev) : prev))
               setResultSets(list => list.map((s, i) => (i === activeRs ? { ...s, result: patch(s.result) } : s)))
             }} />}
@@ -1818,17 +1872,30 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   )
 }
 
-async function exportResult(r: QueryResult) {
-  const path = await window.api.file.savePath('query-result.csv', [
+async function exportResult(r: QueryResult, fmt: ExportFmt = 'xlsx', tableName = 'result', dialect?: string) {
+  const stamp = new Date().toISOString().slice(0, 10)
+  // 默认名按表名 + 日期，默认格式 Excel（最常用的去向就是 Excel）
+  const path = await window.api.file.savePath(`${tableName}_${stamp}.${fmt}`, [
+    { name: tPlain('Excel 工作簿'), extensions: ['xlsx'] },
     { name: 'CSV', extensions: ['csv'] },
     { name: 'JSON', extensions: ['json'] },
-    { name: 'Excel', extensions: ['xlsx'] },
     { name: 'INSERT SQL', extensions: ['sql'] },
     { name: 'Markdown', extensions: ['md'] }
   ])
   if (!path) return
   const lower = path.toLowerCase()
-  const format = lower.endsWith('.json') ? 'json' : lower.endsWith('.xlsx') ? 'xlsx' : lower.endsWith('.sql') ? 'sql' : lower.endsWith('.md') ? 'markdown' : 'csv'
-  const res = await window.api.file.writeData(path, r.rows, format as any, 'result')
-  useStore.getState().toast(res.ok ? tPlain('结果已导出') : res.message, res.ok ? 'ok' : 'err')
+  // 用户在对话框里改了扩展名就按扩展名写；没改就按点进来的那个格式
+  const format = lower.endsWith('.json') ? 'json' : lower.endsWith('.xlsx') || lower.endsWith('.xls') ? 'xlsx'
+    : lower.endsWith('.sql') ? 'sql' : lower.endsWith('.md') ? 'markdown' : fmt === 'json' ? 'json' : 'csv'
+  // rows 可能是惰性数组代理：导出走 IPC 前先摊平成普通数组，保证跨 contextBridge 克隆可靠
+  const allRows = Array.isArray(r.rows) ? [...r.rows] : []
+  const res = await window.api.file.writeData(path, allRows, format as any, tableName, dialect)
+  useStore.getState().toast(
+    res.ok
+      ? tPlain('已导出 {n} 行到 {name}', { n: allRows.length.toLocaleString(), name: path.split(/[\\/]/).pop() || '' })
+      : res.message,
+    res.ok ? 'ok' : 'err'
+  )
+  // 结果集被 maxRows 截断过就说清楚，别让用户以为导出了全表
+  if (res.ok && r.truncated) useStore.getState().toast(tPlain('结果集已达到行数上限，导出的是已取回部分（共 {n} 行）', { n: r.rowCount.toLocaleString() }), 'info')
 }

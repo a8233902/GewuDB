@@ -34,6 +34,7 @@ const paths: Record<string, React.ReactNode> = {
   sync: <><path d="M20 7a8 8 0 00-14-2L4 7"/><path d="M4 3v4h4"/><path d="M4 17a8 8 0 0014 2l2-2"/><path d="M20 21v-4h-4"/></>,
   shield: <><path d="M12 2l8 3v6c0 5-3.5 9-8 11-4.5-2-8-6-8-11V5l8-3z"/><path d="M9 12l2 2 4-4"/></>,
   chevron: <path d="M9 6l6 6-6 6"/>,
+  chevronDown: <path d="M6 9l6 6 6-6"/>,
   chevronLeft: <path d="M15 6l-6 6 6 6"/>,
   skipStart: <><path d="M18 5.5v13"/><path d="M15.5 12L7 6.2v11.6L15.5 12z"/></>,
   skipEnd: <><path d="M6 5.5v13"/><path d="M8.5 12L17 6.2v11.6L8.5 12z"/></>,

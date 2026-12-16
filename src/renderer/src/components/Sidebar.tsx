@@ -3,17 +3,18 @@ import { Icon, DbTypeIcon, DbCylIcon, dbLabel } from './Icon'
 import { useStore, metaKey } from '../store/useStore'
 import { useI18n } from '../i18n'
 import { ConnectionDialog } from './ConnectionDialog'
-import { TableDesigner } from './TableDesigner'
+const TableDesigner = React.lazy(() => import('./TableDesigner').then(m => ({ default: m.TableDesigner })))
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { InputDialog } from './InputDialog'
 import { DatabaseEditDialog } from './DatabaseEditDialog'
 import { NewDatabaseDialog } from './NewDatabaseDialog'
 import { DumpProgressDialog } from './DumpProgressDialog'
 import type { JobProgress } from '@shared/types'
+import { adoptResult } from '../resultWire'
 import { getFocusArea, setFocusArea } from '../utils/uiFocus'
 import { TextViewDialog } from './TextViewDialog'
 import { ConnectionExportDialog } from './ConnectionExportDialog'
-import type { DbObject, ConnectionConfig, BackupFile, SavedQuery } from '@shared/types'
+import type { DbObject, ConnectionConfig, BackupFile, SavedQuery, QueryResult } from '@shared/types'
 import type { WizardKind } from './JobWizard'
 import { parseNavicatNcx, parseGewudbExport, serializeConnections } from '../connectionTransfer'
 import { confirmOk } from './ConfirmDialog'
@@ -768,7 +769,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     try {
       const text = await window.api.file.readText(file)
       if (!text || !text.trim()) { toast(t('文件是空的，没有可执行的 SQL'), 'err'); return }
-      const r = await window.api.query.run(connId, text, db || undefined, `sqlfile-${Date.now()}`)
+      const r = adoptResult<QueryResult>(await window.api.query.run(connId, text, db || undefined, `sqlfile-${Date.now()}`))
       const stmts = r.batches?.length || 1
       const affected = (r.batches || []).reduce((n, b: any) => n + (b.affectedRows || 0), 0)
       if (r.error) {
@@ -821,7 +822,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       await runDdl(window.api.object.truncateObject(connId, db, 'collection', table), t('已清空数据'))
       return
     }
-    const r = await window.api.query.run(connId, `DELETE FROM ${qname(connId, db)}.${qname(connId, table)}`, db)
+    const r = adoptResult<QueryResult>(await window.api.query.run(connId, `DELETE FROM ${qname(connId, db)}.${qname(connId, table)}`, db))
     if ((r as any).error) { toast(t('操作失败：{msg}', { msg: m((r as any).error) }), 'err'); return }
     toast(t('已清空数据'), 'ok')
     await refreshDb(connId, db)
@@ -1830,9 +1831,9 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
         onClose={() => setExportPick(null)}
         onConfirm={ids => void doExportConnections(ids)} />}
       {connectionDialog?.open && <ConnectionDialog edit={connectionDialog.cfg} onClose={() => setConnectionDialog(null)} onSaved={() => { setConnectionDialog(null); void refresh() }} />}
-      {designer && <TableDesigner connId={designer.connId} database={designer.db} table={designer.table}
+      {designer && <React.Suspense fallback={null}><TableDesigner connId={designer.connId} database={designer.db} table={designer.table}
         onClose={() => setDesigner(null)}
-        onSaved={() => { void refresh(); void refreshDb(designer.connId, designer.db) }} />}
+        onSaved={() => { void refresh(); void refreshDb(designer.connId, designer.db) }} /></React.Suspense>}
       {textDlg && <TextViewDialog title={textDlg.title} text={textDlg.text}
         onClose={() => setTextDlg(null)}
         openLabel={textDlg.openFile ? t('在查询编辑器中打开') : undefined}

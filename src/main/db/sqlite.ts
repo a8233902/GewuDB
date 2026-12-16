@@ -27,6 +27,11 @@ export class SqliteAdapter extends BaseAdapter {
   private db: Database | null = null
   private filePath = ''
 
+  /** SQLite 只有主库，表名不能带库前缀（与 page 里的 FROM 写法一致，建议值查询也走这里） */
+  protected tableRef(_database: string, table: string): string {
+    return q(table)
+  }
+
   async connect(): Promise<void> {
     this.filePath = (this.cfg.database || '').trim()
     if (!this.filePath) throw new Error(bi('请在「数据库」中填写 SQLite 文件路径（.db / .sqlite）', 'Set the SQLite file path (.db / .sqlite) in the Database field'))

@@ -1,4 +1,5 @@
-﻿import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol } from 'electron'
+﻿import os from 'node:os'
+import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol } from 'electron'
 import { log, logFile } from './services/log'
 import { join, extname, resolve as resolvePath, relative, isAbsolute, sep } from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -26,6 +27,14 @@ import type {
   IndexMeta, ForeignKeyMeta, SyncOptions, TransferProfile, TablePref, BackupOptions, RestoreStartOptions
 } from '../shared/types'
 import { bi, tr } from '../shared/i18n'
+import { packResult } from '../shared/resultWire'
+import { checkUpdate } from './services/updater'
+
+/**
+ * IPC 出口的列式打包：QueryResult 过 IPC 前把 rows 拍平成列数组（见 shared/resultWire.ts），
+ * 渲染层用 adoptResult 还原成带惰性 rows 的 QueryResult。返回非结果对象时原样透传。
+ */
+const packOut = (fn: (...a: any[]) => Promise<any>) => async (...a: any[]): Promise<any> => packResult(await fn(...a))
 
 /**
  * 渲染层用自定义协议加载：`gewudb://app/index.html`。
@@ -46,6 +55,22 @@ protocol.registerSchemesAsPrivileged([{
   scheme: RENDERER_SCHEME,
   privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
 }])
+
+/**
+ * 关掉 Chromium 的 Win11 Fluent 滚动条（含覆盖式）。
+ *
+ * 症状：结果网格、对象树、弹窗里所有滚动区域都看不到常驻滚动条 ——
+ * 内容明明超出了一屏（`.grid-scroll` 的 scrollHeight 26034 / clientHeight 480），
+ * 但 `offsetWidth - clientWidth === 0`，即滚动条根本不占位。
+ * 原因：Win11 自带「自动隐藏滚动条」，Chromium 124 在 GPU 合成下走
+ * FluentOverlayScrollbar：滚动条变成悬停才浮出来的一条，而且**忽略 ::-webkit-scrollbar**
+ * （styles.css 里那套 10px 主题滚动条因此从来没生效过）。
+ * 关掉这三个特性后回落到经典滚动条，CSS 才生效、滚动条常驻。
+ *
+ * 只需在浏览器进程设：Chromium 构建子进程命令行时会把 FeatureList 里禁用的特性
+ * 一并转发给渲染进程（实测渲染进程拿到的就是排好序的合集，含 Electron 自己的三项）。
+ */
+app.commandLine.appendSwitch('disable-features', 'FluentScrollbar,FluentOverlayScrollbar,OverlayScrollbar')
 
 const adapters = new Map<string, BaseAdapter>()
 const tunnels = new Map<string, Tunnel | HttpTunnel>()
@@ -162,19 +187,54 @@ function userError(msg: string): Error & { userFacing?: boolean } {
   return e
 }
 
+/**
+ * IPC 参数结构校验（P2-1）：渲染层传错结构时（如 alterTable 用 changes 而非
+ * {add,drop,modify}）底层会抛 `plan.drop is not iterable` 这类原始 JS 错误，
+ * 直接弹给用户既看不懂又像程序崩溃。这里在统一入口把 TypeError 包装成中文提示。
+ * 只拦 TypeError（结构不对的典型症状）；数据库返回的 Error 原样保留。
+ */
+function guardArgTypeError(channel: string, err: any): any {
+  if (!(err instanceof TypeError)) return err
+  log.warn(`ipc:${channel}`, `参数结构错误: ${err.message}`)
+  return userError(bi(`传给程序的参数结构不正确（${err.message}），请检查后重试`, `Invalid argument structure (${err.message}). Check and retry`))
+}
+
+/** 会改变对象结构的 channel：成功后广播 tree:invalidated 让渲染层刷新侧栏（P2-2） */
+const DDL_CHANNEL = /^(object:(createDatabase|dropDatabase|alterDatabase|createObject|dropObject|renameObject|truncateObject|createTable|alterTable|createIndex|dropIndex|addForeignKey|dropForeignKey|addCheck|dropCheck)|query:run)$/
+/** 单纯读操作/失败不算结构变更：只在这些返回 ok 时刷新，避免误刷 */
+function notifyTreeInvalidated(e: Electron.IpcMainInvokeEvent, channel: string, result: any): void {
+  if (!DDL_CHANNEL.test(channel)) return
+  if (result && typeof result === 'object' && 'ok' in result && result.ok === false) return
+  // query:run 只有真正跑了 DDL 语句才刷新，避免每次 SELECT 都重读整棵树
+  if (channel === 'query:run') {
+    const stmts: string[] = (result?.batches || []).map((b: any) => b?.sql || '')
+    if (!stmts.some(s => /^\s*(create|alter|drop|truncate|rename)\b/i.test(s))) return
+  }
+  try { if (!e.sender.isDestroyed()) e.sender.send('tree:invalidated') } catch (e) { log.warn('index', e) }
+}
+
 function handle(channel: string, listener: (e: Electron.IpcMainInvokeEvent, ...args: any[]) => any): void {
   ipcMain.handle(channel, async (e, ...args) => {
     requireOwn(e)
     try {
-      return await listener(e, ...args)
+      const result = await listener(e, ...args)
+      notifyTreeInvalidated(e, channel, result)
+      return result
     } catch (err: any) {
       // 统一记录：handler 抛错写入日志，避免界面闪一下就无从排查
       // 用户级错误（SQL 写错这类）只记一行，避免正常使用时日志被堆栈刷满
-      if (err?.userFacing) log.warn(`ipc:${channel}`, tr('zh', err.message))
+      const wrapped = guardArgTypeError(channel, err)
+      if (wrapped?.userFacing) log.warn(`ipc:${channel}`, tr('zh', wrapped.message))
       else log.error(`ipc:${channel}`, err)
-      throw err
+      throw wrapped
     }
   })
+}
+
+/** 校验值是否为非空数组，不是则返回 userError（用于 IPC 入口的结构化参数） */
+function requireArray(value: any, label: string): any[] {
+  if (!Array.isArray(value)) throw userError(bi(`参数「${label}」必须是数组`, `Argument "${label}" must be an array`))
+  return value
 }
 
 /** 作业写文件同样只允许「用户选过的路径」或「应用数据目录」 */
@@ -485,6 +545,11 @@ function registerIpc(): void {
   })
   handle('object:alterTable', async (_e, id: string, database: string, table: string, plan: TableDesignPlan) => {
     try {
+      if (!plan || typeof plan !== 'object' || !('add' in plan || 'drop' in plan || 'modify' in plan))
+        throw userError(bi('表结构变更计划无效：应为包含 add/drop/modify 的对象', 'Invalid table design plan: expected an object with add/drop/modify'))
+      requireArray((plan as any).add ?? [], 'add')
+      requireArray((plan as any).drop ?? [], 'drop')
+      requireArray((plan as any).modify ?? [], 'modify')
       const a = await ensureConnected(id)
       const sql = await a.alterTable(database, table, plan)
       return { ok: true, message: sql.length ? bi(`已执行 ${sql.length} 条结构变更`, `${sql.length} structure change(s) applied`) : bi('表结构无变化', 'No structure changes'), sql }
@@ -514,7 +579,7 @@ function registerIpc(): void {
     if (!cfg) return []
     const a = await ensureConnected(id)
     const meta = await a.tableMeta(database, table)
-    return recommendAll(meta.columns, cfg.type, meta.primaryKeys)
+    return recommendAll(meta.columns, cfg.type, meta.primaryKeys, meta.foreignKeys)
   })
   handle('generator:preview', async (_e, id: string, database: string, table: string, configs: GeneratorConfig[], rows: number) => {
     const a = await ensureConnected(id)
@@ -526,7 +591,7 @@ function registerIpc(): void {
   })
 
   // ---------- 查询 ----------
-  handle('query:run', async (e, id: string, sql: string, database?: string, runId?: string, tabId?: string) => {
+  handle('query:run', packOut(async (e, id: string, sql: string, database?: string, runId?: string, tabId?: string, continueOnError?: boolean) => {
     requireOwn(e)
     const cfg = store.listConnections().find(c => c.id === id)
     const started = Date.now()
@@ -622,6 +687,9 @@ function registerIpc(): void {
       let affected = 0
       /** 已真正执行的条数（成功 + 失败），用于「已执行 M/N 条语句」 */
       let executed = 0
+      /** 遇错继续模式下累计失败条数与首条错误，用于结束摘要（失败语句不会被补成 skipped） */
+      let failedCount = 0
+      let firstError = ''
       const aborted = () => !!runId && cancelledRuns.has(runId)
       /** 停止后剩下的语句补一行「未执行」，用户才知道脚本没跑完 */
       const markSkipped = (from: number) => {
@@ -639,17 +707,20 @@ function registerIpc(): void {
         sendStmt({ index, total: statements.length, batch: batches[index] })
       }
       /** 汇总成一次执行结果：耗时/受影响行数按整段累计，不再被最后一个结果集覆盖 */
-      const sumUp = (opts: { stopped?: boolean; error?: string }): QueryResult => {
+      const sumUp = (opts: { stopped?: boolean; error?: string; failed?: number }): QueryResult => {
         const base: QueryResult = last
           ? { ...last }
           : { columns: [], rows: [], rowCount: 0, affectedRows: 0, durationMs: 0, truncated: false }
         const done = batches.filter(b => b.status !== 'skipped').length
         const dur = Date.now() - started
+        const skipped = opts.failed ?? batches.filter(b => b.status === 'skipped').length
         const info = opts.stopped
           ? bi(`已停止：已执行 ${done}/${statements.length} 条语句`, `Stopped: ${done}/${statements.length} statement(s) executed`)
-          : done < statements.length
-            ? bi(`已执行 ${done}/${statements.length} 条语句`, `${done}/${statements.length} statement(s) executed`)
-            : bi(`已执行 ${done} 条语句`, `${done} statement(s) executed`)
+          : skipped > 0
+            ? bi(`已执行 ${done}/${statements.length} 条语句，跳过 ${skipped} 条`, `${done}/${statements.length} statement(s) executed, ${skipped} skipped`)
+            : done < statements.length
+              ? bi(`已执行 ${done}/${statements.length} 条语句`, `${done}/${statements.length} statement(s) executed`)
+              : bi(`已执行 ${done} 条语句`, `${done} statement(s) executed`)
         return {
           ...base,
           affectedRows: affected,
@@ -705,16 +776,25 @@ function registerIpc(): void {
             return stopped
           }
           pushBatch({ sql: st, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - t0, error: msg })
-          // 前 N-1 条已经提交：不再丢弃已完成的结果，保留「部分成功」并把错误随结果返回
-          // 剩下的语句也补成「未执行」行，用户一眼能看出脚本停在第几条、后面还有几条没跑
+          // 「遇错继续」：记下这条失败，不中断循环，也不把后面的语句补成 skipped
+          if (continueOnError) {
+            failedCount++
+            if (!firstError) firstError = bi(`第 ${i + 1} 条语句执行失败：${msg}`, `Statement #${i + 1} failed: ${msg}`)
+            continue
+          }
+          // 默认遇错即停：前 N-1 条已经提交，保留「部分成功」并把错误随结果返回；
+          // 剩下的语句补成「未执行」行，用户一眼能看出脚本停在第几条、后面还有几条没跑
           markSkipped(i + 1)
           const partial = sumUp({ error: bi(`第 ${i + 1} 条语句执行失败：${msg}`, `Statement #${i + 1} failed: ${msg}`) })
           writeHistory(false, partial.rowCount, partial.durationMs, partial.error, partial.affectedRows)
           return partial
         }
       }
-      const result = sumUp({})
-      writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
+      // 遇错继续模式：有失败就汇总成一条红条（信息表里仍有逐条错误），但结果/后续语句照常返回
+      const result = sumUp(failedCount
+        ? { failed: failedCount, error: bi(`${firstError}；共 ${failedCount} 条失败已跳过`, `${firstError}; ${failedCount} statement(s) failed and skipped`) }
+        : {})
+      writeHistory(failedCount === 0, result.rowCount, result.durationMs, result.error, result.affectedRows)
       return result
     } catch (err: any) {
       let msg = err?.message || String(err)
@@ -747,7 +827,7 @@ function registerIpc(): void {
       if (left > 0) sessionInflight.set(scope, left)
       else sessionInflight.delete(scope)
     }
-  })
+  }))
   // 只取消 runId 对应的那一次查询（同连接多标签不再互相打断）
   handle('query:cancel', async (e, id: string, runId?: string, tabId?: string) => {
     requireOwn(e)
@@ -800,7 +880,7 @@ function registerIpc(): void {
   handle('queries:openFolder', (e, id: string, db: string) => { requireOwn(e); return store.openQueryFolder(id, db) })
 
   // ---------- 数据编辑 ----------
-  handle('data:page', async (_e, id: string, opts: DataQueryOptions) => (await ensureConnected(id)).page(opts))
+  handle('data:page', async (_e, id: string, opts: DataQueryOptions) => packResult(await (await ensureConnected(id)).page(opts)))
   handle('data:insert', async (_e, id: string, db: string, table: string, row: any) => (await ensureConnected(id)).insert(db, table, row))
   handle('data:update', async (_e, id: string, db: string, table: string, key: any, row: any) => (await ensureConnected(id)).update(db, table, key, row))
   handle('data:remove', async (_e, id: string, db: string, table: string, key: any) => (await ensureConnected(id)).remove(db, table, key))
@@ -1072,7 +1152,7 @@ function registerIpc(): void {
   })
   handle('query:explain', async (_e, id: string, sqlText: string, database?: string, tabId?: string) => {
     const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
-    return a.explain(sqlText, database)
+    return packResult(await a.explain(sqlText, database))
   })
 
   // ---------- 数据生成配置 / 同步预览 ----------
@@ -1128,10 +1208,10 @@ function registerIpc(): void {
     })
     return r.canceled || !r.filePaths.length ? null : grantPath(r.filePaths[0])
   })
-  handle('file:writeData', async (e, filePath: string, rows: any[], format: ExportFormat, tableName?: string) => {
+  handle('file:writeData', async (e, filePath: string, rows: any[], format: ExportFormat, tableName?: string, dialect?: string) => {
     requireOwn(e)
     try {
-      writeRowsToFile(safePath(filePath), rows || [], format, tableName || 'result')
+      writeRowsToFile(safePath(filePath), rows || [], format, tableName || 'result', dialect)
       return { ok: true, message: bi(`已写入 ${(rows || []).length} 行到 ${filePath}`, `${(rows || []).length} row(s) written to ${filePath}`) }
     } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
   })
@@ -1142,12 +1222,33 @@ function registerIpc(): void {
     requireOwn(e)
     // 白名单校验并 clamp 数值，避免篡改设置导致 OOM / 配置污染
     const clean: AppSettings = { ...s }
-    if (clean.maxRows != null) clean.maxRows = Math.min(100000, Math.max(0, Math.floor(Number(clean.maxRows) || 5000)))
+    // 0 = 不限制（设置里「不限制（谨慎）」），上限与选项面板的 500,000 对齐；
+    // 之前用 `Number(n) || 5000` 会把 0 当成非法值悄悄改回 5000，选「不限制」实际不生效
+    if (clean.maxRows != null) {
+      const n = Math.floor(Number(clean.maxRows))
+      clean.maxRows = Number.isFinite(n) && n >= 0 ? Math.min(500000, n) : 5000
+    }
     if (clean.pageSize != null) clean.pageSize = Math.min(10000, Math.max(1, Math.floor(Number(clean.pageSize) || 100)))
     store.saveSettings(clean)
     applySettingsToAdapters(store.settings())
   })
   handle('app:version', () => app.getVersion())
+  /** 检查更新：请求用户提供的外部接口（设置里的 updateUrl），比对版本 */
+  handle('app:checkUpdate', async (_e, url?: string) => {
+    const s = store.settings()
+    return checkUpdate(url ?? s.updateUrl, app.getVersion(), s.ignoredUpdateVersion)
+  })
+  /** 关于我们：版本 + 运行环境信息 */
+  handle('app:systemInfo', () => ({
+    version: app.getVersion(),
+    electron: process.versions.electron || '',
+    node: process.versions.node || '',
+    chrome: process.versions.chrome || '',
+    platform: process.platform,
+    arch: process.arch,
+    os: `${os.type()} ${os.release()}`,
+    dataDir: dataDir()
+  }))
   // 只放行 http/https，防止 file:// / cmd: 等协议拉起本地程序
   handle('app:openExternal', async (e, url: string) => {
     requireOwn(e)

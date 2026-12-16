@@ -472,7 +472,11 @@ export class MysqlAdapter extends BaseAdapter {
           resolve(first)
           return
         }
-        const res = makeResult(rows, t0, { maxRows: Number.MAX_SAFE_INTEGER, columnTypes: fieldTypes })
+        // 单结果集时 flushSet() 已经 makeResult 过一次：直接复用，避免对同一个
+        // N 万行数组做第二次 sanitizeRows + columnsOf（大结果集曾因此翻倍耗时）。
+        const res = sets.length === 1
+          ? sets[0].result
+          : makeResult(rows, t0, { maxRows: Number.MAX_SAFE_INTEGER, columnTypes: fieldTypes })
         // SELECT 命中 0 行时 mysql2 不发 result 事件，makeResult 从行里推不出列名，
         // 结果只剩 id/# 两列，用户看不到表结构也无法追加记录；这里把 fields 事件里的列名补回去
         if (!res.columns.length && columns.length) { res.columns = columns; res.columnTypes = fieldTypes }

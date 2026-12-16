@@ -1,6 +1,6 @@
 ﻿import { create } from 'zustand'
 import { tr, normLang } from '@shared/i18n'
-import type { ConnectionConfig, DbObject, TableMeta, AppSettings } from '@shared/types'
+import type { ConnectionConfig, DbObject, TableMeta, AppSettings, QueryResult } from '@shared/types'
 
 export type Tab = {
   id: string
@@ -20,6 +20,8 @@ export type Tab = {
   queryId?: string
   /** 上次保存进库的 SQL 正文：与当前 sql 不同即「有未保存修改」，标签名前加 * */
   savedSql?: string
+  /** LRU keep-alive 卸载前的查询结果快照（仅小结果集缓存，避免大结果集内存翻倍） */
+  cachedResult?: QueryResult
 }
 
 type StatusInfo = {
@@ -87,7 +89,13 @@ type State = {
   requestInsert: (text: string, tabId?: string) => void
   clearPendingInsert: () => void
   /** toast 的文本落点：只显示在底部状态栏，不做右下角浮层 */
-  notice: { text: string; kind: 'ok' | 'err' | 'info'; id: number } | null
+  notice: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } | null
+  /** 消息历史：状态栏提示 4 秒消失，这里保留最近 50 条供回看（含取消/失败等提示） */
+  noticeHistory: Array<{ text: string; kind: 'ok' | 'err' | 'info'; at: number }>
+  /** 复制成功浮层（对齐 DBX 的「已添加到剪贴板」勾选卡片）：与状态栏 notice 并存，自动淡出 */
+  copyToast: { id: number; text: string } | null
+  flashCopyToast: (text: string) => void
+  clearNoticeHistory: () => void
   // actions
   setConnections: (c: ConnectionConfig[]) => void
   setConnectedIds: (ids: string[]) => void
@@ -147,7 +155,7 @@ export const useStore = create<State>((set) => ({
     // Navicat「选项 → 编辑器」默认值
     editorLineNumbers: true, editorBracketMatch: true,
     editorSyntaxHighlight: true, editorSyntaxMaxMB: 10, editorWordWrap: true, editorTabSize: 2,
-    editorFontFamily: '"Consolas"', editorFontSize: 10
+    editorFontFamily: '"Consolas"', editorFontSize: 13
   },
   statusInfo: {},
   pendingInsert: null,
@@ -163,6 +171,14 @@ export const useStore = create<State>((set) => ({
   treeRefreshToken: 0,
   connectionDialog: null,
   notice: null,
+  noticeHistory: [],
+  copyToast: null,
+  flashCopyToast: (text) => {
+    const id = Date.now() + Math.random()
+    set({ copyToast: { id, text } })
+    // 与 CSS 动画 copy-toast-life 的时长一致：动画结束即卸载节点，下一次复制重新触发
+    setTimeout(() => set(s => (s.copyToast?.id === id ? { copyToast: null } : {})), 1900)
+  },
   setConnections: connections => set({ connections }),
   setConnectedIds: connectedIds => set({ connectedIds }),
   toggleExpanded: k => set(s => {
@@ -283,9 +299,17 @@ export const useStore = create<State>((set) => ({
     const id = Date.now() + Math.random()
     // 统一解码主进程 DBI18N 双语标记：调用方有的已用 m() 解过（幂等），
     // 有的直接传原始 message（如连接失败 / 备份失败），在这里兜底，避免英文或标记外泄。
-    set(s => ({ notice: { text: tr(normLang(s.settings.language), text), kind, id } }))
+    let entry: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } = { text, kind, id, at: Date.now() }
+    set(s => {
+      entry = { ...entry, text: tr(normLang(s.settings.language), text) }
+      return {
+        notice: entry,
+        noticeHistory: [...s.noticeHistory, { text: entry.text, kind, at: entry.at }].slice(-50)
+      }
+    })
     setTimeout(() => set(s => (s.notice?.id === id ? { notice: null } : {})), 4000)
-  }
+  },
+  clearNoticeHistory: () => set({ noticeHistory: [] }),
 }))
 
 export const metaKey = (connId: string, db: string) => `${connId}::${db}`

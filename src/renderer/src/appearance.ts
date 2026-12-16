@@ -25,9 +25,13 @@ export function effectiveTheme(s: AppSettings): 'dark' | 'light' {
 /** 界面字体：空串表示系统默认（样式表里定义的 --sans） */
 const DEFAULT_SANS = `'Inter', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif`
 
-/** Navicat「选项 → 编辑器」的默认字体与六色（深色） */
+/**
+ * SQL 编辑器默认字体与六色（深色）。
+ * 字号从 Navicat 的 10px 上调到 13px：10px 在 1080p/2K 屏下过小，
+ * 是本工具「文字看不清」的首要来源；用户仍可在选项里调回 10。
+ */
 export const NAVICAT_EDITOR_FONT = '"Consolas"'
-export const NAVICAT_EDITOR_FONT_SIZE = 10
+export const NAVICAT_EDITOR_FONT_SIZE = 13
 export const NAVICAT_EDITOR_COLORS: NonNullable<AppSettings['editorColors']> = {
   normal: '#f0f0f0', keyword: '#79c4f0', string: '#ff6a88',
   number: '#aaff6a', comment: '#707070', background: '#282828'

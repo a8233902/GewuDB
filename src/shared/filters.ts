@@ -134,6 +134,64 @@ export interface WhereSqlOptions {
 /** 允许的筛选运算符白名单（op 来自 IPC，必须校验，防止 SQL 注入） */
 const OPS = new Set(['=', '<>', '>', '>=', '<', '<=', 'contains', 'notContains', 'startsWith', 'endsWith', 'in', 'notIn', 'isNull', 'isNotNull'])
 
+/**
+ * 多值筛选（IN / NOT IN，界面上的「列表内 / 列表外」）的值解析。
+ * 对齐 DBX 的列表内格式：逗号 / 换行分隔，值可用单引号或双引号包裹，
+ * 引号内支持 `''` 转义，引号内的逗号不拆（如 'north,east'）。
+ * 未加引号的普通文本按原样返回（O'Brien 不会被当成引号）。
+ */
+export function splitFilterList(raw: string): string[] {
+  const source = String(raw ?? '')
+  const tokens: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (quote) {
+      current += ch
+      if (ch === quote) {
+        if (next === quote) { current += next; i++ }
+        else quote = null
+      }
+      continue
+    }
+    if ((ch === "'" || ch === '"') && current.trim().length === 0) {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === ',' || ch === '\n' || ch === '\r') {
+      tokens.push(current)
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  tokens.push(current)
+  const out: string[] = []
+  for (const token of tokens) {
+    const text = token.trim()
+    if (!text) continue
+    const first = text[0]
+    const last = text[text.length - 1]
+    if (text.length >= 2 && ((first === "'" && last === "'") || (first === '"' && last === '"'))) {
+      out.push(text.slice(1, -1).replaceAll(first + first, first))
+    } else {
+      out.push(text)
+    }
+  }
+  return out
+}
+
+/** 多值筛选值的展示格式：每个值前后加单引号，内部单引号双写（'a', 'b'） */
+export function formatFilterList(values: string[]): string {
+  return values
+    .filter(v => v !== '')
+    .map(v => `'${String(v).replaceAll("'", "''")}'`)
+    .join(', ')
+}
+
 export function condToSql(c: FilterCondition, o: WhereSqlOptions): string {
   const rawOp = String(c.op || '=')
   if (!OPS.has(rawOp)) return '' // 非法运算符整行丢弃
@@ -144,9 +202,9 @@ export function condToSql(c: FilterCondition, o: WhereSqlOptions): string {
   if (op === 'isNull') return `${col} IS NULL`
   if (op === 'isNotNull') return `${col} IS NOT NULL`
   if (v === '') return ''
-  // 在列表 / 不在列表（Navicat 的多值运算符）：值里用逗号分隔多个候选，生成 col IN (a, b, c)
+  // 列表内 / 列表外（多值运算符）：逗号或换行分隔，兼容 'a', 'b' 的带引号格式，生成 col IN (a, b, c)
   if (op === 'in' || op === 'notIn') {
-    const items = String(v).split(',').map(x => x.trim()).filter(Boolean)
+    const items = splitFilterList(String(v))
     if (!items.length) return ''
     return `${col} ${op === 'notIn' ? 'NOT IN' : 'IN'} (${items.map(o.value).join(', ')})`
   }

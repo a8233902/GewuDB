@@ -1,6 +1,7 @@
 import { log } from './log'
-import type { ColumnMeta, GeneratorConfig, GeneratorType } from '../../shared/types'
+import type { ColumnMeta, ForeignKeyMeta, GeneratorConfig, GeneratorType } from '../../shared/types'
 import type { BaseAdapter } from '../db/base'
+import { bi } from '../../shared/i18n'
 
 /**
  * 数据生成器引擎 —— 对应 Navicat「数据生成」的核心子集。
@@ -118,9 +119,23 @@ export function recommendConfig(col: ColumnMeta, dialect: string, autoIncrementC
   return base('text', { length: Math.min(Number((type.match(/\((\d+)/) || [])[1] || 20), 200) || 20 })
 }
 
-export function recommendAll(columns: ColumnMeta[], dialect: string, primaryKeys: string[]): GeneratorConfig[] {
+export function recommendAll(columns: ColumnMeta[], dialect: string, primaryKeys: string[], foreignKeys: ForeignKeyMeta[] = []): GeneratorConfig[] {
   const autoCols = new Set(primaryKeys.filter(pk => columns.find(c => c.name === pk && /int|bigint|long/i.test(c.type)) ? pk : ''))
-  return columns.map(c => recommendConfig(c, dialect, autoCols.has(c.name)))
+  // 外键列必须引用被引用表的真实值，不能按列名猜随机内容（否则违反外键约束，生成直接失败）
+  const fkByColumn = new Map<string, ForeignKeyMeta>()
+  for (const fk of foreignKeys) {
+    fk.columns.forEach((col, i) => fkByColumn.set(col, { ...fk, refColumns: [fk.refColumns[i] || fk.refColumns[0]] }))
+  }
+  return columns.map(c => {
+    const fk = fkByColumn.get(c.name)
+    if (fk && fk.refTable && fk.refColumns[0]) {
+      return {
+        column: c.name, type: 'foreignKey' as GeneratorType,
+        refTable: fk.refTable, refColumn: fk.refColumns[0]
+      } satisfies GeneratorConfig
+    }
+    return recommendConfig(c, dialect, autoCols.has(c.name))
+  })
 }
 
 // ————————————————— 取值 —————————————————
@@ -302,6 +317,11 @@ export async function loadForeignRefs(adapter: BaseAdapter, database: string, co
       ctx.refs.set(key, values)
     } catch (e) { log.warn('generators', e);
       ctx.refs.set(key, [])
+    }
+    // 引用表读不到数据：外键列会全生成 NULL，NOT NULL 时整批插入失败且报错是英文原文。
+    // 这里给出明确的中文原因，用户才知道是「引用表为空/读不到」而不是生成器坏了。
+    if (!ctx.refs.get(key)?.length) {
+      log.warn('generators', bi(`外键引用 ${key} 没有可用值，生成的该列将为 NULL`, `Foreign key reference ${key} has no usable values; generated column will be NULL`))
     }
   }
 }

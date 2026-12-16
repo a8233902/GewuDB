@@ -855,6 +855,45 @@ export interface AppSettings {
   }
   /** 快捷键覆盖项：命令 id → 组合键（空串 = 取消绑定；未列出的走默认值） */
   shortcuts?: Record<string, string>
+  // —— 检查更新（接口地址由用户提供，主进程只做请求与版本比对） ——
+  /** 更新检查接口 URL（空 = 未配置，按钮只提示未配置）；仅允许 http/https */
+  updateUrl?: string
+  /** 已忽略的版本号：该版本不再提示有更新 */
+  ignoredUpdateVersion?: string
+  /** 启动时自动静默检查更新（默认关闭，避免外网请求打扰） */
+  autoCheckUpdate?: boolean
+}
+
+/** 检查更新的结果：主进程请求用户提供的接口后比对版本得出 */
+export interface UpdateCheckResult {
+  /** 当前应用版本 */
+  current: string
+  /** 接口返回的最新版本（解析失败时为空） */
+  latest: string
+  /** 是否有新版本（latest > current，且未被忽略） */
+  available: boolean
+  /** 更新说明 / 发布说明（接口 notes 字段） */
+  notes?: string
+  /** 下载页 URL（接口 url 字段），未提供时回退到 updateUrl 所在站点 */
+  downloadUrl?: string
+  /** 发布日期（接口 publishedAt 字段，原样透传） */
+  publishedAt?: string
+  /** 是否已配置接口地址 */
+  configured: boolean
+  /** 检查失败时的用户可读错误（成功为空） */
+  error?: string
+}
+
+/** 「关于我们」页需要的环境信息 */
+export interface SystemInfo {
+  version: string
+  electron: string
+  node: string
+  chrome: string
+  platform: string
+  arch: string
+  os: string
+  dataDir: string
 }
 
 /** IPC API —— 暴露给渲染进程 */
@@ -925,7 +964,8 @@ export interface IpcApi {
   // 查询
   query: {
     /** tabId 作为会话标识：同一连接的每个查询标签用独立物理会话，事务/临时表互不干扰 */
-    run(connId: string, sql: string, database?: string, runId?: string, tabId?: string): Promise<QueryResult>
+    /** continueOnError: 多语句脚本遇错时继续执行后续语句（默认遇错即停） */
+    run(connId: string, sql: string, database?: string, runId?: string, tabId?: string, continueOnError?: boolean): Promise<QueryResult>
     cancel(connId: string, runId?: string, tabId?: string): Promise<void>
     history(limit?: number): Promise<HistoryEntry[]>
     clearHistory(): Promise<void>
@@ -1026,8 +1066,8 @@ export interface IpcApi {
   file: {
     savePath(defaultName: string, filters?: Array<{ name: string; extensions: string[] }>): Promise<string | null>
     openPath(filters?: Array<{ name: string; extensions: string[] }>): Promise<string | null>
-    /** 把结果集写入文件（由主进程写盘，避免渲染层无 fs 权限） */
-    writeData(path: string, rows: Array<Record<string, any>>, format: 'csv' | 'json' | 'xlsx' | 'sql' | 'markdown', tableName?: string): Promise<{ ok: boolean; message: string }>
+    /** 把结果集写入文件（由主进程写盘，避免渲染层无 fs 权限）。dialect 决定 INSERT 脚本的标识符引号 */
+    writeData(path: string, rows: Array<Record<string, any>>, format: 'csv' | 'json' | 'xlsx' | 'sql' | 'markdown', tableName?: string, dialect?: string): Promise<{ ok: boolean; message: string }>
     /** 直接写出文本文件（SVG / Mermaid / 脚本等） */
     writeText(path: string, content: string): Promise<{ ok: boolean; message: string }>
     /** 读取文本文件（连接导入：.ncx / .json），自动按 BOM 识别 UTF-16 */
@@ -1090,6 +1130,10 @@ mapping: {
     settings(): Promise<AppSettings>
     saveSettings(s: AppSettings): Promise<void>
     version(): Promise<string>
+    /** 请求更新接口并比对版本（url 省略时用设置里的 updateUrl） */
+    checkUpdate(url?: string): Promise<UpdateCheckResult>
+    /** 应用与运行环境信息（关于我们页） */
+    systemInfo(): Promise<SystemInfo>
     openExternal(url: string): Promise<void>
     dataDir(): Promise<string>
     /** 打开运行日志所在目录，返回 app.log 的完整路径 */
@@ -1132,4 +1176,6 @@ mapping: {
   }
   // 作业进度推送
   onJobProgress(cb: (p: JobProgress) => void): () => void
+  /** DDL 成功后主进程广播的对象树失效通知，渲染层据此刷新侧栏，返回取消订阅函数 */
+  onTreeInvalidated(cb: () => void): () => void
 }

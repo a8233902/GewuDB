@@ -14,11 +14,18 @@
  *
  * 也就是：子句关键字单独占一行、子句内容缩进 2 空格、逗号留在行尾、
  * JOIN 与 ON 同一行、WHERE 里 AND/OR 放到行首。
+ * 括号里是子查询时递归展开成缩进块（`(SELECT …) AS aa` 这种派生表也能对齐）；
+ * 注释永远单独落地：和内容同行的做成行尾注释，独占行的保持独立行 —— 绝不和 SQL 拼在一起。
  * 非 DML 语句（CREATE TABLE 等）保持原有换行，只把关键字改成大写，
  * 因为 Navicat 也不会把建表语句拆成一行一个字段。
  */
 
-type Tok = { t: 'word' | 'str' | 'punct' | 'comment'; v: string }
+type Tok = {
+  t: 'word' | 'str' | 'punct' | 'comment'
+  v: string
+  /** 这个 token 前面是否换过行（判断注释是「行尾注释」还是「独占一行」） */
+  nl?: boolean
+}
 
 const KEYWORDS = new Set(
   (
@@ -65,20 +72,29 @@ function tokenize(src: string): Tok[] {
   const out: Tok[] = []
   let i = 0
   const n = src.length
+  let nl = false
+  const push = (t: Tok['t'], v: string) => {
+    out.push({ t, v, nl })
+    nl = false
+  }
   while (i < n) {
     const ch = src[i]
-    if (/\s/.test(ch)) { i++; continue }
+    if (/\s/.test(ch)) {
+      if (ch === '\n') nl = true
+      i++
+      continue
+    }
     if (ch === '-' && src[i + 1] === '-') {
       let j = i
       while (j < n && src[j] !== '\n') j++
-      out.push({ t: 'comment', v: src.slice(i, j) })
+      push('comment', src.slice(i, j))
       i = j
       continue
     }
     if (ch === '/' && src[i + 1] === '*') {
       let j = src.indexOf('*/', i + 2)
       j = j < 0 ? n : j + 2
-      out.push({ t: 'comment', v: src.slice(i, j) })
+      push('comment', src.slice(i, j))
       i = j
       continue
     }
@@ -93,31 +109,31 @@ function tokenize(src: string): Tok[] {
         }
         j++
       }
-      out.push({ t: ch === "'" ? 'str' : 'word', v: src.slice(i, j) })
+      push(ch === "'" ? 'str' : 'word', src.slice(i, j))
       i = j
       continue
     }
     if (/[0-9]/.test(ch)) {
       let j = i
       while (j < n && /[0-9a-fA-FxX.]/.test(src[j])) j++
-      out.push({ t: 'word', v: src.slice(i, j) })
+      push('word', src.slice(i, j))
       i = j
       continue
     }
     if (/[A-Za-z_@$\u4e00-\u9fa5]/.test(ch)) {
       let j = i
       while (j < n && /[A-Za-z0-9_@$\u4e00-\u9fa5]/.test(src[j])) j++
-      out.push({ t: 'word', v: src.slice(i, j) })
+      push('word', src.slice(i, j))
       i = j
       continue
     }
     const two = src.slice(i, i + 2)
     if (['<=', '>=', '<>', '!=', '||', '&&', '::', ':=', '->', '=>'].includes(two)) {
-      out.push({ t: 'punct', v: two })
+      push('punct', two)
       i += 2
       continue
     }
-    out.push({ t: 'punct', v: ch })
+    push('punct', ch)
     i++
   }
   return out
@@ -137,7 +153,8 @@ function render(toks: Tok[]): string {
     const p = prev as Tok
     if (tk.t === 'punct') {
       if (v === '(') {
-        const need = p.t === 'word' && SPACE_BEFORE_PAREN.has(bare(p.v))
+        // 函数名后不留空格，IN / VALUES 这类关键字后留一个；逗号后也留（`(2, (` 比 `(2,(` 顺眼）
+        const need = (p.t === 'word' && SPACE_BEFORE_PAREN.has(bare(p.v))) || (p.t === 'punct' && p.v === ',')
         s += (need ? ' ' : '') + '('
       } else if (v === ')' || v === ',' || v === ';' || v === '.') {
         s += v
@@ -221,8 +238,133 @@ function clauseAt(toks: Tok[], i: number): { words: string[]; len: number } | nu
 }
 
 const IND = '  '
+const ind = (d: number) => IND.repeat(Math.max(0, d))
+/** 子查询展开的递归上限：再深就回到单行，避免嵌套地狱 */
+const MAX_DEPTH = 8
 
-function formatDml(toks: Tok[]): string {
+/** toks[open] 是 '('，返回配对 ')' 的下标 */
+function matchParenToks(toks: Tok[], open: number): number {
+  let depth = 0
+  for (let i = open; i < toks.length; i++) {
+    const tk = toks[i]
+    if (tk.t !== 'punct') continue
+    if (tk.v === '(') depth++
+    else if (tk.v === ')') {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+/** 括号内容是不是一条子查询（首个有效 token 是 SELECT） */
+function isSubqueryBody(toks: Tok[]): boolean {
+  for (const tk of toks) {
+    if (tk.t === 'comment') continue
+    return tk.t === 'word' && /^select$/i.test(tk.v.replace(/[`"]/g, ''))
+  }
+  return false
+}
+
+function splitComments(toks: Tok[]): { body: Tok[]; comments: Tok[] } {
+  const body: Tok[] = []
+  const comments: Tok[] = []
+  for (const tk of toks) (tk.t === 'comment' ? comments : body).push(tk)
+  return { body, comments }
+}
+
+/** 一行输出：s 已含缩进；note 是行尾注释（永远拼在逗号之后） */
+type L = { s: string; note?: string }
+
+const toText = (l: L) => (l.note ? `${l.s} ${l.note}` : l.s)
+
+const isCommentLine = (s: string) => /^\s*(--|\/\*)/.test(s)
+
+/**
+ * 逗号要落在「行尾注释之前」：`t.id, -- 注释`。
+ * 所以先把注释从行里剥出来放着，最后统一拼。
+ */
+function hoistLeadingComments(items: Tok[][]): Tok[][] {
+  for (let i = 1; i < items.length; i++) {
+    while (items[i].length && items[i][0].t === 'comment' && items[i][0].nl === false) {
+      items[i - 1].push(items[i].shift() as Tok)
+    }
+  }
+  return items
+}
+
+/** 渲染一个「项」（SELECT 的一列 / WHERE 的一个条件 / FROM 的一张表）：子查询会展开成缩进块 */
+function fmtItem(toks: Tok[], depth: number, comma: boolean): L[] {
+  const lines = fmtInline(toks, depth)
+  if (!lines.length) return lines
+  if (comma) {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (isCommentLine(lines[i].s)) continue
+      lines[i].s += ','
+      break
+    }
+  }
+  return lines
+}
+
+/** 单行 / 多行内联渲染：遇到 `(SELECT …)` 就地展开，注释按原位置落地 */
+function fmtInline(toks: Tok[], depth: number): L[] {
+  const out: L[] = []
+  let cur: Tok[] = []
+  const flush = () => {
+    if (cur.length) {
+      out.push({ s: ind(depth) + render(cur) })
+      cur = []
+    }
+  }
+  const handleComment = (tk: Tok) => {
+    if (cur.length) {
+      flush()
+      if (tk.nl === false) {
+        const last = out[out.length - 1]
+        last.note = last.note ? `${last.note} ${tk.v}` : tk.v
+        return
+      }
+      out.push({ s: ind(depth) + tk.v })
+      return
+    }
+    const last = out[out.length - 1]
+    if (tk.nl === false && last && !last.note && !isCommentLine(last.s)) {
+      last.note = tk.v
+      return
+    }
+    out.push({ s: ind(depth) + tk.v })
+  }
+  let i = 0
+  while (i < toks.length) {
+    const tk = toks[i]
+    if (tk.t === 'comment') {
+      handleComment(tk)
+      i++
+      continue
+    }
+    if (tk.t === 'punct' && tk.v === '(' && depth < MAX_DEPTH) {
+      const close = matchParenToks(toks, i)
+      if (close > i && isSubqueryBody(toks.slice(i + 1, close))) {
+        // 前缀行连同这个 '(' 一起收尾，子查询内容再缩进一级
+        cur.push(tk)
+        flush()
+        out.push(...fmtClauses(toks.slice(i + 1, close), depth + 1))
+        // ')' 单独起一行，后面同项的 token（AS 别名、逗号、外层参数）继续接在上面
+        cur = [{ t: 'punct', v: ')' }]
+        i = close + 1
+        continue
+      }
+    }
+    cur.push(tk)
+    i++
+  }
+  flush()
+  return out
+}
+
+/** 顶层子句切段（括号里的子句不算） */
+function splitClauseSegs(toks: Tok[]): { head: string | null; body: Tok[] }[] {
   const segs: { head: string | null; body: Tok[] }[] = []
   let cur: Tok[] = []
   let head: string | null = null
@@ -242,82 +384,109 @@ function formatDml(toks: Tok[]): string {
     cur.push(tk)
   }
   segs.push({ head, body: cur })
+  return segs
+}
 
-  const lines: string[] = []
-  for (const seg of segs) {
+/** 子句头 + 内联内容同行（LIMIT / INSERT / UPDATE 这些） */
+function clauseInline(head: string, body: Tok[], depth: number): L[] {
+  const { body: b, comments } = splitComments(body)
+  const txt = render(b)
+  if (!txt && !comments.length && !head) return []
+  const parts = [head, txt].filter(Boolean)
+  const first: L = { s: ind(depth) + parts.join(' ') }
+  const res: L[] = [first]
+  comments.forEach((c, i) => {
+    if (i === 0 && c.nl === false && !first.note && !isCommentLine(first.s)) first.note = c.v
+    else res.push({ s: ind(depth) + c.v })
+  })
+  return res
+}
+
+function fmtClauses(toks: Tok[], depth: number): L[] {
+  const lines: L[] = []
+  for (const seg of splitClauseSegs(toks)) {
+    // 句末分号不留进内容
     const body = seg.body.filter(t => !(t.t === 'punct' && t.v === ';'))
-    const h = seg.head
-    if (!h) {
-      const txt = render(body)
-      if (txt) lines.push(txt)
+    const head = seg.head
+
+    if (head === null) {
+      lines.push(...fmtItem(body, depth, false))
       continue
     }
-    if (h === 'SELECT') {
-      lines.push('SELECT')
-      const items = splitTopLevel(body, 'comma')
-      items.forEach((it, idx) => {
-        const txt = render(it)
-        if (txt) lines.push(IND + txt + (idx < items.length - 1 ? ',' : ''))
-      })
-    } else if (h === 'FROM') {
-      lines.push('FROM')
+
+    if (head === 'SELECT') {
+      const items = hoistLeadingComments(splitTopLevel(body, 'comma'))
+      let hdr = 'SELECT'
+      // SELECT DISTINCT / ALL 留在子句行上，不单独占一行
+      const first = items[0]
+      if (first && first[0]?.t === 'word' && /^(distinct|all)$/i.test(first[0].v)) {
+        hdr += ' ' + first[0].v.toUpperCase()
+        items[0] = first.slice(1)
+        if (!items[0].length) items.shift()
+      }
+      lines.push({ s: ind(depth) + hdr })
+      items.forEach((it, idx) => lines.push(...fmtItem(it, depth + 1, idx < items.length - 1)))
+    } else if (head === 'FROM') {
+      lines.push({ s: ind(depth) + 'FROM' })
       const parts = splitJoins(body)
       parts.forEach((p, idx) => {
-        const txt = render(p).replace(/,\s*$/, '')
-        if (!txt) return
         const isJoin = JOIN_HEADS.has(bare(p[0]?.v || ''))
         const nextIsJoin = JOIN_HEADS.has(bare(parts[idx + 1]?.[0]?.v || ''))
         const needComma = !isJoin && idx < parts.length - 1 && !nextIsJoin
-        lines.push(IND + txt + (needComma ? ',' : ''))
+        lines.push(...fmtItem(p, depth + 1, needComma))
       })
-    } else if (h === 'WHERE' || h === 'HAVING') {
-      lines.push(h)
-      for (const p of splitTopLevel(body, 'andor')) {
-        const txt = render(p)
-        if (txt) lines.push(IND + txt)
-      }
-    } else if (h === 'GROUP BY' || h === 'ORDER BY') {
-      lines.push(h)
-      const items = splitTopLevel(body, 'comma')
-      items.forEach((it, idx) => {
-        const txt = render(it)
-        if (txt) lines.push(IND + txt + (idx < items.length - 1 ? ',' : ''))
-      })
-    } else if (h === 'LIMIT' || h === 'OFFSET') {
-      const txt = render(body)
-      lines.push(txt ? `${h} ${txt}` : h)
-    } else if (h === 'UNION' || h === 'UNION ALL') {
-      lines.push(h)
-    } else if (h === 'VALUES') {
-      lines.push('VALUES')
-      const rows = splitTopLevel(body, 'comma')
-      rows.forEach((r, idx) => {
-        const txt = render(r)
-        if (txt) lines.push(IND + txt + (idx < rows.length - 1 ? ',' : ''))
-      })
-    } else if (h === 'SET') {
-      lines.push('SET')
-      const items = splitTopLevel(body, 'comma')
-      items.forEach((it, idx) => {
-        const txt = render(it)
-        if (txt) lines.push(IND + txt + (idx < items.length - 1 ? ',' : ''))
-      })
-    } else if (INLINE_HEAD.has(h)) {
+    } else if (head === 'WHERE' || head === 'HAVING') {
+      lines.push({ s: ind(depth) + head })
+      for (const p of splitTopLevel(body, 'andor')) lines.push(...fmtItem(p, depth + 1, false))
+    } else if (head === 'GROUP BY' || head === 'ORDER BY') {
+      lines.push({ s: ind(depth) + head })
+      const items = hoistLeadingComments(splitTopLevel(body, 'comma'))
+      items.forEach((it, idx) => lines.push(...fmtItem(it, depth + 1, idx < items.length - 1)))
+    } else if (head === 'VALUES' || head === 'SET') {
+      lines.push({ s: ind(depth) + head })
+      const items = hoistLeadingComments(splitTopLevel(body, 'comma'))
+      items.forEach((it, idx) => lines.push(...fmtItem(it, depth + 1, idx < items.length - 1)))
+    } else if (head === 'UNION' || head === 'UNION ALL') {
+      lines.push({ s: ind(depth) + head })
+      // UNION 后面直接跟下一条 SELECT，body 通常是空的；只有注释才补行
+      if (body.length) lines.push(...clauseInline('', body, depth))
+    } else if (head === 'LIMIT' || head === 'OFFSET') {
+      lines.push(...clauseInline(head, body, depth))
+    } else if (INLINE_HEAD.has(head)) {
       // INSERT INTO t (a, b)：表名和字段列表之间要留空格
-      const txt = render(body).replace(/^([^\s(]+)\(/, '$1 (')
-      lines.push(txt ? `${h} ${txt}` : h)
+      const { body: b, comments } = splitComments(body)
+      const txt = render(b).replace(/^([^\s(]+)\(/, '$1 (')
+      const first: L = { s: ind(depth) + (txt ? `${head} ${txt}` : head) }
+      const res: L[] = [first]
+      comments.forEach((c, i) => {
+        if (i === 0 && c.nl === false && !first.note) first.note = c.v
+        else res.push({ s: ind(depth) + c.v })
+      })
+      lines.push(...res)
     } else {
-      lines.push(h)
-      const txt = render(body)
-      if (txt) lines.push(IND + txt)
+      lines.push({ s: ind(depth) + head })
+      const { body: b, comments } = splitComments(body)
+      const txt = render(b)
+      const second: L | null = txt ? { s: ind(depth + 1) + txt } : null
+      if (second) lines.push(second)
+      comments.forEach((c, i) => {
+        const target = second || lines[lines.length - 1]
+        if (i === 0 && c.nl === false && !target.note) target.note = c.v
+        else lines.push({ s: ind(depth + 1) + c.v })
+      })
     }
   }
-  const out: string[] = []
-  for (const l of lines) {
-    if (l === '' && (out.length === 0 || out[out.length - 1] === '')) continue
-    out.push(l)
+  return lines
+}
+
+/** 给最后一行有内容的行补分号（行尾注释在 toText 时才拼，所以分号不会跑到注释后面） */
+function addSemi(lines: L[]): L[] {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (isCommentLine(lines[i].s)) continue
+    lines[i].s += ';'
+    break
   }
-  return out.join('\n').trim()
+  return lines
 }
 
 /** 非 DML：保留原有换行，只把关键字大写 */
@@ -374,6 +543,16 @@ export function beautifySql(text: string): string {
   }
   if (cur.length) statements.push({ toks: cur, raw: src.slice(start) })
 
+  // `; -- 注释` 这种跟在上一条语句尾巴上的注释，归前一条，别让它变成下一条语句的开头
+  for (let i = 1; i < statements.length; i++) {
+    const prevHead = statements[i - 1].toks.find(t => t.t === 'word')?.v || ''
+    if (!DML_START.test(prevHead)) continue
+    const cur = statements[i].toks
+    while (cur.length && cur[0].t === 'comment' && cur[0].nl === false) {
+      statements[i - 1].toks.push(cur.shift() as Tok)
+    }
+  }
+
   const out: string[] = []
   for (const st of statements) {
     const head = st.toks.find(t => t.t === 'word')?.v || ''
@@ -381,7 +560,9 @@ export function beautifySql(text: string): string {
       out.push(upperKeepLayout(st.raw, st.toks))
       continue
     }
-    out.push(formatDml(upperToks(st.toks)) + (/;\s*$/.test(st.raw) ? ';' : ''))
+    const lines = fmtClauses(upperToks(st.toks), 0)
+    if (/;\s*$/.test(st.raw)) addSemi(lines)
+    out.push(lines.map(toText).join('\n').trim())
   }
   return out.filter(Boolean).join('\n\n')
 }

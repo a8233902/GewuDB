@@ -68,7 +68,36 @@ export class MSSqlAdapter extends BaseAdapter {
   /** 表主键缓存（分页稳定排序用） */
   private pkCache = new Map<string, string[]>()
 
+  /**
+   * 库不存在预检：SQL Server 对「默认库不存在」和「密码错误」都返回 18456，
+   * 直接用目标库连接会把「库不存在」误导成「用户 'sa' 登录失败」。
+   * 这里先用 master 建一条短连接查 DB_ID，确认库是否真的存在；
+   * 检查本身失败（网络/认证问题）返回 null，交给后续正式连接报原始错误。
+   */
+  private async databaseExists(db: string): Promise<boolean | null> {
+    let probe: sql.ConnectionPool | null = null
+    try {
+      probe = await new sql.ConnectionPool({
+        server: this.cfg.host, port: this.cfg.port || 1433,
+        user: this.cfg.user, password: this.cfg.password,
+        database: 'master',
+        options: {
+          encrypt: this.cfg.ssl?.enabled ?? false,
+          trustServerCertificate: this.cfg.ssl ? !this.cfg.ssl.rejectUnauthorized : true,
+          enableArithAbort: true, connectTimeout: 6000, requestTimeout: 6000
+        },
+        pool: { max: 1, min: 0, idleTimeoutMillis: 1000 }
+      }).connect()
+      const r = await probe.request().input('db', sql.NVarChar, db).query('SELECT DB_ID(@db) AS id')
+      return !!r.recordset?.[0]?.id
+    } catch (e) { log.warn('mssql', e); return null }
+    finally { try { await probe?.close() } catch (e) { log.warn('mssql', e) } }
+  }
+
   async connect(): Promise<void> {
+    const targetDb = this.cfg.database || 'master'
+    if (targetDb.toLowerCase() !== 'master' && await this.databaseExists(targetDb) === false)
+      throw new Error(bi(`数据库「${targetDb}」不存在或无访问权限`, `Database "${targetDb}" does not exist or is not accessible`))
     const cfg: sql.config = {
       server: this.cfg.host,
       port: this.cfg.port || 1433,
@@ -845,11 +874,25 @@ export class MSSqlAdapter extends BaseAdapter {
       throw new Error(bi('仅支持对 SELECT/INSERT/UPDATE/DELETE 语句生成执行计划', 'Execution plan is only available for SELECT/INSERT/UPDATE/DELETE'))
     }
     const t0 = Date.now()
-    const prefix = database ? `USE ${quoteIdent(database)};\n` : ''
-    // SHOWPLAN_ALL 必须在同一批次内开关，否则不会返回计划
-    const r = await this.req().query<any>(`SET SHOWPLAN_ALL ON;\n${prefix}${sqlText}\nSET SHOWPLAN_ALL OFF;`)
-    const set = (r.recordsets && (r.recordsets as any[])[1]) || r.recordset || []
-    return makeResult(set as any[], t0, { maxRows: this.maxRowsLimit })
+    /**
+     * SQL Server 要求 SET SHOWPLAN 语句必须是批次里唯一的语句，
+     * 原来的写法把 ON / 业务 SQL / OFF 塞进一批，必报
+     * 「The SET SHOWPLAN statements must be the only statements in the batch」。
+     * 这里拆成独立批次，并在会话池（max:1，物理连接固定）上执行，保证 SET 状态跨批保留。
+     */
+    // 每个批次用一个新 Request（一个 Request 只能执行一次）；sessionPool max:1
+    // 保证这些 Request 落在同一条物理连接上，SET SHOWPLAN 状态才跨批有效。
+    try {
+      if (database) await this.sessionReq().batch(`USE ${quoteIdent(database)}`)
+      await this.sessionReq().batch('SET SHOWPLAN_ALL ON')
+      // SHOWPLAN 打开后，batch 不再执行 SQL，而是返回该语句的估计执行计划行
+      const plan = await this.sessionReq().batch(sqlText)
+      const rows = (plan?.recordset || []) as any[]
+      return makeResult(rows, t0, { maxRows: this.maxRowsLimit })
+    } finally {
+      // 无论成功失败都要关掉 SHOWPLAN，否则这条会话后续所有查询都只返回计划
+      try { await this.sessionReq().batch('SET SHOWPLAN_ALL OFF') } catch (e) { log.warn('mssql', e) }
+    }
   }
 
   private split(t: string): [string, string] {

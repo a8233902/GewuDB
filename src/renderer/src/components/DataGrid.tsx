@@ -61,6 +61,32 @@ type Props = {
   onEditingDirty?: (dirty: boolean) => void
   /** 打开单元格查看器（工具栏「文本」按钮已去掉，改从这里进入） */
   onViewCell?: () => void
+  /**
+   * 导出当前结果集。查询结果集必须由外层接管：
+   * DataGrid 拿到的是**分页后**的行，直接在这里导出只会导出当前页。
+   * 外层（QueryEditor）用完整 result.rows 走原生保存对话框写盘。
+   */
+  onExport?: (fmt: ExportFmt) => void
+}
+
+/** 结果集可导出的格式（CSV / JSON / SQL 都走同一个原生保存对话框） */
+export type ExportFmt = 'xlsx' | 'csv' | 'json' | 'sql'
+
+const EXPORT_FILTERS = [
+  { name: 'Excel 工作簿', extensions: ['xlsx'] },
+  { name: 'CSV', extensions: ['csv'] },
+  { name: 'JSON', extensions: ['json'] },
+  { name: 'INSERT SQL', extensions: ['sql'] }
+]
+
+/** 从保存对话框返回的路径反推真实格式：用户在对话框里改了扩展名就按文件名来 */
+function formatOfPath(path: string, fallback: ExportFmt): ExportFmt {
+  const p = path.toLowerCase()
+  if (p.endsWith('.xlsx') || p.endsWith('.xls')) return 'xlsx'
+  if (p.endsWith('.csv')) return 'csv'
+  if (p.endsWith('.json')) return 'json'
+  if (p.endsWith('.sql')) return 'sql'
+  return fallback
 }
 
 /** 默认行高，与 .dtable td 的 --grid-row-h（DBX 的 26px）保持一致，避免虚拟滚动首帧跳动 */
@@ -79,7 +105,64 @@ function display(v: any, t: (k: string, p?: Record<string, string | number>) => 
   return { text: String(v), isNull: false }
 }
 
-export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, onCellPatched, durationMs, stageEdits, onRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onViewCell }: Props) {
+/**
+ * 按列类型校验用户输入的单元格值。
+ * 数据库（尤其 MySQL 非严格模式）会把 'abc' 塞进 DECIMAL 悄悄变成 0.00，
+ * 界面却报「已应用」，用户完全不知道数据被改坏了。这里在暂存/提交前拦下来。
+ * 返回 null 表示合法；返回中文原因表示非法。
+ */
+function validateCellValue(value: any, type: string | undefined, t: (k: string, p?: Record<string, string | number>) => string): string | null {
+  if (value === null || value === undefined || value === '') return null // 空值交给数据库默认值 / NULL 规则
+  const s = String(value).trim()
+  const u = String(type || '').toUpperCase()
+  if (/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|YEAR)\b/.test(u)) {
+    if (!/^[+-]?\d+$/.test(s)) return t('整数列只能填数字（当前：{v}）', { v: s })
+    return null
+  }
+  if (/^(?:DECIMAL|NUMERIC|DEC|FIXED|DOUBLE|FLOAT|REAL|MONEY)\b/.test(u)) {
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) return t('数值列只能填数字（当前：{v}）', { v: s })
+    return null
+  }
+  if (/^(?:BIT|BOOLEAN|BOOL)\b/.test(u)) {
+    if (!/^(?:0|1|true|false|是|否)$/i.test(s)) return t('布尔列只能填 0 / 1（当前：{v}）', { v: s })
+    return null
+  }
+  if (/^(?:DATE|DATETIME|TIMESTAMP|TIME)\b/.test(u)) {
+    // 允许常见写法：YYYY-MM-DD、YYYY-MM-DD HH:mm:ss、ISO8601
+    if (!/^\d{4}-\d{1,2}-\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)?$|^\d{1,2}:\d{2}(?::\d{2})?$/.test(s) || Number.isNaN(Date.parse(s))) {
+      return t('日期时间格式不正确（当前：{v}，示例 2026-12-14 或 2026-12-14 10:30:00）', { v: s })
+    }
+    return null
+  }
+  return null
+}
+
+/**
+ * 单元格编辑框：输入文本由自己持有，敲键只重渲染这个输入框。
+ * 文本放父组件 state 时，宽表每敲一个字符都要重绘整张网格（数千个单元格），打字会明显卡顿。
+ * 回车 / 失焦提交、Esc 取消；只触发一次 —— 提交会卸载输入框，卸载又会带出一次 blur。
+ */
+function CellEditor({ initial, onInput, onCommit, onCancel }: {
+  initial: string
+  onInput: (v: string) => void
+  onCommit: () => void
+  onCancel: () => void
+}) {
+  const [value, setValue] = useState(initial)
+  const fired = useRef(false)
+  const once = (fn: () => void) => { if (fired.current) return; fired.current = true; fn() }
+  return (
+    <input autoFocus value={value}
+      onChange={e => { setValue(e.target.value); onInput(e.target.value) }}
+      onBlur={() => once(onCommit)}
+      onKeyDown={e => {
+        if (e.key === 'Enter') { e.preventDefault(); once(onCommit) }
+        else if (e.key === 'Escape') { e.preventDefault(); once(onCancel) }
+      }} />
+  )
+}
+
+export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, onCellPatched, durationMs, stageEdits, onRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onViewCell, onExport }: Props) {
   const { settings, toast } = useStore()
   /** 本地显示行：暂存编辑先改这里，点「应用」才真正写库 */
   const [localRows, setLocalRows] = useState(sourceRows)
@@ -107,12 +190,14 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   useEffect(() => {
     setPending({}); setNewRows([]); setDelRows([]); setPastedAuto({})
     setSelectedRows([]); setSelectedCols([]); anchorRow.current = null; anchorCol.current = null
+    setCellAnchor(null); setActiveCell(null); onActiveCell?.(null); setSparseCells(new Set())
     setSelMode('cell')
   }, [sourceRows])
   const { t, m } = useI18n()
   /** initial 记录进入编辑前的原文，用于判断是否真的改过（NULL 单元格双击后直接回车不会被写成空串） */
   const [editing, setEditing] = useState<{ row: number; col: string; initial: string } | null>(null)
-  const [draft, setDraft] = useState('')
+  /** 编辑框里的文本放 ref：敲键不再重绘整张网格，网格只在「没改过 ↔ 改过」翻转时重绘一次 */
+  const draftRef = useRef('')
   const [selected, setSelected] = useState<number | null>(null)
   /**
    * Navicat 式选择：Ctrl 点击可多选整行；点击表头选中整列（Ctrl 点击多列）。
@@ -129,13 +214,22 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const anchorRow = useRef<number | null>(null)
   const anchorCol = useRef<string | null>(null)
   const [headerMenu, setHeaderMenu] = useState<{ x: number; y: number; col: string } | null>(null)
-  const editingDirty = !!editing && draft !== editing.initial
+  const [editingDirty, setEditingDirty] = useState(false)
   useEffect(() => { onEditingDirty?.(editingDirty) }, [editingDirty, onEditingDirty])
   const [range, setRange] = useState({ start: 0, end: 80 })
   const [rowH, setRowH] = useState(ROW_H)
   const [menu, setMenu] = useState<{ x: number; y: number; row: number; col: string } | null>(null)
   /** 最近一次点选的单元格：菜单命令（编辑 / 查询菜单）作用于它 */
   const [activeCell, setActiveCell] = useState<{ row: number; col: string } | null>(null)
+  /** 矩形选区的起点；与 activeCell（终点）合起来就是单元格块选区（对齐 DBX） */
+  const [cellAnchor, setCellAnchor] = useState<{ row: number; col: string } | null>(null)
+  /**
+   * Ctrl/Cmd 点选的离散单元格（`行\u0000列`），对齐 DBX 的 selectedCellKeys：
+   * 可跨行跨列累加，再点一次取消；与矩形块选区互斥，复制时按行分组、列升序输出 TSV。
+   */
+  const [sparseCells, setSparseCells] = useState<Set<string>>(new Set())
+  /** 拖选进行中：mousedown 置位，window mouseup 复位（见下方 effect） */
+  const dragSelect = useRef(false)
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const [hitIndex, setHitIndex] = useState(0)
@@ -161,6 +255,21 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     [columns, tm]
   )
   const visibleColumns = hiddenCols.length ? baseColumns.filter(c => !hiddenCols.includes(c)) : baseColumns
+  /** 列名 → 可见列下标：矩形选区与复制都按可见列顺序算，隐藏列不参与 */
+  const colIndex = useMemo(() => new Map(visibleColumns.map((c, i) => [c, i])), [visibleColumns])
+  /**
+   * 单元格矩形选区：cellAnchor 是起点，activeCell 是终点。
+   * 行用结果集绝对下标，列用可见列下标；任一端列被隐藏时视为没有选区。
+   */
+  const cellRange = useMemo(() => {
+    if (selMode !== 'cell' || sparseCells.size > 0 || !cellAnchor || !activeCell) return null
+    const a = colIndex.get(cellAnchor.col), b = colIndex.get(activeCell.col)
+    if (a == null || b == null) return null
+    return {
+      r1: Math.min(cellAnchor.row, activeCell.row), r2: Math.max(cellAnchor.row, activeCell.row),
+      c1: Math.min(a, b), c2: Math.max(a, b)
+    }
+  }, [selMode, sparseCells, cellAnchor, activeCell, colIndex])
   /** 自增列：粘贴/新增时可以不写，交给数据库生成（否则「复制一行再插一条」必撞主键） */
   const autoIncr = useMemo(
     () => new Set((tm?.columns || []).filter(c => c.autoIncrement).map(c => c.name)),
@@ -238,11 +347,12 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
    * 暂存修改 → 生成一条 UPDATE（只用于显示，不会执行）。
    * Navicat 在状态栏左侧直接显示这条「还没跑」的 DML，让用户看清要写什么。
    */
-  useEffect(() => {
+  const pushPendingSql = useCallback(() => {
     if (!onPendingSql) return
     // 正在编辑且已改过原文时也要显示待执行的 UPDATE：小勾此时必须可点，状态栏同步跟上
     const cells = Object.values(pending)
-    const liveCells = editingDirty && editing && !isNewRow(editing.row) && !delRows.includes(editing.row)
+    const draft = draftRef.current
+    const liveCells = editingDirty && editing && !newRows.includes(editing.row) && !delRows.includes(editing.row)
       ? [...cells, { row: editing.row, col: editing.col, value: draft === 'NULL' ? null : draft }]
       : cells
     if (!ctx) { onPendingSql(''); return }
@@ -277,7 +387,23 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     onPendingSql(`UPDATE ${q(ctx.database)}.${q(ctx.table)} SET ${q(last.col)} = ${lit(last.value)} WHERE ${where}`)
     // rows / columns 变化时也重算（换页后行号含义变了）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending, rows, columns, ctx?.table, ctx?.database, newRows, delRows, editingDirty, editing, draft])
+  }, [onPendingSql, pending, rows, sourceRows, localRows, columns, ctx?.table, ctx?.database, tm, newRows, delRows, editingDirty, editing])
+  useEffect(() => { pushPendingSql() }, [pushPendingSql])
+  /**
+   * 敲键时状态栏那条 DML 也要跟着变，但推给外层会连带整张表重绘：
+   * 停手 600ms 才推一次，连续打字期间完全不推。
+   */
+  const pushPendingSqlRef = useRef(pushPendingSql)
+  useEffect(() => { pushPendingSqlRef.current = pushPendingSql }, [pushPendingSql])
+  const previewTimer = useRef<number | null>(null)
+  useEffect(() => () => { if (previewTimer.current) window.clearTimeout(previewTimer.current) }, [])
+  const onDraftInput = (v: string) => {
+    draftRef.current = v
+    setEditingDirty(v !== editing?.initial)
+    if (previewTimer.current) window.clearTimeout(previewTimer.current)
+    previewTimer.current = window.setTimeout(() => pushPendingSqlRef.current(), 600)
+  }
+  const cancelEditing = () => { setEditing(null); setEditingDirty(false) }
 
   /** 行号基准：查询结果分页时由外层给出（跨页连续），表数据视图按页码推算 */
   const baseOffset = rowOffset ?? (total != null ? (page - 1) * pageSize : 0)
@@ -317,16 +443,105 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const visible = useVirtual ? rows.slice(range.start, range.end) : rows
   const colSpan = visibleColumns.length + (settings.showRowNumbers ? 1 : 0)
 
-  /* —— Navicat 式选择模型：整行多选 / 整列选择 / Ctrl+C 复制所选 —— */
+  /* —— Navicat 式选择模型：整行多选 / 整列选择 / 单元格矩形选区 / Ctrl+C 复制所选 —— */
   const isRowSelected = (i: number) => selectedRows.includes(i)
   const selectedRowList = () => (selectedRows.length
     ? selectedRows.slice().sort((a, b) => a - b)
     : selected != null ? [selected] : activeCell ? [activeCell.row] : [])
+  /**
+   * 单元格选区（对齐 DBX）：
+   * - 普通点击 → 只选中这一格（不再顺带整行蓝底）；
+   * - Shift+点击 / 按住左键拖拽 → 从锚点扩展成矩形选区；
+   * - Ctrl/Cmd+点击 → 离散点选（可跨行列累加，再点取消，见 toggleSparseCell）；
+   * - 点行号、点表头会清掉单元格选区，回到整行 / 整列模式。
+   */
+  const selectCell = (row: number, col: string, extend: boolean) => {
+    setSelectedRows([]); setSelectedCols([]); setSelected(null)
+    anchorRow.current = null; anchorCol.current = null
+    if (sparseCells.size) setSparseCells(new Set())
+    if (extend && cellAnchor) {
+      setActiveCell({ row, col }); onActiveCell?.({ row, col })
+    } else {
+      setCellAnchor({ row, col })
+      setActiveCell({ row, col }); onActiveCell?.({ row, col })
+    }
+    setSelMode('cell')
+  }
+  /**
+   * Ctrl/Cmd+点击单元格：离散多选（对齐 DBX toggleCellSelection）。
+   * - 已有矩形块时先把块内格子并入离散集，再切换当前格 → 「框选一块后再 Ctrl 加/减一格」也能接上；
+   * - 点已选中的格 → 取消；点未选中的格 → 加入；
+   * - 集合非空时把锚点落在最后点选的格上（之后 Shift+点击从它扩展），不保留活动格高亮；
+   * - 集合清空时选区归零。
+   */
+  const toggleSparseCell = (row: number, col: string) => {
+    setSelectedRows([]); setSelectedCols([]); setSelected(null)
+    anchorRow.current = null; anchorCol.current = null
+    const next = new Set(sparseCells)
+    if (!next.size && cellRange) {
+      for (let r = cellRange.r1; r <= cellRange.r2; r++) {
+        for (let ci = cellRange.c1; ci <= cellRange.c2; ci++) {
+          const c = visibleColumns[ci]
+          if (c != null) next.add(`${r}\u0000${c}`)
+        }
+      }
+    }
+    const key = `${row}\u0000${col}`
+    if (next.has(key)) next.delete(key); else next.add(key)
+    setSparseCells(next)
+    if (next.size) {
+      setCellAnchor({ row, col })
+      if (next.has(key)) { setActiveCell({ row, col }); onActiveCell?.({ row, col }) }
+      else { setActiveCell(null); onActiveCell?.(null) }
+    } else {
+      setCellAnchor(null); setActiveCell(null); onActiveCell?.(null)
+    }
+    setSelMode('cell')
+  }
+  /** 离散选区 → 按行分组、同列升序的 TSV 文本（对齐 DBX extractSelectedCellKeys，行内只含被点选的格） */
+  const sparseSelectionText = () => {
+    const picked: Array<{ row: number; ci: number; col: string }> = []
+    sparseCells.forEach(k => {
+      const sep = k.indexOf('\u0000')
+      const row = Number(k.slice(0, sep))
+      const col = k.slice(sep + 1)
+      const ci = colIndex.get(col)
+      if (ci == null || row < 0 || row >= rows.length) return
+      picked.push({ row, ci, col })
+    })
+    picked.sort((a, b) => a.row - b.row || a.ci - b.ci)
+    const lines: string[] = []
+    let curRow = -1
+    let cur: string[] = []
+    for (const p of picked) {
+      if (p.row !== curRow) {
+        if (curRow >= 0) lines.push(cur.join('\t'))
+        cur = []; curRow = p.row
+      }
+      cur.push(cellText(rows[p.row]?.[p.col]))
+    }
+    if (curRow >= 0) lines.push(cur.join('\t'))
+    return { text: lines.join('\n'), count: picked.length }
+  }
+  // 拖选结束：复位标记并解除「禁止选中文字」，否则后续无法在单元格里拖选文本
+  useEffect(() => {
+    const up = () => {
+      if (!dragSelect.current) return
+      dragSelect.current = false
+      document.body.classList.remove('grid-selecting')
+    }
+    window.addEventListener('mouseup', up)
+    return () => window.removeEventListener('mouseup', up)
+  }, [])
   /** 点行首（行号列）→ 选中整行；Ctrl 加选、Shift 连选（与 Navicat 一致） */
   const clickRowNum = (i: number, e: React.MouseEvent) => {
     if (e.ctrlKey || e.metaKey) {
-      setSelectedRows(prev => prev.includes(i) ? prev.filter(x => x !== i) : [...prev, i])
-      setSelected(i); anchorRow.current = i
+      const has = selectedRows.includes(i)
+      const next = has ? selectedRows.filter(x => x !== i) : [...selectedRows, i]
+      setSelectedRows(next)
+      // 取消选中后光标要落在仍被选中的那一行，否则高亮行和「复制/删除」的目标行会错位
+      setSelected(has ? (next.length ? next[next.length - 1] : null) : i)
+      anchorRow.current = i
     } else if (e.shiftKey && anchorRow.current != null) {
       const a = anchorRow.current
       const [lo, hi] = [Math.min(a, i), Math.max(a, i)]
@@ -337,23 +552,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     }
     // 整行模式下没有「当前单元格」，否则 Ctrl+C 会退化成复制某一格
     setSelectedCols([]); anchorCol.current = null
-    setActiveCell(null); onActiveCell?.(null)
+    setCellAnchor(null); setActiveCell(null); onActiveCell?.(null)
+    if (sparseCells.size) setSparseCells(new Set())
     setSelMode('row')
-  }
-  /** 点行内单元格：只高亮这一行，单元格选择由 td 的 onClick 负责 */
-  const clickRow = (i: number, e: React.MouseEvent) => {
-    if (e.ctrlKey || e.metaKey) {
-      setSelectedRows(prev => prev.includes(i) ? prev.filter(x => x !== i) : [...prev, i])
-      setSelected(i); anchorRow.current = i; setSelMode('row')
-    } else if (e.shiftKey && anchorRow.current != null) {
-      const a = anchorRow.current
-      const [lo, hi] = [Math.min(a, i), Math.max(a, i)]
-      setSelectedRows(Array.from({ length: hi - lo + 1 }, (_, k) => lo + k))
-      setSelected(i); setSelMode('row')
-    } else {
-      setSelectedRows([]); setSelected(i); anchorRow.current = i
-    }
-    setSelectedCols([]); anchorCol.current = null
   }
   const clickHeader = (c: string, e: React.MouseEvent) => {
     if (e.ctrlKey || e.metaKey) {
@@ -366,9 +567,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     } else {
       setSelectedCols([c]); anchorCol.current = c
     }
-    setSelectedRows([]); setSelected(null); setActiveCell(null); onActiveCell?.(null)
+    setSelectedRows([]); setSelected(null); setCellAnchor(null); setActiveCell(null); onActiveCell?.(null)
+    if (sparseCells.size) setSparseCells(new Set())
     setSelMode('col')
   }
+  /** 复制当前选区：整列 > 多选行 > 单元格矩形块 / Ctrl 离散点选 > 整行 > 单格 */
   const copySelection = () => {
     const cols = selectedCols.filter(c => visibleColumns.includes(c))
     if (cols.length) {
@@ -385,7 +588,28 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       void copy(columns.map(c => cellText(rows[idxs[0]][c])).join('\t'), t('已复制整行'))
       return
     }
+    // Ctrl 离散点选：按行分组输出被点选的格（不补空格占位，与 DBX 一致）
+    if (sparseCells.size) {
+      const { text, count } = sparseSelectionText()
+      if (count) {
+        void copy(text, count > 1 ? t('已复制 {n} 个单元格', { n: count }) : t('已复制单元格'))
+        return
+      }
+    }
     if (activeCell && rows[activeCell.row]) {
+      // 矩形选区：按可见列顺序展开成 TSV 块（与 Excel / Navicat 一致，可直接粘回网格）
+      if (cellRange) {
+        const rc = visibleColumns.slice(cellRange.c1, cellRange.c2 + 1)
+        const lines: string[] = []
+        for (let i = cellRange.r1; i <= cellRange.r2; i++) {
+          lines.push(rc.map(c => cellText(rows[i]?.[c])).join('\t'))
+        }
+        const nr = cellRange.r2 - cellRange.r1 + 1
+        void copy(lines.join('\n'), nr > 1 || rc.length > 1
+          ? t('已复制 {r}×{c} 个单元格', { r: nr, c: rc.length })
+          : t('已复制单元格'))
+        return
+      }
       void copy(cellText(rows[activeCell.row][activeCell.col]), t('已复制单元格'))
       return
     }
@@ -395,12 +619,19 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     }
     toast(t('请先选择单元格或列'), 'info')
   }
-  /** 右键单元格：菜单里的动作作用于该格；落在整行选区之外时退回单元格模式 */
+  /** 右键单元格：菜单动作作用于该格；点在选区（含 Ctrl 离散点选）外时把选区收拢到这一格 */
   const openCellMenu = (row: number, col: string, e: React.MouseEvent) => {
     e.preventDefault()
-    setActiveCell({ row, col }); onActiveCell?.({ row, col })
-    if (selMode === 'row' && !selectedRows.includes(row)) {
-      setSelectedRows([]); setSelected(row); setSelMode('cell')
+    const ci = colIndex.get(col)
+    const inside = sparseCells.has(`${row}\u0000${col}`)
+      || (!!cellRange && ci != null && row >= cellRange.r1 && row <= cellRange.r2 && ci >= cellRange.c1 && ci <= cellRange.c2)
+    // 单元格查看器跟右键的这一格走，但不打断已经选好的矩形块（复制仍按整块来）
+    onActiveCell?.({ row, col })
+    if (!inside) {
+      setSelectedRows([]); setSelectedCols([]); setSelected(null)
+      if (sparseCells.size) setSparseCells(new Set())
+      setCellAnchor({ row, col }); setActiveCell({ row, col })
+      setSelMode('cell')
     }
     setMenu({ x: e.clientX, y: e.clientY, row, col })
   }
@@ -420,7 +651,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       // 否则下面 preventDefault 会把整格（几千字符的 JSON）塞进剪贴板，看起来就像「选中的没复制上」。
       const sel = window.getSelection()
       if (sel && !sel.isCollapsed && sel.toString().trim() && el.contains(sel.anchorNode)) return
-      if (!selectedCols.length && !selectedRows.length && selected == null && !activeCell) return
+      if (!selectedCols.length && !selectedRows.length && selected == null && !activeCell && !sparseCells.size) return
       e.preventDefault(); e.stopPropagation()
       copySelection()
     }
@@ -444,8 +675,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')) return
       // 最后一次点击在对象树里 → 这组 C/V 属于树（粘表），让 Sidebar 处理
       if (getFocusArea() === 'tree' || e.defaultPrevented) return
-      const rowAt = activeCell ? activeCell.row : (selMode === 'row' ? (selectedRowList()[0] ?? null) : selected)
-      const colAt = activeCell && selMode === 'cell' ? activeCell.col : (visibleColumns[0] || baseColumns[0])
+      const rowAt = cellRange ? cellRange.r1 : activeCell ? activeCell.row : (selMode === 'row' ? (selectedRowList()[0] ?? null) : selected)
+      const colAt = cellRange ? visibleColumns[cellRange.c1] : activeCell && selMode === 'cell' ? activeCell.col : (visibleColumns[0] || baseColumns[0])
       const rowIdx = rowAt == null ? rows.length : rowAt
       e.preventDefault()
       // 抢占后别再让 Sidebar 的冒泡监听看到：否则「网格里粘数据」还会顺带弹「复制表为」
@@ -465,9 +696,15 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     if (!useVirtual) return
     const el = scrollRef.current
     if (!el) return
-    const start = Math.max(0, Math.floor(el.scrollTop / rowH) - OVERSCAN)
+    let start = Math.max(0, Math.floor(el.scrollTop / rowH) - OVERSCAN)
     const count = Math.ceil(el.clientHeight / rowH) + OVERSCAN * 2
-    const end = Math.min(rows.length, start + count)
+    // 兜底：数据变短后旧 scrollTop 可能超出总高度（顶部占位虚高时浏览器不会自己夹回去），
+    // 夹到最后一屏，保证窗口里始终有行可渲染
+    if (start >= rows.length && rows.length > 0) {
+      start = Math.max(0, Math.ceil(rows.length - count))
+      if (el.scrollTop > start * rowH) el.scrollTop = start * rowH
+    }
+    const end = Math.min(rows.length, Math.max(start, start + count))
     setRange(prev => (prev.start === start && prev.end === end ? prev : { start, end }))
   }, [useVirtual, rowH, rows.length])
 
@@ -480,6 +717,23 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   }, [rows, useVirtual, columns.length, rowH])
 
   useEffect(() => { recompute() }, [recompute])
+  /**
+   * 翻页 / 切换每页行数 / 结果集行数变化时滚回顶部。
+   * 否则旧滚动位置会落在新数据范围之外：虚拟窗口的 start 超过新 rows.length，一条可见行都算不出来，
+   * 而巨大的顶部占位又把 scrollHeight 撑得很大、浏览器不会自动把 scrollTop 夹回去 —— 界面就白成一片。
+   * 注意只在「偏移量或总行数」变化时重置：单元格补丁（rows 引用变、行数不变）不能把用户滚回顶部。
+   */
+  const dataKeyRef = useRef('')
+  useEffect(() => {
+    const key = `${rowOffset}:${rows.length}`
+    const prev = dataKeyRef.current
+    dataKeyRef.current = key
+    if (!prev || prev === key || !useVirtual) return
+    const el = scrollRef.current
+    if (!el) return
+    el.scrollTop = 0
+    recompute()
+  }, [rowOffset, rows.length, useVirtual, recompute])
   useEffect(() => {
     const el = scrollRef.current
     if (!el || !useVirtual) return
@@ -508,7 +762,10 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
             : cell && row ? [row] : []
           if (!picked.length && !selectedCols.length) { toast(t('请先在网格中选中单元格'), 'err'); break }
           if (fmt === 'tab') {
-            if (selectedCols.length) {
+            if (sparseCells.size) {
+              const { text, count } = sparseSelectionText()
+              if (count) void copy(text, count > 1 ? t('已复制 {n} 个单元格', { n: count }) : t('已复制单元格'))
+            } else if (selectedCols.length) {
               const cols = selectedCols.filter(c => visibleColumns.includes(c))
               void copy(rows.map(r => cols.map(c => cellText(r[c])).join('\t')).join('\n'), t('已复制 {n} 列', { n: cols.length }))
             } else void copy(picked.map(r => columns.map(c => cellText(r[c])).join('\t')).join('\n'), t('已复制'))
@@ -555,7 +812,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
           break
         }
         case 'exportResult':
-          exportAll((d.format || 'csv') as 'csv' | 'json' | 'sql')
+          void exportRows((d.format || 'xlsx') as ExportFmt)
           break
         case 'find': case 'findReplace':
           // 工具栏按钮已去掉：Ctrl+F 在结果集上按才打开这条查找条
@@ -572,8 +829,10 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const commit = async () => {
     const cell = editing
     setEditing(null)
+    setEditingDirty(false)
     if (!cell || !ctx || readOnly) return
     const { row, col, initial } = cell
+    const draft = draftRef.current
     if (draft === initial) return
     const value = draft === 'NULL' ? null : draft
     // ObjectId 是文档身份，`$set` 时会被主进程剔掉，暂存了也提交不了；直接说清楚，别让它进待应用队列
@@ -581,6 +840,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       toast(t('_id 由数据库生成，不支持修改'), 'info')
       return
     }
+    // 列类型校验：非法值不进暂存队列，避免写库时被数据库静默转换成 0 而界面还报成功
+    const invalid = validateCellValue(value, columnTypes[col], t)
+    if (invalid) { toast(`${col}: ${invalid}`, 'err'); return }
     // 新增行无论哪种编辑模式都只在本地暂存：整行在点 ✓ 时拼成一条 INSERT
     if (isNewRow(row)) {
       setLocalRows(prev => prev.map((r, i) => i === row ? { ...r, [col]: value } : r))
@@ -609,12 +871,14 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const flushEditing = () => {
     if (!editingDirty || !editing) return Object.values(pending)
     const { row, col } = editing
+    const draft = draftRef.current
     const value = draft === 'NULL' ? null : draft
     const next = { ...pending, [`${row}:${col}`]: { row, col, value } }
     if (!isNewRow(row) && !delRows.includes(row)) {
       setLocalRows(prev => prev.map((r, i) => i === row ? { ...r, [col]: value } : r))
     }
     setEditing(null)
+    setEditingDirty(false)
     return Object.values(next)
   }
 
@@ -623,6 +887,12 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     if (!ctx || readOnly) return
     const cells = flushEditing()
     if (!cells.length && !newRows.length && !delRows.length) { toast(t('没有待应用的修改'), 'info'); return }
+    // 提交前统一校验：粘贴/批量填入的值不经过 commitCell，必须在这里兜底，
+    // 否则非法文本会被数据库静默转换（DECIMAL←'abc' 变 0）而界面报「已应用」
+    for (const c of cells) {
+      const invalid = validateCellValue(c.value, columnTypes[c.col], t)
+      if (invalid) { setSelected(c.row); toast(`${c.col}: ${invalid}`, 'err'); return }
+    }
     const pks = tm?.primaryKeys?.length ? tm.primaryKeys : baseColumns.slice(0, 1)
     // 无模式集合（MongoDB）不能按采样出的字段做 NOT NULL 校验：没填的字段本来就可以不存在
     const schemaless = tm?.kind === 'collection'
@@ -642,6 +912,12 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         setSelected(idx)
         toast(t('{c} 不能为空，请先填写', { c: missing.name }), 'err')
         return
+      }
+      // 类型校验：新增行里填的非法数字/日期不能悄悄写进库
+      for (const c of baseColumns) {
+        const v = localRows[idx]?.[c]
+        const invalid = validateCellValue(v, columnTypes[c], t)
+        if (invalid) { setSelected(idx); toast(`${c}: ${invalid}`, 'err'); return }
       }
     }
     let ok = 0, fail = 0, firstErr = '', autoSkipped = 0
@@ -688,7 +964,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   /** 丢弃暂存修改，恢复原始值 */
   const cancelPending = () => {
     if (!pendingCount && !editingDirty) return
-    setPending({}); setNewRows([]); setDelRows([]); setEditing(null); setPastedAuto({})
+    setPending({}); setNewRows([]); setDelRows([]); setEditing(null); setEditingDirty(false); setPastedAuto({})
     setLocalRows(sourceRows)
     toast(t('已取消 {n} 处暂存修改', { n: pendingCount }), 'info')
   }
@@ -750,13 +1026,15 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     setSelected(idx)
     // 新增行必须是唯一焦点：残留的整行/整列选区会让 Ctrl+V 的落点判断跑到别的行上去
     setSelectedRows([]); setSelectedCols([]); setSelMode('cell')
+    if (sparseCells.size) setSparseCells(new Set())
     setActiveCell({ row: idx, col: visibleColumns[0] ?? cols[0] })
+    setCellAnchor({ row: idx, col: visibleColumns[0] ?? cols[0] })
     setTimeout(() => { const el = scrollRef.current; if (el) el.scrollTop = el.scrollHeight }, 40)
   }
 
   /** −：标记选中行待删除；如果这行本身就是刚新增的，直接撤掉 */
   const deleteStagedRow = (idx?: number) => {
-    const i = idx ?? selected
+    const i = idx ?? selected ?? activeCell?.row ?? null
     if (i == null) { toast(t('请先在网格中选中一行'), 'info'); return }
     if (isNewRow(i)) {
       setLocalRows(prev => prev.filter((_, k) => k !== i))
@@ -791,10 +1069,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   }
 
   const deleteSelected = async () => {
-    if (selected == null || !ctx) return
+    const idx = selected ?? activeCell?.row ?? null
+    if (idx == null || !ctx) return
     const key: any = {}
     const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
-    for (const k of pks) key[k] = rows[selected][k]
+    for (const k of pks) key[k] = rows[idx][k]
     if (!(await confirmOk({ tone: 'warning', message: (`${t('确定删除这一行吗？')}\n${t('定位条件：')}${JSON.stringify(key)}`) }))) return
     const res = await window.api.data.remove(ctx.connId, ctx.database, ctx.table, key)
     if (res.ok) { toast(m(res.message), 'ok'); setSelected(null); onChanged?.() }
@@ -806,46 +1085,129 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
    */
   const addRow = () => { addStagedRow() }
 
-  /** 查找命中项（行号 + 列名）：只用结果集自己查找条里的词，不再借用编辑器查找条。 */
+  /** 查找命中项（字段名 + 单元格值）：字段名命中记 row = -1，单元格命中记行号 + 列名。 */
   const findQuery = findText.trim()
   const hits = useMemo(() => {
+    if (!findQuery) return [] as Array<{ row: number; col: string }>
     const q = findQuery.toLowerCase()
-    if (!q) return [] as Array<{ row: number; col: string }>
-    const out: Array<{ row: number; col: string }> = []
-    rows.forEach((r, ri) => columns.forEach(c => {
-      const raw = cellText(r[c])
-      if (useRegex) {
-        try {
-          const re = new RegExp(q, 'i')
-          if (re.test(raw)) out.push({ row: ri, col: c })
-        } catch { /* 正则未写完时忽略 */ }
-      } else if (wholeWord) {
-        const re = new RegExp(`(^|\\W)${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\W|$)`, 'i')
-        if (re.test(raw)) out.push({ row: ri, col: c })
-      } else if (raw.toLowerCase().includes(q)) {
-        out.push({ row: ri, col: c })
+    // 全字匹配的词边界：
+    // 1) 字母 / 数字 / 下划线（含中文等 Unicode 文字，\p{L}\p{N}）都算词内字符；
+    // 2) 连字符 / 斜杠 / 点 / 冒号 / @ / # 这类连接符，若另一侧还连着词内字符
+    //    （URL 路径 /2025/9/1/、日期 2025/9/1、UUID、小数、id-1、王兰-1），也算同一个词里。
+    // 这样搜「1」不会命中 URL / 日期 / 王兰1 里的 1，搜「王」不会命中 王兰 / 王继伟，
+    // 而 1、status=1、(1)、a 1 b、world. 这类独立成词的仍能命中。
+    const WORD = /[\p{L}\p{N}_]/u
+    const JOINER = '-/.:@#'
+    const wordBoundary = (raw: string, s: number, e: number) => {
+      const blocked = (i: number, dir: number) => {
+        const ch = raw[i]
+        if (ch === undefined) return false
+        if (WORD.test(ch)) return true
+        if (!JOINER.includes(ch)) return false
+        const next = raw[i + dir]
+        return next !== undefined && WORD.test(next)
       }
+      return !blocked(s - 1, -1) && !blocked(e, 1)
+    }
+    let re: RegExp | null = null
+    let reG: RegExp | null = null
+    if (useRegex) {
+      // 正则用原始大小写（toLowerCase 会把 \D、[A-Z] 这类语义改掉），忽略大小写交给 i 标志
+      try {
+        re = new RegExp(findQuery, 'i')
+        if (wholeWord) reG = new RegExp(findQuery, 'gi')
+      } catch { return [] as Array<{ row: number; col: string }> }
+    }
+    const match = (raw: string) => {
+      if (re) {
+        if (!wholeWord) return re.test(raw)
+        // 正则 + 全字匹配：逐个命中检查整词边界（DBX 的 wholeWord 与 regexp 可同开）
+        for (const m of raw.matchAll(reG!)) {
+          if (!m[0]) continue
+          if (wordBoundary(raw, m.index!, m.index! + m[0].length)) return true
+        }
+        return false
+      }
+      if (wholeWord) {
+        const low = raw.toLowerCase()
+        for (let from = 0; ;) {
+          const i = low.indexOf(q, from)
+          if (i < 0) return false
+          if (wordBoundary(raw, i, i + q.length)) return true
+          from = i + 1
+        }
+      }
+      return raw.toLowerCase().includes(q)
+    }
+    const out: Array<{ row: number; col: string }> = []
+    // 字段名（表头）也参与查找：命中排在前面，跳转时高亮表头
+    columns.forEach(c => { if (match(c)) out.push({ row: -1, col: c }) })
+    rows.forEach((r, ri) => columns.forEach(c => {
+      if (match(cellText(r[c]))) out.push({ row: ri, col: c })
     }))
     return out
   }, [rows, columns, findQuery, useRegex, wholeWord])
   /** 命中单元格查表：渲染时逐格判断，比每次 includes 一遍 hits 快 */
-  const hitSet = useMemo(() => new Set(hits.map(h => `${h.row}\u0000${h.col}`)), [hits])
+  const hitSet = useMemo(() => new Set(hits.filter(h => h.row >= 0).map(h => `${h.row}\u0000${h.col}`)), [hits])
+  /** 字段名命中集合（高亮对应表头） */
+  const colHitSet = useMemo(() => new Set(hits.filter(h => h.row < 0).map(h => h.col)), [hits])
   /** 当前跳到的那一处命中：在满屏黄底里用橙底单独标出，否则点「下一个」看不出落在哪格 */
   const currentHit = hits.length ? hits[hitIndex % hits.length] : null
+  /**
+   * 把命中项滚进可视区：水平按表头 th 的 x 位置把命中列滚出来（行号列 sticky 在左要让开），
+   * 垂直按行位置滚（虚拟滚动算 scrollTop，非虚拟直接量 DOM 行），已完整可见时不动，避免连续跳转时乱抖。
+   */
+  const scrollHitIntoView = (hit: { row: number; col: string }) => {
+    const sc = scrollRef.current
+    if (!sc) return
+    const sr = sc.getBoundingClientRect()
+    const th = [...sc.querySelectorAll<HTMLElement>('.dtable thead th[data-col]')].find(el => el.dataset.col === hit.col)
+    if (th) {
+      const r = th.getBoundingClientRect()
+      const rn = sc.querySelector<HTMLElement>('.dtable thead th.rownum')
+      const leftEdge = sr.left + (rn ? rn.getBoundingClientRect().width : 0)
+      if (r.left < leftEdge) sc.scrollLeft -= (leftEdge - r.left) + r.width
+      else if (r.right > sr.right) sc.scrollLeft += Math.min((r.right - sr.right) + r.width, r.left - leftEdge)
+    }
+    if (hit.row < 0) return
+    const thead = sc.querySelector<HTMLElement>('.dtable thead')
+    const headH = thead ? thead.getBoundingClientRect().height : 0
+    const viewTop = sr.top + headH
+    if (useVirtual) {
+      const rowTop = headH + hit.row * rowH
+      const rowBottom = rowTop + rowH
+      const viewStart = sc.scrollTop + headH
+      const viewEnd = sc.scrollTop + sc.clientHeight
+      if (rowTop < viewStart) sc.scrollTop = Math.max(0, rowTop - headH - rowH)
+      else if (rowBottom > viewEnd) sc.scrollTop = rowBottom - sc.clientHeight + rowH
+    } else {
+      const tr = sc.querySelector<HTMLElement>(`tbody tr[data-row="${hit.row}"]`)
+      if (tr) {
+        const r = tr.getBoundingClientRect()
+        if (r.top < viewTop) sc.scrollTop -= (viewTop - r.top) + rowH
+        else if (r.bottom > sr.bottom) sc.scrollTop += Math.min((r.bottom - sr.bottom) + rowH, r.top - viewTop)
+      }
+    }
+  }
   const gotoHit = (idx: number) => {
     const list = hits
     if (!list.length) return
     const n = ((idx % list.length) + list.length) % list.length
     setHitIndex(n)
-    setSelected(list[n].row)
-    if (useVirtual) {
-      const el = scrollRef.current
-      if (el) el.scrollTop = Math.max(0, list[n].row * rowH - el.clientHeight / 2)
-    }
+    const hit = list[n]
+    if (hit.row >= 0) setSelected(hit.row)
+    scrollHitIntoView(hit)
   }
+  // 查找词 / 全字 / 正则变化导致命中列表更新时，把当前命中滚进可视区（第一处命中常在屏幕外）
+  useEffect(() => {
+    if (!findOpen || !hits.length) return
+    scrollHitIntoView(hits[hitIndex % hits.length])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hits])
 
   const copy = async (text: string, label?: string) => {
-    await copyToClipboard(text, label)
+    // 写剪贴板成功后再弹 DBX 风格勾选卡片：失败时只有状态栏红字提示，不误报成功
+    if (await copyToClipboard(text, label)) useStore.getState().flashCopyToast(t('已添加到剪贴板'))
   }
 
   const rowAsCsv = (row: Record<string, any>) =>
@@ -906,6 +1268,14 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         ]
       },
       { id: 'paste', label: t('粘贴'), icon: 'edit', shortcut: 'Ctrl+V', disabled: !writable, onClick: () => void pasteInto(menu.row, menu.col) },
+      {
+        id: 'export', label: t('导出为'), icon: 'download', children: [
+          { id: 'ex.xlsx', label: t('Excel 工作簿…'), onClick: () => void exportRows('xlsx') },
+          { id: 'ex.csv', label: t('CSV 文件…'), onClick: () => void exportRows('csv') },
+          { id: 'ex.json', label: t('JSON 文件…'), onClick: () => void exportRows('json') },
+          { id: 'ex.sql', label: t('INSERT 语句…'), onClick: () => void exportRows('sql') }
+        ]
+      },
       ...(onViewCell ? [{ kind: 'sep' as const }, { id: 'view', label: t('查看单元格内容'), icon: 'search' as const, onClick: onViewCell }] : [])
     ]
   }
@@ -916,7 +1286,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     const c = headerMenu.col
     return [
       { id: 'hm.copy', label: t('复制整列'), icon: 'copy', onClick: () => {
-        setSelectedCols([c]); setSelectedRows([]); setSelected(null)
+        setSelectedCols([c]); setSelectedRows([]); setSelected(null); setCellAnchor(null); setActiveCell(null)
+        setSparseCells(new Set())
         void copy(rows.map(r => cellText(r[c])).join('\n'), t('已复制 {n} 列', { n: 1 }))
       } },
       { kind: 'sep' },
@@ -1033,23 +1404,22 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     if (updated) onChanged?.()
   }
 
-  /** 导出当前结果集（CSV / JSON / SQL），触发浏览器下载 */
-  const exportAll = (fmt: 'csv' | 'json' | 'sql') => {
-    const tbl = tableName || ctx?.table || 'result'
-    let body = ''
-    if (fmt === 'csv') body = [columns.join(','), ...rows.map(r => columns.map(c => {
-      const s = cellText(r[c]); return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
-    }).join(','))].join('\n')
-    else if (fmt === 'json') body = JSON.stringify(rows, null, 2)
-    else body = rows.map(r => rowAsInsert(r)).join('\n')
-    const mime = fmt === 'json' ? 'application/json' : fmt === 'csv' ? 'text/csv' : 'text/plain'
-    const blob = new Blob([fmt === 'csv' ? '\ufeff' + body : body], { type: `${mime};charset=utf-8` })
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = `${tbl}_${new Date().toISOString().slice(0, 10)}.${fmt === 'sql' ? 'sql' : fmt}`
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(a.href), 3000)
-    toast(t('已导出 {name}', { name: a.download }), 'ok')
+  /**
+   * 导出当前结果集（Excel / CSV / JSON / INSERT SQL）。
+   * 走主进程的原生保存对话框，用户能在对话框里改格式（改了扩展名就按扩展名写）。
+   * 查询结果集的行是分页后的，必须交给外层用完整结果导出，否则只会导出当前页。
+   */
+  const exportRows = async (fmt: ExportFmt) => {
+    if (onExport) { onExport(fmt); return }
+    const name = tableName || ctx?.table || 'result'
+    const stamp = new Date().toISOString().slice(0, 10)
+    const path = await window.api.file.savePath(`${name}_${stamp}.${fmt}`, EXPORT_FILTERS)
+    if (!path) return
+    const real = formatOfPath(path, fmt)
+    // INSERT 脚本的标识符引号要跟连接方言一致，否则 MySQL 上 `"t"` 会被当成字符串
+    const dialect = useStore.getState().connections.find(c => c.id === ctx?.connId)?.type
+    const res = await window.api.file.writeData(path, rows, real, name, dialect)
+    toast(res.ok ? t('已导出 {n} 行', { n: rows.length.toLocaleString() }) : res.message, res.ok ? 'ok' : 'err')
   }
 
   const pages = total != null ? Math.max(1, Math.ceil(total / pageSize)) : 1
@@ -1057,11 +1427,17 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const renderRow = (r: Record<string, any>, ri: number, absoluteIndex: number) => {
     // 每行只算一次，单元格里直接复用
     const isNew = newSet.has(absoluteIndex)
+    // 多选时只高亮 selectedRows 里的行，避免「高亮行 ≠ 待复制/删除行」
+    const rowHl = selectedRows.length ? isRowSelected(absoluteIndex) : selected === absoluteIndex
+    // 块选区跨到的行整行压一层浅底（DBX 的做法，光标行不单独打行号色条）
+    const inBand = !!cellRange && absoluteIndex >= cellRange.r1 && absoluteIndex <= cellRange.r2
+    // Ctrl 离散点选：不铺行底带、不画外框，由每个选中格各自描边（对齐 DBX sparse 选区）
+    const sparse = sparseCells.size > 0
     return (
-    <tr key={absoluteIndex} className={[selected === absoluteIndex ? 'selected' : '', selectedRows.length > 1 && isRowSelected(absoluteIndex) ? 'multisel' : '', isNew ? 'row-new' : '', delSet.has(absoluteIndex) ? 'row-del' : ''].filter(Boolean).join(' ')} onClick={e => clickRow(absoluteIndex, e)}>
+    <tr key={absoluteIndex} data-row={absoluteIndex} className={[rowHl ? 'selected' : '', selectedRows.length > 1 && isRowSelected(absoluteIndex) ? 'multisel' : '', inBand ? 'cell-band' : '', isNew ? 'row-new' : '', delSet.has(absoluteIndex) ? 'row-del' : ''].filter(Boolean).join(' ')}>
       {settings.showRowNumbers && <td className="rownum" title={t('点击选中整行，Ctrl 加选、Shift 连选')}
         onClick={e => { e.stopPropagation(); clickRowNum(absoluteIndex, e) }}>
-        {(selected === absoluteIndex || isRowSelected(absoluteIndex)) && <span className="row-marker">▶</span>}
+        {rowHl && <span className="row-marker">▶</span>}
         {isNew ? '*' : baseOffset + absoluteIndex + 1}
       </td>}
       {visibleColumns.map(c => {
@@ -1070,21 +1446,42 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         const isEditing = editing?.row === absoluteIndex && editing.col === c
         const isActive = !!activeCell && activeCell.row === absoluteIndex && activeCell.col === c
         const isDirty = !!pending[`${absoluteIndex}:${c}`]
-        return <td key={c} className={[isEditing ? 'editing' : '', d.isNull ? 'null' : '', isNumericCol(c) ? 'num' : '', isActive ? 'cell-active' : '', isDirty ? 'dirty' : '', selectedCols.includes(c) ? 'col-selected' : '', hitSet.has(`${absoluteIndex}\u0000${c}`) ? 'hl' : '', currentHit && currentHit.row === absoluteIndex && currentHit.col === c ? 'hl-active' : ''].filter(Boolean).join(' ')}
+        const ci = colIndex.get(c) ?? -1
+        const inSel = sparse
+          ? sparseCells.has(`${absoluteIndex}\u0000${c}`)
+          : !!cellRange && ci >= cellRange.c1 && ci <= cellRange.c2
+            && absoluteIndex >= cellRange.r1 && absoluteIndex <= cellRange.r2
+        // 块外沿只在选区边界上描边，块内部保持格线
+        const edges = inSel && cellRange && !sparse
+          ? [absoluteIndex === cellRange.r1 ? 'sel-t' : '', absoluteIndex === cellRange.r2 ? 'sel-b' : '',
+            ci === cellRange.c1 ? 'sel-l' : '', ci === cellRange.c2 ? 'sel-r' : ''].filter(Boolean).join(' ')
+          : ''
+        return <td key={c} className={[isEditing ? 'editing' : '', d.isNull ? 'null' : '', isNumericCol(c) ? 'num' : '', inSel ? 'cell-selected' : '', sparse && inSel ? 'sel-sparse' : '', edges, isActive ? 'cell-active' : '', isDirty ? 'dirty' : '', selectedCols.includes(c) ? 'col-selected' : '', hitSet.has(`${absoluteIndex}\u0000${c}`) ? 'hl' : '', currentHit && currentHit.row === absoluteIndex && currentHit.col === c ? 'hl-active' : ''].filter(Boolean).join(' ')}
           title={d.text}
           style={finalWidths[c] ? { maxWidth: finalWidths[c] } : undefined}
-          onClick={e => { clickRow(absoluteIndex, e); setActiveCell({ row: absoluteIndex, col: c }); onActiveCell?.({ row: absoluteIndex, col: c }); setSelMode('cell') }}
+          onMouseDown={e => {
+            if (e.button !== 0) return
+            // 编辑框里按下是拖选文字，不是拉选区
+            if ((e.target as HTMLElement).closest?.('input, textarea')) return
+            e.stopPropagation()
+            // Ctrl/Cmd+点击：离散多选（对齐 DBX），不进入拖选
+            if (e.ctrlKey || e.metaKey) { toggleSparseCell(absoluteIndex, c); return }
+            selectCell(absoluteIndex, c, e.shiftKey)
+            dragSelect.current = true
+            document.body.classList.add('grid-selecting')
+          }}
+          onMouseEnter={() => { if (dragSelect.current) selectCell(absoluteIndex, c, true) }}
           onContextMenu={e => openCellMenu(absoluteIndex, c, e)}
           onDoubleClick={() => {
             // 双击进入编辑（查询结果集在可定位主键时同样可改，对齐 Navicat）
             if (readOnly || !ctx) return
             const init = d.isNull ? '' : d.text
+            draftRef.current = init
+            setEditingDirty(false)
             setEditing({ row: absoluteIndex, col: c, initial: init })
-            setDraft(init)
-          }}
-          onKeyDown={e => { if (isEditing) { if (e.key === 'Enter') void commit(); if (e.key === 'Escape') setEditing(null) } }}>
+          }}>
           {isEditing
-            ? <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} onBlur={() => void commit()} />
+            ? <CellEditor initial={editing?.initial ?? ''} onInput={onDraftInput} onCommit={() => void commit()} onCancel={cancelEditing} />
             : d.text}
         </td>
       })}
@@ -1099,8 +1496,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       {findOpen && <div className="findbar-inline">
         <Icon name="search" size={13} color="var(--fg-3)" />
         <input className="input" placeholder={t('查找内容')} value={findText} onChange={e => { setFindText(e.target.value); setHitIndex(0) }} autoFocus />
-        <button className={`btn ghost ${useRegex ? 'primary' : ''}`} style={{ fontSize: 11, padding: '2px 7px' }} title={t('按正则表达式查找')} onClick={() => setUseRegex(v => !v)}>.*</button>
-        <button className={`btn ghost ${wholeWord ? 'primary' : ''}`} style={{ fontSize: 11, padding: '2px 7px' }} title={t('全字匹配')} onClick={() => setWholeWord(v => !v)}>ab</button>
+        <button className={`btn ghost ${useRegex ? 'primary' : ''}`} style={{ fontSize: 11, padding: '2px 7px' }} title={t('按正则表达式查找')} aria-pressed={useRegex} onClick={() => { setUseRegex(v => !v); setHitIndex(0) }}>.*</button>
+        <button className={`btn ghost ${wholeWord ? 'primary' : ''}`} style={{ fontSize: 11, padding: '2px 7px' }} title={t('全字匹配')} aria-pressed={wholeWord} onClick={() => { setWholeWord(v => !v); setHitIndex(0) }}>ab</button>
         <span className="hint">{hits.length ? t('{i} / {n}', { i: (hitIndex % hits.length) + 1, n: hits.length }) : t('无匹配')}</span>
         <button className="btn ghost" onClick={() => gotoHit(hitIndex - 1)}>◀</button>
         <button className="btn ghost" onClick={() => gotoHit(hitIndex + 1)}>▶</button>
@@ -1112,7 +1509,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
             <tr>
               {settings.showRowNumbers && <th className="rownum" style={{ minWidth: 44 }}>#</th>}
               {visibleColumns.map(c => (
-                <th key={c} className={selectedCols.includes(c) ? 'col-selected' : ''}
+                <th key={c} data-col={c}
+                  className={[selectedCols.includes(c) ? 'col-selected' : '', colHitSet.has(c) ? 'th-hit' : '', currentHit && currentHit.row < 0 && currentHit.col === c ? 'th-hit-active' : ''].filter(Boolean).join(' ')}
                   title={columnTypes[c] ? `${c} · ${columnTypes[c]}` : t('点击选择整列，右键排序')}
                   style={finalWidths[c] ? { width: finalWidths[c], minWidth: finalWidths[c], maxWidth: finalWidths[c] } : undefined}
                   onClick={e => clickHeader(c, e)}
@@ -1170,7 +1568,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       {total != null && <div className="rec-nav">
         {!readOnly && ctx && <>
           <button className="btn ghost icon" onClick={() => void addRow()} title={t('添加记录 ＋')}><Icon name="plus" size={13} /></button>
-          <button className="btn ghost icon" onClick={() => { if (stageEdits) deleteStagedRow(); else void deleteSelected() }} disabled={selected == null} title={t('删除记录 −')}><Icon name="minusCircle" size={13} /></button>
+          <button className="btn ghost icon" onClick={() => { if (stageEdits) deleteStagedRow(); else void deleteSelected() }} disabled={selected == null && !activeCell} title={t('删除记录 −')}><Icon name="minusCircle" size={13} /></button>
           {pendingCount + (editingDirty ? 1 : 0) > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: pendingCount + (editingDirty ? 1 : 0) })}</span>}
           <button className="btn ghost icon" disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()} title={t('应用 ✓')}><Icon name="check" size={13} color="var(--green)" /></button>
           <button className="btn ghost icon" disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={cancelPending} title={t('取消 ✕')}><Icon name="close" size={12} /></button>

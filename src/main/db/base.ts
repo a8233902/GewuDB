@@ -299,8 +299,12 @@ export function sanitize(value: any): any {
 
 /**
  * 清洗整行（热路径）。
- * 数据库返回的行 99% 是「一层扁平对象 + 原始类型」。这里先线性探测，
- * 整行都是原始类型就直接浅拷贝，不做递归。
+ * 数据库返回的行 99% 是「一层扁平对象 + 原始类型」。
+ *
+ * 大结果集优化：先做**整行探测**，若这一行全是原始值（含 null），
+ * 直接复用驱动返回的行对象，不再逐列 Object.keys + 新建对象。
+ * 这一步对 5 万行能省掉 25 万次属性拷贝和同等数量的对象分配；
+ * 只有出现 Date / Buffer / bigint / 嵌套对象时才走逐格清洗。
  */
 export function sanitizeRows(rows: any[]): Record<string, any>[] {
   const out: Record<string, any>[] = new Array(rows.length)
@@ -309,6 +313,15 @@ export function sanitizeRows(rows: any[]): Record<string, any>[] {
     if (r === null || typeof r !== 'object') { out[i] = r; continue }
     if (Array.isArray(r)) { out[i] = sanitize(r); continue }
     const keys = Object.keys(r)
+    // 整行探测：全是原始值就原样复用（它们本来就结构化克隆安全）
+    let plain = true
+    for (let k = 0; k < keys.length; k++) {
+      const v = (r as any)[keys[k]]
+      if (v === null || v === undefined) continue
+      const t = typeof v
+      if (t !== 'string' && t !== 'number' && t !== 'boolean') { plain = false; break }
+    }
+    if (plain) { out[i] = r; continue }
     const o: Record<string, any> = {}
     for (let k = 0; k < keys.length; k++) {
       const key = keys[k]
@@ -325,14 +338,20 @@ export function sanitizeRows(rows: any[]): Record<string, any>[] {
   return out
 }
 
-/** 列名统一为字符串 */
+/**
+ * 列名统一为字符串。
+ *
+ * 大结果集优化：绝大多数结果集是同构的（同一 SELECT 列固定），
+ * 抽样前若干行即可定论；不再对 5 万行逐行 Object.keys()。
+ * 抽样发现异构时才回退到全量并集（Mongo 无模式集合等场景）。
+ */
 export function columnsOf(rows: Record<string, any>[]): string[] {
   if (!rows.length) return []
   const first = rows[0] || {}
   const keys = Object.keys(first)
-  // 结果集列结构一致（同一 SELECT 必然如此）：键数相同即视为同构，省掉 20 万次 Set 插入
+  const probe = Math.min(rows.length, 64)
   let same = true
-  for (let i = 1; i < rows.length; i++) {
+  for (let i = 1; i < probe; i++) {
     const r = rows[i]
     if (!r || Object.keys(r).length !== keys.length) { same = false; break }
   }

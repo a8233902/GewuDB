@@ -7,8 +7,9 @@ import { SHORTCUT_DEFS, SHORTCUT_GROUPS, DEFAULT_SHORTCUTS, resolveShortcuts, co
 import { confirmAction } from './ConfirmDialog'
 import { isDirty } from '../utils/dirty'
 import type { AppSettings, StorageInfo, StorageKind } from '@shared/types'
+import { AboutPanel } from './AboutPanel'
 
-type Section = 'general' | 'editor' | 'data' | 'storage' | 'shortcuts'
+type Section = 'general' | 'editor' | 'data' | 'storage' | 'shortcuts' | 'about'
 
 /** 配色主题：与 styles.css 的 data-palette 一一对应（逐项对齐 DBX 的 theme palette，色卡取 DBX 的预览色）
  *  desc 说明「主色 + 底色倾向」，不点开也能知道这套配色是什么 */
@@ -66,7 +67,7 @@ const EDITOR_FONTS = [
   '"Consolas"', '"Courier New"', '"JetBrains Mono"', '"Cascadia Code"',
   '"Fira Code"', '"Source Code Pro"', '"SFMono-Regular"', 'monospace'
 ]
-const EDITOR_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24]
+const EDITOR_SIZES = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24]
 
 /** 快捷键设置（对齐 DBX）：可按名称/组合键搜索，点组合键进入录入态，Esc 取消，Delete 取消绑定 */
 function ShortcutSettings({ value, onChange }: { value?: Record<string, string>; onChange: (v: Record<string, string>) => void }) {
@@ -149,6 +150,12 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
   const { settings, setSettings, toast } = useStore()
   const { t } = useI18n()
   const [section, setSection] = useState<Section>('general')
+  // 菜单「关于 GewuDB」把设置面板切到关于页（避免与旧独立弹窗两套并存）
+  useEffect(() => {
+    const go = () => setSection('about')
+    window.addEventListener('gewudb:open-about', go)
+    return () => window.removeEventListener('gewudb:open-about', go)
+  }, [])
 
   /* —— 存储位置：日志 / 备份 / 导出 SQL / 配置统一一个可指定的根目录 —— */
   const [storage, setStorage] = useState<StorageInfo | null>(null)
@@ -293,7 +300,8 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
     { id: 'editor', label: t('编辑器'), icon: 'edit' },
     { id: 'data', label: t('数据'), icon: 'database' },
     { id: 'storage', label: t('存储'), icon: 'folder' },
-    { id: 'shortcuts', label: t('快捷键'), icon: 'keyboard' }
+    { id: 'shortcuts', label: t('快捷键'), icon: 'keyboard' },
+    { id: 'about', label: t('关于我们'), icon: 'info' }
   ]
 
   /** 开关：dbx 风格的胶囊 switch */
@@ -704,6 +712,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
           </>}
 
           {section === 'shortcuts' && <ShortcutSettings value={settings.shortcuts} onChange={v => update({ shortcuts: v })} />}
+          {section === 'about' && <AboutPanel />}
         </div>
       </div>
       <div className="modal-foot">

@@ -49,7 +49,7 @@ const api: IpcApi = {
     maintainTable: (id, db, table, op) => invoke('object:maintainTable', id, db, table, op),
   },
   query: {
-    run: (id, sql, db, runId, tabId) => invoke('query:run', id, sql, db, runId, tabId),
+    run: (id, sql, db, runId, tabId, continueOnError) => invoke('query:run', id, sql, db, runId, tabId, continueOnError),
     cancel: (id, runId, tabId) => invoke('query:cancel', id, runId, tabId),
     closeSession: (id, tabId) => invoke('query:closeSession', id, tabId),
     warmSession: (id, tabId) => invoke('query:warmSession', id, tabId),
@@ -162,7 +162,7 @@ const api: IpcApi = {
   file: {
     savePath: (name, filters) => invoke('file:savePath', name, filters),
     openPath: filters => invoke('file:openPath', filters),
-    writeData: (path, rows, format, tableName) => invoke('file:writeData', path, rows, format, tableName),
+    writeData: (path, rows, format, tableName, dialect) => invoke('file:writeData', path, rows, format, tableName, dialect),
     writeText: (path, content) => invoke('file:writeText', path, content),
     readText: (path: string) => invoke('file:readText', path)
   },
@@ -170,6 +170,8 @@ const api: IpcApi = {
     settings: () => invoke('app:settings'),
     saveSettings: s => invoke('app:saveSettings', s),
     version: () => invoke('app:version'),
+    checkUpdate: (url?: string) => invoke('app:checkUpdate', url),
+    systemInfo: () => invoke('app:systemInfo'),
     openExternal: url => invoke('app:openExternal', url),
     dataDir: () => invoke('app:dataDir'),
     openLogDir: () => invoke('app:openLogDir'),
@@ -203,6 +205,11 @@ const api: IpcApi = {
     const listener = (_e: any, p: any) => cb(p)
     ipcRenderer.on('job:progress', listener)
     return () => ipcRenderer.removeListener('job:progress', listener)
+  },
+  onTreeInvalidated(cb) {
+    const listener = () => cb()
+    ipcRenderer.on('tree:invalidated', listener)
+    return () => ipcRenderer.removeListener('tree:invalidated', listener)
   }
 }
 

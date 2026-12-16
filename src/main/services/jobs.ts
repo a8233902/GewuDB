@@ -64,6 +64,41 @@ function cellText(v: any): string {
   return String(v)
 }
 
+/**
+ * 类型感知的值相等判定。
+ *
+ * 数据传输/同步时源库与目标库返回的值类型未必一致：
+ *  - DECIMAL：源 `564.84`、目标 `564.8400`（精度串不同但数值相等）
+ *  - 数字列：源是 JS number 9、目标是字符串 '9'
+ * 旧代码用 String(a) !== String(b) 比较，把这类等价行全判成「待更新」，
+ * 991 行同数据也能报出 991 处变更。这里按列类型归一化后再比较。
+ */
+function valuesEqual(a: any, b: any, columnType?: string): boolean {
+  if (a === b) return true
+  // NULL / undefined / 空串：数据同步语义里都视为「无值」
+  const empty = (v: any) => v === null || v === undefined || v === ''
+  if (empty(a) || empty(b)) return empty(a) && empty(b)
+  const t = String(columnType || '').toUpperCase()
+  // 数值类：DECIMAL(12,2) 的 564.84 与 564.8400 必须相等
+  if (/^(TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BIT|NUMBER)/.test(t)) {
+    const na = Number(a), nb = Number(b)
+    if (Number.isFinite(na) && Number.isFinite(nb)) return na === nb
+  }
+  // 日期时间类：字符串与 Date、'2026-12-14' 与 '2026-12-14 00:00:00' 按时间戳归一
+  if (/^(DATE|DATETIME|TIMESTAMP|TIME|YEAR)/.test(t)) {
+    const da = new Date(a as any).getTime(), db = new Date(b as any).getTime()
+    if (Number.isFinite(da) && Number.isFinite(db)) return da === db
+  }
+  return String(a) === String(b)
+}
+
+/** 构建 列名→类型 的映射，供 valuesEqual 判定 */
+function columnTypeMap(meta: { columns: Array<{ name: string; type: string }> } | null | undefined): Map<string, string> {
+  const m = new Map<string, string>()
+  for (const c of meta?.columns || []) m.set(c.name, c.type)
+  return m
+}
+
 /** 推断列类型（导入建表用） */
 function inferType(values: any[], type: DbType): string {
   const nonNull = values.filter(v => v !== null && v !== undefined && v !== '')
@@ -879,12 +914,14 @@ export class JobEngine {
       // 字段级合并：目标已存在且非键列有差异的行 → UPDATE
       if (syncOptions.updateExisting) {
         const cmpCols = (syncOptions.columns?.length ? syncOptions.columns : sm.columns.map(c => c.name)).filter(c => !keys.includes(c))
+        // 按列类型比较：DECIMAL 尾零、数字/字符串差异不再误判为待更新
+        const srcTypes = columnTypeMap(sm), dstTypes = columnTypeMap(tm)
         for (const r of page.rows) {
           const t = targetMap.get(keyOf(r))
           if (!t) continue
           const changes: Array<{ column: string; from: any; to: any }> = []
           for (const c of cmpCols) {
-            if (String(t[c] ?? '') !== String(r[c] ?? '')) changes.push({ column: c, from: t[c], to: r[c] })
+            if (!valuesEqual(t[c], r[c], srcTypes.get(c) || dstTypes.get(c))) changes.push({ column: c, from: t[c], to: r[c] })
           }
           if (changes.length) {
             const key: any = {}
@@ -955,7 +992,7 @@ export class JobEngine {
     const meta = await a.tableMeta(db, table)
     const configs = Array.isArray(opts.configs) && opts.configs.length
       ? opts.configs
-      : recommendAll(meta.columns, conn.type, meta.primaryKeys)
+      : recommendAll(meta.columns, conn.type, meta.primaryKeys, meta.foreignKeys)
 
     const ctx = createContext()
     this.p(id, bi('准备外键数据', 'Loading foreign key values'), 0, total, table)
@@ -984,7 +1021,10 @@ export class JobEngine {
       const size = Math.min(batchSize, total - done)
       const chunk = generateRows(size, configs, ctx)
       const res = await a.insertMany(db, table, chunk)
-      if (!res.ok) throw new Error(res.message)
+      if (!res.ok) throw new Error(bi(
+        `生成数据写入失败：${res.message}（若为外键约束错误，请检查引用表是否有数据、生成配置是否选择了 foreignKey 类型）`,
+        `Failed to write generated data: ${res.message} (for FK errors, check that the referenced table has rows and the column uses the foreignKey rule)`
+      ))
       done += size
       this.p(id, bi('生成中', 'Generating'), done, total, bi(`${done} / ${total} 行`, `${done} / ${total} rows`))
     }
@@ -1269,6 +1309,8 @@ export class JobEngine {
 
     const objTotal = Math.max(1, tables.length + views.length + funcs.length + events.length)
     let objDone = 0
+    /** skipErrors 下真正跳过的对象数：完成提示必须按实际成功数报，不能按计划数虚报 */
+    let objSkipped = 0
     let rowsDone = 0
     const totalRows = tables.reduce((n, t) => n + (plan.data.get(t)?.filter(Boolean).length || 0), 0)
       || (meta?.rows || 0)
@@ -1281,11 +1323,19 @@ export class JobEngine {
       }
     }
 
+    /**
+     * 外键约束在整个「建表 + 导数据」阶段必须关闭：
+     * 备份 DDL 里外键是内联在 CREATE TABLE 的，按备份顺序建表时被引用的表可能还没建，
+     * 直接建会报 Cannot add foreign key constraint。Navicat 也是先关检查、最后统一打开。
+     * 放在覆盖阶段之前开启，覆盖阶段不再重复。
+     */
+    let fkChecksOff = false
+    if (mysqlLike) { await execMisc('SET FOREIGN_KEY_CHECKS=0'); fkChecksOff = true }
+    if (conn.type === 'sqlite') { await execMisc('PRAGMA foreign_keys=OFF'); fkChecksOff = true }
+
     // ——— 1) 覆盖阶段：先删掉同名对象（Navicat：Dropping existing objects for overwrite...） ———
     if (opts.clearFirst || opts.overwriteTables) {
       this.lg(id, '[Msg] Dropping existing objects for overwrite...')
-      if (mysqlLike) await execMisc('SET FOREIGN_KEY_CHECKS=0')
-      if (conn.type === 'sqlite') await execMisc('PRAGMA foreign_keys=OFF')
       for (const t of tables) {
         await this.gate(id)
         if (stopIfNeeded()) return
@@ -1301,8 +1351,6 @@ export class JobEngine {
       for (const ev of events) {
         try { await a.dropObject(db, 'event', ev); this.lg(id, `[Msg] Event dropped: ${ev}`) } catch (e) { log.warn('jobs', e); /* ignore */ }
       }
-      if (mysqlLike) await execMisc('SET FOREIGN_KEY_CHECKS=1')
-      if (conn.type === 'sqlite') await execMisc('PRAGMA foreign_keys=ON')
     } else if (opts.emptyTables) {
       this.lg(id, '[Msg] Emptying existing tables...')
       for (const t of tables) {
@@ -1312,44 +1360,66 @@ export class JobEngine {
 
     // ——— 2) 建对象阶段 ———
     this.lg(id, '[Msg] Creating objects...')
+    /** 实际建成（或已存在）的表：数据阶段只往这些表导入，跳过建表失败的表 */
+    const builtTables = new Set<string>()
     if (createTables) {
       if (mysqlLike && opts.useTransaction) await execMisc('START TRANSACTION')
       for (const t of plan.tables) {
         if (!tableSet.has(t.name)) continue
         await this.gate(id)
         if (stopIfNeeded()) return
+        let failed = false
         for (const st of t.ddl) {
           try { await a.query(st, db) } catch (e: any) {
             if (!opts.skipErrors) throw new Error(bi(`建表 ${t.name} 失败：${e?.message || e}`, `Failed to create table ${t.name}: ${e?.message || e}`))
+            failed = true
+            this.lg(id, `[ERR] Skip table ${t.name}: ${e?.message || e}`)
           }
         }
+        if (failed) { objSkipped++; continue }
+        builtTables.add(t.name)
         objDone++
         this.lg(id, `[Msg] Table created: ${t.name}`)
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, t.name)
       }
       for (const v of plan.views) {
         if (!viewSet.has(v.name)) continue
+        let failed = false
         for (const st of v.ddl) {
-          try { await a.query(st, db) } catch (e: any) { if (!opts.skipErrors) throw new Error(bi(`建视图 ${v.name} 失败：${e?.message || e}`, `Failed to create view ${v.name}: ${e?.message || e}`)) }
+          try { await a.query(st, db) } catch (e: any) {
+            if (!opts.skipErrors) throw new Error(bi(`建视图 ${v.name} 失败：${e?.message || e}`, `Failed to create view ${v.name}: ${e?.message || e}`))
+            failed = true
+          }
         }
+        if (failed) { objSkipped++; continue }
         objDone++
         this.lg(id, `[Msg] View created: ${v.name}`)
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, v.name)
       }
       for (const f of plan.routines) {
         if (!funcSet.has(f.name)) continue
+        let failed = false
         for (const st of f.ddl) {
-          try { await a.query(st, db) } catch (e: any) { if (!opts.skipErrors) throw new Error(bi(`建函数 ${f.name} 失败：${e?.message || e}`, `Failed to create function ${f.name}: ${e?.message || e}`)) }
+          try { await a.query(st, db) } catch (e: any) {
+            if (!opts.skipErrors) throw new Error(bi(`建函数 ${f.name} 失败：${e?.message || e}`, `Failed to create function ${f.name}: ${e?.message || e}`))
+            failed = true
+          }
         }
+        if (failed) { objSkipped++; continue }
         objDone++
         this.lg(id, `[Msg] Function created: ${f.name}`)
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, f.name)
       }
       for (const ev of plan.events) {
         if (!eventSet.has(ev.name)) continue
+        let failed = false
         for (const st of ev.ddl) {
-          try { await a.query(st, db) } catch (e: any) { if (!opts.skipErrors) throw new Error(bi(`建事件 ${ev.name} 失败：${e?.message || e}`, `Failed to create event ${ev.name}: ${e?.message || e}`)) }
+          try { await a.query(st, db) } catch (e: any) {
+            if (!opts.skipErrors) throw new Error(bi(`建事件 ${ev.name} 失败：${e?.message || e}`, `Failed to create event ${ev.name}: ${e?.message || e}`))
+            failed = true
+          }
         }
+        if (failed) { objSkipped++; continue }
         objDone++
         this.lg(id, `[Msg] Event created: ${ev.name}`)
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, ev.name)
@@ -1362,6 +1432,8 @@ export class JobEngine {
       try { await a.query(`USE ${q(db)}`) } catch (e) { log.warn('jobs', e); /* 部分驱动不支持 USE，退回逐批带库名 */ }
       if (mysqlLike && opts.useTransaction) await execMisc('START TRANSACTION')
       for (const t of tables) {
+        // createTables 开启时，只往真正建成的表导数据（skipErrors 跳过的表会被忽略）
+        if (createTables && !builtTables.has(t)) continue
         await this.gate(id)
         if (stopIfNeeded()) return
         const rows = plan.data.get(t) || []
@@ -1398,12 +1470,25 @@ export class JobEngine {
       try { await a.query(st, db) } catch (e) { log.warn('jobs', e); /* 忽略会话类语句失败 */ }
     }
 
+    // 所有表和的数据都就位后，统一恢复外键检查；这一步失败要让用户看见，
+    // 因为静默失败会让后续写入绕过约束，比还原本身失败更危险。
+    if (fkChecksOff) {
+      try {
+        if (mysqlLike) await a.query('SET FOREIGN_KEY_CHECKS=1', db)
+        if (conn.type === 'sqlite') await a.query('PRAGMA foreign_keys=ON', db)
+        fkChecksOff = false
+      } catch (e: any) {
+        throw new Error(bi(`恢复外键检查失败：${e?.message || e}`, `Failed to re-enable foreign key checks: ${e?.message || e}`))
+      }
+    }
+
     this.lg(id, '[Msg] Finished successfully')
     this.lg(id, '..................................................')
+    const skipTail = objSkipped ? bi(`，跳过 ${objSkipped} 个对象`, `, ${objSkipped} object(s) skipped`) : ''
     this.p(
-      id, bi('完成', 'Completed'), objDone, objTotal,
-      bi(`还原完成：${tables.length + views.length + funcs.length + events.length} 个对象 / ${rowsDone} 条记录`,
-        `Restore complete: ${tables.length + views.length + funcs.length + events.length} object(s) / ${rowsDone} record(s)`),
+      id, objSkipped ? bi('部分完成', 'Partially completed') : bi('完成', 'Completed'), objDone, objTotal,
+      bi(`还原完成：${objDone} 个对象 / ${rowsDone} 条记录${skipTail}`,
+        `Restore complete: ${objDone} object(s) / ${rowsDone} record(s)${skipTail}`),
       true
     )
   }
@@ -1551,12 +1636,50 @@ function sanitizeForExport(row: Record<string, any>): Record<string, any> {
   return out
 }
 
+/**
+ * 跨引擎类型映射：尽量保留源类型的精度/长度，避免传输后再同步时报「结构不同」。
+ * 实测问题：decimal(12,2)→decimal(18,4)、varchar(40)→nvarchar(255)、tinyint→bigint，
+ * 既丢精度又让下游差异比较误判。这里对常见类型做等比映射，无法表达时才降级。
+ */
 function mapType(src: string, target: DbType): string {
-  const s = src.toUpperCase()
-  if (/INT/.test(s)) return 'BIGINT'
-  if (/DECIMAL|NUMERIC|DOUBLE|FLOAT|REAL/.test(s)) return 'DECIMAL(18,4)'
-  if (/DATE|TIME/.test(s)) return target === 'mssql' ? 'DATETIME2' : 'DATETIME'
-  if (/TEXT|JSON/.test(s)) return target === 'mssql' ? 'NVARCHAR(MAX)' : 'TEXT'
+  const s = src.toUpperCase().trim()
+  // 整数：按位宽保留（TINYINT/SMALLINT/MEDIUMINT/INT/BIGINT）
+  if (/^\s*TINYINT\b/.test(s)) return 'TINYINT'
+  if (/^\s*SMALLINT\b/.test(s)) return 'SMALLINT'
+  if (/^\s*MEDIUMINT\b/.test(s)) return target === 'mssql' ? 'INT' : 'MEDIUMINT'
+  if (/^\s*BIGINT\b/.test(s)) return 'BIGINT'
+  if (/^\s*(INT|INTEGER)\b/.test(s)) return 'INT'
+  if (/\bBIT\s*\(\s*1\s*\)/.test(s) || /^BOOLEAN\b/.test(s)) return target === 'mssql' ? 'BIT' : 'TINYINT(1)'
+  // 定点/浮点：保留 (precision,scale)，缺省给 (18,4)
+  const dec = /^(?:DECIMAL|NUMERIC|DEC|FIXED)\s*\(\s*(\d+)\s*(?:,\s*(\d+))?\s*\)/.exec(s)
+  if (dec) {
+    const maxP = target === 'mssql' ? 38 : 65
+    const p = Math.min(Number(dec[1]) || 18, maxP)
+    const scale = Math.min(Number(dec[2] ?? 0), p)
+    return `DECIMAL(${p},${scale})`
+  }
+  if (/^(?:DECIMAL|NUMERIC|DEC|FIXED|DOUBLE|REAL|MONEY)/.test(s)) return 'DECIMAL(18,4)'
+  if (/^FLOAT/.test(s)) return 'FLOAT'
+  // 日期时间：DATE 与 DATETIME/TIMESTAMP 分开，避免把纯日期扩成带时分秒
+  if (/^(?:DATETIME2|TIMESTAMP)/.test(s)) return target === 'mssql' ? 'DATETIME2' : 'DATETIME'
+  if (/^DATE\b/.test(s)) return 'DATE'
+  if (/^TIME\b/.test(s)) return 'TIME'
+  if (/^YEAR\b/.test(s)) return target === 'mssql' ? 'SMALLINT' : 'YEAR'
+  // 大文本：各引擎写法不同，统一到可容纳 MAX 的类型
+  if (/^(?:LONGTEXT|MEDIUMTEXT|TINYTEXT|TEXT|JSON|CLOB|NVARCHAR\s*\(\s*MAX|VARCHAR\s*\(\s*MAX)/.test(s)) {
+    return target === 'mssql' ? 'NVARCHAR(MAX)' : 'LONGTEXT'
+  }
+  // 字符：保留长度，NVARCHAR 按目标决定 N 前缀（SQL Server 用 NVARCHAR 保中文）
+  const chr = /^(?:VAR)?CHAR\s*\(\s*(\d+)\s*\)/.exec(s)
+  if (chr) {
+    const n = Math.min(Number(chr[1]) || 255, target === 'mssql' ? 4000 : 16383)
+    if (/^NCHAR|^NVARCHAR/.test(s)) return `NVARCHAR(${n})`
+    if (target === 'mssql') return `NVARCHAR(${n})`
+    return `VARCHAR(${n})`
+  }
+  if (/^CHAR\b/.test(s)) return target === 'mssql' ? 'NCHAR(1)' : 'CHAR(1)'
+  // 二进制
+  if (/^(?:BLOB|LONGBLOB|MEDIUMBLOB|BINARY|VARBINARY|IMAGE)/.test(s)) return target === 'mssql' ? 'VARBINARY(MAX)' : 'LONGBLOB'
   return target === 'mssql' ? 'NVARCHAR(255)' : 'VARCHAR(255)'
 }
 
@@ -1599,11 +1722,15 @@ export async function previewSync(
   const inserts: Array<Record<string, any>> = []
   const updates: SyncPreview['samples']['updates'] = []
   let unchanged = 0
+  // 按列类型比较：源 DECIMAL 564.84 与目标 564.8400、number 9 与字符串 '9' 视为相等
+  const srcTypes = columnTypeMap(sm), dstTypes = columnTypeMap(tm)
   for (const r of srcPage.rows) {
     const t = dstMap.get(keyOf(r))
     if (!t) { inserts.push(r); continue }
     const changes: Array<{ column: string; from: any; to: any }> = []
-    for (const c of cmpCols) if (String(t[c] ?? '') !== String(r[c] ?? '')) changes.push({ column: c, from: t[c], to: r[c] })
+    for (const c of cmpCols) {
+      if (!valuesEqual(t[c], r[c], srcTypes.get(c) || dstTypes.get(c))) changes.push({ column: c, from: t[c], to: r[c] })
+    }
     if (changes.length) {
       const key: any = {}
       for (const k of keys) key[k] = r[k]

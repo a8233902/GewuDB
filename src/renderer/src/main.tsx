@@ -6,22 +6,28 @@ import { Sidebar } from './components/Sidebar'
 import { QueryEditor } from './components/QueryEditor'
 import { TableDataView } from './components/TableDataView'
 import { UtilityPanel, type PanelKind } from './components/UtilityPanel'
-import { JobWizard, type WizardKind } from './components/JobWizard'
-import { StructureSyncDialog } from './components/StructureSyncDialog'
-import { DataGeneratorDialog } from './components/DataGeneratorDialog'
-import { RestoreDialog } from './components/RestoreDialog'
-import { MonitorDialog } from './components/MonitorDialog'
-import { TableDesigner } from './components/TableDesigner'
+import type { WizardKind } from './components/JobWizard'
 import { ErrorBoundary } from './components/ErrorBoundary'
+/* 对话框/向导类组件按需加载：它们只在用户主动打开时才需要，
+   静态 import 会把生成器、同步、备份还原等重组件打进首屏包（实测渲染层 JS 2.08MB）。 */
+const JobWizard = React.lazy(() => import('./components/JobWizard').then(m => ({ default: m.JobWizard })))
+const StructureSyncDialog = React.lazy(() => import('./components/StructureSyncDialog').then(m => ({ default: m.StructureSyncDialog })))
+const DataGeneratorDialog = React.lazy(() => import('./components/DataGeneratorDialog').then(m => ({ default: m.DataGeneratorDialog })))
+const RestoreDialog = React.lazy(() => import('./components/RestoreDialog').then(m => ({ default: m.RestoreDialog })))
+const MonitorDialog = React.lazy(() => import('./components/MonitorDialog').then(m => ({ default: m.MonitorDialog })))
+const TableDesigner = React.lazy(() => import('./components/TableDesigner').then(m => ({ default: m.TableDesigner })))
+const BackupDialog = React.lazy(() => import('./components/BackupDialog').then(m => ({ default: m.BackupDialog })))
+/** 对话框加载中的轻量占位（只在首次打开该对话框的一瞬出现） */
+const ModalLazy = ({ children }: { children: React.ReactNode }) => <React.Suspense fallback={<div className="modal-lazy-loading" />}>{children}</React.Suspense>
 import { ContextMenu } from './components/ContextMenu'
 import { InputDialog } from './components/InputDialog'
 import { SaveQueryDialog } from './components/SaveQueryDialog'
 import { ConfirmHost, confirmAction } from './components/ConfirmDialog'
 import { BackupPanel } from './components/BackupPanel'
 import { ObjectListPanel } from './components/ObjectListPanel'
-import { BackupDialog } from './components/BackupDialog'
 import { WelcomeScreen } from './components/WelcomeScreen'
 import { HistoryPanel } from './components/HistoryPanel'
+import { UpdateDialog } from './components/UpdateDialog'
 import { isDirty } from './utils/dirty'
 import { getFocusArea } from './utils/uiFocus'
 import type { ConnectionConfig, HistoryEntry } from '@shared/types'
@@ -41,8 +47,51 @@ import './styles.css'
 const MemoQueryEditor = React.memo(QueryEditor)
 const MemoTableDataView = React.memo(TableDataView)
 
+/** LRU keep-alive 卸载后的轻量占位：点一下即激活并重建（查询结果小数据集已从 tab 缓存恢复） */
+function TabDormant({ title, onActivate }: { title: string; onActivate: () => void }) {
+  const { t } = useI18n()
+  return <div className="tab-dormant" onClick={onActivate}>
+    <Icon name="queryFile" size={22} color="var(--fg-3)" />
+    <div className="td-title">{title}</div>
+    <div className="td-note">{t('已暂停以节省内存，点击重新打开')}</div>
+  </div>
+}
+
+/**
+ * 复制成功浮层（对齐 DBX）：网格复制后底部居中弹出勾选卡片「已添加到剪贴板」。
+ * 独立订阅 copyToast，避免 App 因这次短暂浮层跟着整树重渲染。
+ */
+function CopyToastHost() {
+  const copyToast = useStore(s => s.copyToast)
+  if (!copyToast) return null
+  return <div key={copyToast.id} className="copy-toast" role="status" aria-live="polite">
+    <Icon name="check" size={52} color="#e3e3e3" strokeWidth={1.9} />
+    <span>{copyToast.text}</span>
+  </div>
+}
+
 export default function App() {
-  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore()
+  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, noticeHistory, clearNoticeHistory, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore()
+  /** 状态栏「消息历史」浮层：toast 4 秒消失后仍可回看最近的提示 */
+  const [msgHistoryOpen, setMsgHistoryOpen] = useState(false)
+  /** 检查更新：标题栏按钮在发现新版本时变蓝色「更新」（对齐 DBX） */
+  const [updateAvailable, setUpdateAvailable] = useState(false)
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
+  /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新 */
+  useEffect(() => window.api.onTreeInvalidated(() => useStore.getState().refreshTree()), [])
+  /** LRU keep-alive：只挂载最近访问的 N 个重型标签，其余用轻量占位，控制多标签 DOM/内存增长 */
+  const KEEP_ALIVE_LIMIT = Number(localStorage.getItem('gewudb.tabKeepAlive') || 20)
+  const [lruTabs, setLruTabs] = useState<string[]>(() => tabs.map(t => t.id))
+  useEffect(() => {
+    if (!activeTab || KEEP_ALIVE_LIMIT <= 0) return
+    setLruTabs(prev => {
+      const next = prev.filter(id => tabs.some(t => t.id === id) && id !== activeTab)
+      next.push(activeTab)
+      return next.slice(-KEEP_ALIVE_LIMIT)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab])
+  const tabMounted = (id: string) => KEEP_ALIVE_LIMIT <= 0 || lruTabs.includes(id) || id === activeTab
   /** 查询窗口底部状态栏的翻页 / 每页行数：交给当前查询标签处理（状态栏只负责显示） */
   const queryNav = (detail: Record<string, unknown>) =>
     window.dispatchEvent(new CustomEvent('gewudb:query-nav', { detail: { ...detail, tabId: activeTab } }))
@@ -370,6 +419,23 @@ export default function App() {
     }
   }
 
+  /** 标签栏容器（用于溢出渐隐提示） */
+  const tabsRef = useRef<HTMLDivElement>(null)
+  /** 更新标签栏两侧溢出的渐隐提示：告诉用户左右还有标签可滚动 */
+  useEffect(() => {
+    const el = tabsRef.current
+    if (!el) return
+    const sync = () => {
+      const max = el.scrollWidth - el.clientWidth
+      el.classList.toggle('overflow-left', el.scrollLeft > 2)
+      el.classList.toggle('overflow-right', max > 2 && el.scrollLeft < max - 2)
+    }
+    sync()
+    el.addEventListener('scroll', sync, { passive: true })
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
+    ro?.observe(el)
+    return () => { el.removeEventListener('scroll', sync); ro?.disconnect() }
+  }, [tabs.length])
   /** 当前标签页上下文（决定菜单项可用性） */
   const activeTabObj = tabs.find(x => x.id === activeTab)
   /**
@@ -431,6 +497,7 @@ export default function App() {
         { kind: 'sep' },
         {
           id: 'file.exportResult', label: t('导出结果'), disabled: !gridReady, children: [
+            { id: 'file.exportResult.xlsx', label: t('Excel 工作簿…') },
             { id: 'file.exportResult.csv', label: t('CSV 文件…') },
             { id: 'file.exportResult.json', label: t('JSON 文件…') },
             { id: 'file.exportResult.sql', label: t('SQL 插入语句…') }
@@ -837,11 +904,42 @@ export default function App() {
       }
       // ——— 帮助 ———
       case 'help.docs': case 'help.shortcuts': setPanel('help'); break
-      case 'help.update': setPanel('about'); break
-      case 'help.about': setPanel('about'); break
+      case 'help.update': void checkForUpdate(false); break
+      case 'help.about':
+        setPanel('settings')
+        // 切到「关于我们」页：OptionsDialog 内部 section 状态由自定义事件驱动
+        setTimeout(() => window.dispatchEvent(new CustomEvent('gewudb:open-about')), 0)
+        break
       default: break
     }
   }
+
+  /** 检查更新：手动打开对话框；静默检查只更新按钮状态，不弹窗打扰 */
+  const checkForUpdate = React.useCallback(async (silent: boolean) => {
+    if (!silent) { setUpdateDialogOpen(true); return }
+    if (!useStore.getState().settings.updateUrl || !useStore.getState().settings.autoCheckUpdate) return
+    try {
+      const r = await window.api.app.checkUpdate()
+      setUpdateAvailable(r.available)
+    } catch { /* 静默检查失败不影响使用 */ }
+  }, [])
+
+  useEffect(() => {
+    // 启动后延迟 3 秒做一次静默检查，避免占用启动路径
+    if (!useStore.getState().settings.autoCheckUpdate || !useStore.getState().settings.updateUrl) return
+    const timer = setTimeout(() => void checkForUpdate(true), 3000)
+    return () => clearTimeout(timer)
+  }, [checkForUpdate])
+
+  useEffect(() => {
+    // 更新对话框重新检查后同步标题栏按钮状态（不弹窗）
+    const onState = (e: Event) => {
+      const r = (e as CustomEvent).detail as { available?: boolean }
+      setUpdateAvailable(!!r?.available)
+    }
+    window.addEventListener('gewudb:update-state', onState)
+    return () => window.removeEventListener('gewudb:update-state', onState)
+  }, [])
 
   // 全局快捷键（菜单栏中的 Alt 助记符由 MenuBar 处理）
   // 组合键来自「选项 → 快捷键」，可自定义；这里只负责把命令分发到对应动作
@@ -1006,6 +1104,13 @@ export default function App() {
           <Icon name="pin" size={15} />
         </button>
         <div className="spacer" />
+        {/* 检查更新：未配置/无更新时是普通图标，发现新版本时变成蓝色「更新」按钮（对齐 DBX） */}
+        <button type="button" className={`tb-btn update-btn ${updateAvailable ? 'available' : ''}`}
+          title={updateAvailable ? t('发现新版本，点击更新') : t('检查更新')} aria-label={t('检查更新')}
+          onClick={() => void checkForUpdate(false)}>
+          <Icon name={updateAvailable ? 'download' : 'refresh'} size={15} />
+          {updateAvailable && <span>{t('更新')}</span>}
+        </button>
         {/* 历史：对齐 DBX 顶部「历史」按钮，打开 DBX 版式的历史日志工作区 */}
         <button type="button" className="tb-btn" title={`${t('历史')} (Ctrl+L)`} aria-label={t('历史')}
           onClick={openHistoryTab}><Icon name="history" size={15} /><span>{t('历史')}</span></button>
@@ -1027,7 +1132,16 @@ export default function App() {
         </>}
         <div className="workarea">
           {/* 启动首页不显示标签栏（DBX 首页顶部就没有标签栏），有标签后再出现 */}
-          <div className="tabs" style={tabs.length === 0 ? { display: 'none' } : undefined}>
+          <div ref={tabsRef} className="tabs" style={tabs.length === 0 ? { display: 'none' } : undefined}
+            onWheel={e => {
+              // 标签过多时鼠标滚轮横向滚动标签栏（对齐主流编辑器），
+              // 否则用户只能靠隐藏的横向滚动条，几十个标签根本找不到目标
+              const el = e.currentTarget
+              if (el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                el.scrollLeft += e.deltaY
+                e.preventDefault()
+              }
+            }}>
             {tabs.map(t => {
               // 外观：按连接颜色给标签页加一条细色条（默认关闭）
               const tabColor = settings.colorTabs && t.connId ? connections.find(c => c.id === t.connId)?.color : undefined
@@ -1038,6 +1152,7 @@ export default function App() {
                 ? `${t.table} @${t.database} (${connections.find(c => c.id === t.connId)?.name || t.connId})`
                 : t.title
               return <div key={t.id} className={`tab ${t.id === activeTab ? 'active' : ''} ${tabColor ? 'colored' : ''}`}
+                title={tabTip}
                 style={tabColor ? { '--tab-color': tabColor } as React.CSSProperties : undefined}
                 onClick={() => setActiveTab(t.id)}
                 onContextMenu={e => { e.preventDefault(); setActiveTab(t.id); setTabMenu({ x: e.clientX, y: e.clientY, tabId: t.id }) }}
@@ -1075,8 +1190,12 @@ export default function App() {
             />}
             {tabs.map(t => <div key={t.id} className={`tab-pane ${t.id === activeTab ? 'active' : ''}`}>
               <ErrorBoundary label={t.title} onReset={() => closeTab(t.id)}>
-                {t.kind === 'query' && <MemoQueryEditor tabId={t.id} connId={t.connId} database={t.database || ''} />}
-                {t.kind === 'table' && <MemoTableDataView tabId={t.id} connId={t.connId} database={t.database || ''} table={t.table || ''} />}
+                {t.kind === 'query' && (tabMounted(t.id)
+                  ? <MemoQueryEditor tabId={t.id} connId={t.connId} database={t.database || ''} />
+                  : <TabDormant title={t.title} onActivate={() => setActiveTab(t.id)} />)}
+                {t.kind === 'table' && (tabMounted(t.id)
+                  ? <MemoTableDataView tabId={t.id} connId={t.connId} database={t.database || ''} table={t.table || ''} />
+                  : <TabDormant title={t.title} onActivate={() => setActiveTab(t.id)} />)}
                 {t.kind === 'objects' && <ObjectListPanel connId={t.connId} database={t.database || ''} category={t.category || 'table'} />}
                 {t.kind === 'history' && <HistoryPanel active={t.id === activeTab} onClose={() => closeTabSafe(t.id)} onRestore={openFromHistory} />}
                 {t.kind === 'backup' && <BackupPanel connId={t.connId} db={t.database || ''} refreshToken={backupDoneToken} initialFile={t.file} fileToken={t.fileToken}
@@ -1091,6 +1210,7 @@ export default function App() {
               {/* 查询标签：整条状态栏照抄 Navicat —— 左「执行的 SQL」，右「只读 / 运行时间 / 第 N 条记录 / 分页 / 导航」 */}
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               {notice && <span className={`sb-msg ${notice.kind}`} title={notice.text}>{notice.text}</span>}
+              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(v => !v)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
               {statusInfo.running && <span className="sb-live"><span className="spinner" /> {t('执行中')}</span>}
               <div className="spacer" />
               {statusInfo.running && statusInfo.rowCount != null && <span>{t('已取回 {n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
@@ -1120,20 +1240,39 @@ export default function App() {
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               <div className="spacer" />
               {(notice?.text || statusInfo.message) && <span className={`sb-msg ${notice?.kind || ''}`}>{notice?.text || statusInfo.message}</span>}
+              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(v => !v)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
               {statusInfo.durationMs != null && <span>{t('运行时间:')} {statusInfo.durationMs} ms</span>}
               {statusInfo.rowCount != null && <span>{t('{n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
               {statusInfo.recordPos && <span>{statusInfo.recordPos}</span>}
               <span>{t('{n} 个{name}', { n: tabs.length, name: pluralize(lang, tabs.length, t('标签')) })}</span>
             </>}
           </div>}
+          {msgHistoryOpen && <div className="sb-msg-history-pop">
+            <div className="sb-mh-head">
+              <b>{t('消息历史')}（{noticeHistory.length}）</b>
+              <span style={{ flex: 1 }} />
+              <button className="btn ghost" onClick={clearNoticeHistory}>{t('清空')}</button>
+              <button className="btn ghost icon" title={t('关闭')} onClick={() => setMsgHistoryOpen(false)}><Icon name="close" size={12} /></button>
+            </div>
+            <div className="sb-mh-list">
+              {noticeHistory.length === 0
+                ? <div className="sb-mh-empty">{t('暂无消息记录')}</div>
+                : [...noticeHistory].reverse().map((n, i) => (
+                  <div key={i} className={`sb-mh-item ${n.kind}`}>
+                    <span className="sb-mh-time">{new Date(n.at).toLocaleTimeString()}</span>
+                    <span className="sb-mh-text">{n.text}</span>
+                  </div>
+                ))}
+            </div>
+          </div>}
         </div>
         {/* 右侧「对象信息」窗格已移除（查询/表数据区改为通栏，宽度更充裕） */}
       </div>
 
       {designerNew && <ErrorBoundary label={t('表设计器')} onReset={() => setDesignerNew(null)}>
-        <TableDesigner connId={designerNew.connId} database={designerNew.db}
+        <ModalLazy><TableDesigner connId={designerNew.connId} database={designerNew.db}
           onClose={() => setDesignerNew(null)}
-          onSaved={() => { void refreshTree(); toast(t('已创建数据表'), 'ok') }} />
+          onSaved={() => { void refreshTree(); toast(t('已创建数据表'), 'ok') }} /></ModalLazy>
       </ErrorBoundary>}
       {/* 主工具栏已移除（顶部栏只保留最小集合），大图标/标题开关不再需要 */}
       {tabMenu && <ContextMenu x={tabMenu.x} y={tabMenu.y} onClose={() => setTabMenu(null)} items={[
@@ -1162,27 +1301,29 @@ export default function App() {
           onConfirm={v => void commitSaveQuery(v)} />
       })()}
       {restore && <ErrorBoundary label={t('还原')} onReset={() => setRestore(null)}>
-        <RestoreDialog initialConn={restore.conn} initialDb={restore.db} initialFile={restore.file} onClose={() => setRestore(null)} />
+        <ModalLazy><RestoreDialog initialConn={restore.conn} initialDb={restore.db} initialFile={restore.file} onClose={() => setRestore(null)} /></ModalLazy>
       </ErrorBoundary>}
       {backupNew && <ErrorBoundary label={t('备份')} onReset={() => setBackupNew(null)}>
-        <BackupDialog connId={backupNew.conn} db={backupNew.db}
-          onClose={() => setBackupNew(null)} onDone={() => setBackupDoneToken(n => n + 1)} />
+        <ModalLazy><BackupDialog connId={backupNew.conn} db={backupNew.db}
+          onClose={() => setBackupNew(null)} onDone={() => setBackupDoneToken(n => n + 1)} /></ModalLazy>
       </ErrorBoundary>}
       {monitor && <ErrorBoundary label={t('监视器')} onReset={() => setMonitor(null)}>
-        <MonitorDialog initialConn={monitor.conn} initialTab={monitor.tab} onClose={() => setMonitor(null)} />
+        <ModalLazy><MonitorDialog initialConn={monitor.conn} initialTab={monitor.tab} onClose={() => setMonitor(null)} /></ModalLazy>
       </ErrorBoundary>}
       {structSync && <ErrorBoundary label={t('结构同步')} onReset={() => setStructSync(null)}>
-        <StructureSyncDialog initialConn={structSync.conn} initialDb={structSync.db} onClose={() => setStructSync(null)} />
+        <ModalLazy><StructureSyncDialog initialConn={structSync.conn} initialDb={structSync.db} onClose={() => setStructSync(null)} /></ModalLazy>
       </ErrorBoundary>}
       {dataGen && <ErrorBoundary label={t('数据生成')} onReset={() => setDataGen(null)}>
-        <DataGeneratorDialog initialConn={dataGen.conn} initialDb={dataGen.db} initialTable={dataGen.table} onClose={() => setDataGen(null)} />
+        <ModalLazy><DataGeneratorDialog initialConn={dataGen.conn} initialDb={dataGen.db} initialTable={dataGen.table} onClose={() => setDataGen(null)} /></ModalLazy>
       </ErrorBoundary>}
       {wizard && <ErrorBoundary label={t('数据传输')} onReset={() => setWizard(null)}>
-        <JobWizard kind={wizard.kind} initialConn={wizard.init?.conn} initialDb={wizard.init?.db} initialTable={wizard.init?.table} onClose={() => setWizard(null)} />
+        <ModalLazy><JobWizard kind={wizard.kind} initialConn={wizard.init?.conn} initialDb={wizard.init?.db} initialTable={wizard.init?.table} onClose={() => setWizard(null)} /></ModalLazy>
       </ErrorBoundary>}
       <UtilityPanel kind={panel} onClose={() => setPanel(null)} />
+      {updateDialogOpen && <UpdateDialog onClose={() => setUpdateDialogOpen(false)} />}
       {/* 全局确认框宿主（替代 window.confirm，样式跟随主题） */}
       <ConfirmHost />
+      <CopyToastHost />
     </div>
   )
 }

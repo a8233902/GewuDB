@@ -277,6 +277,8 @@ export const store = {
       // 外观默认值：与 styles.css 的 :root 保持一致
       accent: 'auto', palette: 'pearl', uiFont: '', radius: 'default', density: 'default', uiScale: 1,
       fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,
+      // 编辑器字号：13px 起（原 Navicat 10px 在高清屏上过小）
+      editorFontFamily: '"Consolas"', editorFontSize: 13,
       ...raw
     }
   },

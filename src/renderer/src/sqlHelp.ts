@@ -31,6 +31,8 @@ const BY_CODE: Record<string, Record<string, SqlHelp>> = {
     '2013': { title: '查询过程中连接中断', tips: ['查询耗时过长被服务端断开，可调大超时或减少数据量'] },
     '1205': { title: '锁等待超时', tips: ['有其它事务正在锁着这些行，稍后重试或先提交/回滚那个事务'] },
     '1213': { title: '检测到死锁，事务已回滚', tips: ['把多个事务的加锁顺序统一，或缩短事务时长'] },
+    '1267': { title: '排序规则冲突', tips: ['参与比较或拼接的两列使用了不同的字符集排序规则', '用 COLLATE 显式统一排序规则，或修改列/库的默认排序规则'] },
+    '1271': { title: '排序规则冲突', tips: ['参与比较或拼接的两列使用了不同的字符集排序规则', '用 COLLATE 显式统一排序规则，或修改列/库的默认排序规则'] },
     '1305': { title: '函数或存储过程不存在', tips: ['自定义函数需要带库名前缀，或先切换到对应数据库'] }
   },
   mariadb: {},
@@ -71,9 +73,16 @@ const BY_TEXT: Array<[RegExp, SqlHelp]> = [
   [/Violation of (UNIQUE|PRIMARY KEY) constraint|Cannot insert duplicate key/i, BY_CODE.mssql['2627']],
   [/conflicted with the (FOREIGN KEY|REFERENCE) constraint/i, BY_CODE.mssql['547']],
   [/no such table|no such column|does not exist|doesn't exist|不存在/i, { title: '对象不存在', tips: ['确认表/库名与所在数据库'] }],
+  [/Illegal mix of collations|COLLATION.*IMPLICIT/i, BY_CODE.mysql['1267']],
   [/duplicate key|unique constraint|Duplicate entry/i, BY_CODE.mysql['1062']],
   [/syntax error/i, { title: 'SQL 语法错误', tips: ['检查报错位置附近的引号、括号与关键字'] }]
 ]
+
+/** 没匹配到任何已知错误时的兜底解释：明确告诉用户这是数据库原文，不是程序异常 */
+const FALLBACK: SqlHelp = {
+  title: '数据库返回的原始错误',
+  tips: ['上方是数据库服务返回的原文，程序未做改写', '可据此检查 SQL 语法、对象名与字段类型，或搜索错误码对应的官方说明']
+}
 
 /**
  * 从数据库错误文本里取出错误码（MySQL 1146 / SQL Server 208 / PG 42P01），拿不到返回空串。
@@ -103,5 +112,5 @@ export function explainSqlError(msg: string, connType?: string): SqlHelp | null 
   const state = /\b([0-9A-Z]{5})\b/.exec(msg)?.[1]
   if (state && BY_CODE.postgres[state]) return BY_CODE.postgres[state]
   for (const [re, help] of BY_TEXT) if (re.test(msg)) return help
-  return null
+  return FALLBACK
 }

@@ -6,6 +6,8 @@
  * 走 React 还得再挂一次 root，反而更重。
  */
 
+import { tPlain } from './i18n'
+
 export interface HoverColumn {
   name: string
   type: string
@@ -89,6 +91,74 @@ const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
 /**
+ * DDL 着色（对齐 DBX 的 Shiki 配色）：关键字与类型名红、带引号的标识符和字符串蓝，其余原样。
+ * DEFAULT / COMMENT 故意不归进关键字 —— DBX 里这两个词是正文色，染红反而对不上。
+ */
+const DDL_KEYWORDS = new Set((
+  'CREATE TABLE NOT NULL PRIMARY KEY UNIQUE INDEX AUTO_INCREMENT ENGINE CHARSET COLLATE CONSTRAINT FOREIGN ' +
+  'REFERENCES ON AS AND OR IF EXISTS SET VALUES INSERT UPDATE DELETE WHERE SELECT FROM JOIN LEFT RIGHT INNER ' +
+  'OUTER FULL CROSS GROUP BY ORDER HAVING LIMIT OFFSET UNION ALL DISTINCT CASE WHEN THEN ELSE END IN IS LIKE ' +
+  'BETWEEN USING CASCADE RESTRICT NO ACTION TEMPORARY VIEW REPLACE IGNORE DUPLICATE ' +
+  'varchar char int integer bigint smallint tinyint mediumint decimal numeric float double real date datetime ' +
+  'timestamp time year text tinytext mediumtext longtext blob tinyblob mediumblob longblob json enum bit binary ' +
+  'varbinary uuid boolean bool serial money nvarchar nchar ntext image uniqueidentifier'
+).toUpperCase().split(' '))
+const DDL_TOKEN = /(`[^`]*`|"[^"]*"|\[[^\]]*\]|'(?:[^']|'')*')|([A-Za-z_][\w$]*)/g
+
+const highlightDdl = (ddl: string): string => {
+  let out = ''
+  let last = 0
+  DDL_TOKEN.lastIndex = 0
+  for (let m = DDL_TOKEN.exec(ddl); m; m = DDL_TOKEN.exec(ddl)) {
+    out += escapeHtml(ddl.slice(last, m.index))
+    const text = m[0]
+    if (m[1]) out += `<span class="tk-id">${escapeHtml(text)}</span>`
+    else if (DDL_KEYWORDS.has(text.toUpperCase())) out += `<span class="tk-kw">${escapeHtml(text)}</span>`
+    else out += escapeHtml(text)
+    last = m.index + text.length
+  }
+  return out + escapeHtml(ddl.slice(last))
+}
+
+/**
+ * 在已着色的 DOM 上按文本节点包 <mark>，不破坏外层的着色 span。
+ * 匹配域是 textContent（着色后换行仍是真实换行符），跨节点的命中按节点分段各自包一层。
+ */
+const markMatches = (root: HTMLElement, needle: string): number => {
+  const nodes: { node: Text; start: number }[] = []
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  let offset = 0
+  for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+    nodes.push({ node: n, start: offset })
+    offset += n.data.length
+  }
+  const hay = nodes.map(n => n.node.data).join('').toLowerCase()
+  const ranges: [number, number][] = []
+  for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + needle.length)) ranges.push([i, i + needle.length])
+  if (!ranges.length) return 0
+  for (const { node, start } of nodes) {
+    const end = start + node.data.length
+    if (!ranges.some(([a, b]) => a < end && b > start)) continue
+    const frag = document.createDocumentFragment()
+    let cursor = start
+    for (const [a, b] of ranges) {
+      if (b <= start) continue
+      if (a >= end) break
+      const from = Math.max(a, start)
+      const to = Math.min(b, end)
+      if (from > cursor) frag.appendChild(document.createTextNode(node.data.slice(cursor - start, from - start)))
+      const mark = document.createElement('mark')
+      mark.textContent = node.data.slice(from - start, to - start)
+      frag.appendChild(mark)
+      cursor = to
+    }
+    if (cursor < end) frag.appendChild(document.createTextNode(node.data.slice(cursor - start)))
+    node.replaceWith(frag)
+  }
+  return ranges.length
+}
+
+/**
  * DDL 浮层：标题 + 类型/注释 + 搜索框 + 可滚动 DDL。
  * 搜索是纯前端高亮，不重新取元数据；回车 / Esc 都留在输入框里，不能传给编辑器。
  */
@@ -110,8 +180,8 @@ export function createTableHoverDom(opts: {
   const copy = document.createElement('button')
   copy.type = 'button'
   copy.className = 'tbl-hover-copy'
-  copy.textContent = '复制'
-  copy.title = '复制建表语句'
+  copy.textContent = tPlain('复制 DDL')
+  copy.title = tPlain('复制 DDL')
   copy.addEventListener('click', e => {
     e.preventDefault()
     e.stopPropagation()
@@ -122,13 +192,13 @@ export function createTableHoverDom(opts: {
 
   const sub = document.createElement('div')
   sub.className = 'tbl-hover-sub'
-  sub.textContent = [opts.kind === 'view' ? '视图' : '表', opts.comment?.trim()].filter(Boolean).join(' · ')
+  sub.textContent = [opts.kind === 'view' ? tPlain('视图') : tPlain('表'), opts.comment?.trim()].filter(Boolean).join(' · ')
   dom.appendChild(sub)
 
   const search = document.createElement('input')
   search.className = 'tbl-hover-q'
   search.type = 'text'
-  search.placeholder = '搜索表结构…'
+  search.placeholder = tPlain('搜索列…')
   search.spellcheck = false
   search.autocomplete = 'off'
   dom.appendChild(search)
@@ -141,30 +211,17 @@ export function createTableHoverDom(opts: {
   status.className = 'tbl-hover-status'
   dom.appendChild(status)
 
+  const baseHtml = highlightDdl(opts.ddl)
   const render = (query: string) => {
     const q = query.trim().toLowerCase()
+    pre.innerHTML = baseHtml
     if (!q) {
-      pre.textContent = opts.ddl
       status.textContent = ''
       return
     }
-    let count = 0
-    pre.innerHTML = opts.ddl.split('\n').map(line => {
-      const lower = line.toLowerCase()
-      let out = ''
-      let i = 0
-      for (;;) {
-        const at = lower.indexOf(q, i)
-        if (at < 0) { out += escapeHtml(line.slice(i)); break }
-        count++
-        out += escapeHtml(line.slice(i, at)) + '<mark>' + escapeHtml(line.slice(at, at + q.length)) + '</mark>'
-        i = at + q.length
-      }
-      return out || '&nbsp;'
-    }).join('\n')
-    status.textContent = count ? `${count} 处匹配` : '没有匹配的内容'
-    const first = pre.querySelector('mark')
-    if (first) first.scrollIntoView({ block: 'nearest' })
+    const count = markMatches(pre, q)
+    status.textContent = count ? tPlain('{n} 处匹配', { n: count }) : tPlain('没有匹配的列')
+    pre.querySelector('mark')?.scrollIntoView({ block: 'nearest' })
   }
 
   search.addEventListener('input', () => render(search.value))
