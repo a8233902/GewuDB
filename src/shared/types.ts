@@ -872,6 +872,8 @@ export interface UpdateCheckResult {
   available: boolean
   /** latest 比当前新，但用户点过「忽略此版本」——界面据此说明原因，而不是显示「已是最新版本」 */
   ignored?: boolean
+  /** 本次实际取到清单的地址（按 IP 归属地在 Gitee / GitHub 之间选源） */
+  source?: string
   /** 更新说明 / 发布说明（接口 notes 字段） */
   notes?: string
   /** 下载页 URL（接口 url 字段） */

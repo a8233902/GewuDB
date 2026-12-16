@@ -15,12 +15,41 @@ import type { UpdateCheckResult } from '../../shared/types'
  */
 
 /**
- * 内置更新清单地址（写死）：GitHub raw。
- * 不用 jsDelivr：它按分支缓存 12 小时，发版后客户端会一直拿到旧清单。
- * raw 前面也有 Fastly 缓存（cache-control: max-age=300），发版后 5 分钟内仍可能拿到上一版；
- * 偶发断连时宁可报「检查失败」，也不拿过期版本号冒充最新。
+ * 内置更新清单地址（写死）：同一份 update/latest.json 两处镜像，按 IP 归属地选源。
+ * 国内 IP 走 Gitee（GitHub 在国内不稳），其余走 GitHub —— 发版时两边都要更新，否则两边用户看到的版本会不一致。
+ * 两个源前面都有 CDN 缓存（raw 5 分钟 / Gitee 更短），发版后短时间内仍可能拿到上一版；
+ * 请求失败时如实报「检查失败」，不拿过期版本号冒充最新。
  */
-export const UPDATE_MANIFEST_URL = 'https://raw.githubusercontent.com/a8233902/GewuDB/master/update/latest.json'
+export const MANIFEST_URLS = {
+  cn: 'https://gitee.com/yanjie001/gewu-db/raw/master/update/latest.json',
+  global: 'https://raw.githubusercontent.com/a8233902/GewuDB/master/update/latest.json'
+} as const
+
+/**
+ * IP 归属地探测：true=国内、false=境外、null=判定不了。
+ * ipip 国内最快，失败再用 ipinfo 兜底；单个探测 3 秒超时，失败就换下一个。
+ */
+const GEO_PROBES: Array<{ url: string; parse: (body: string) => boolean }> = [
+  { url: 'https://myip.ipip.net', parse: body => body.includes('中国') },
+  { url: 'https://ipinfo.io/json', parse: body => JSON.parse(body)?.country === 'CN' }
+]
+
+async function isChinaIp(): Promise<boolean | null> {
+  for (const probe of GEO_PROBES) {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 3_000)
+    try {
+      const res = await fetch(probe.url, { signal: ctrl.signal, headers: { 'User-Agent': 'GewuDB' } })
+      if (!res.ok) continue
+      return probe.parse(await res.text())
+    } catch {
+      // 探测失败（超时 / 解析不了 / 该服务在本网络不可达）→ 换下一个
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return null
+}
 
 type AnyObj = Record<string, any>
 
@@ -99,6 +128,7 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
       current, latest,
       available: newer && !isIgnored,
       ignored: isIgnored,
+      source: url,
       notes: notes || undefined,
       downloadUrl: downloadUrl || undefined,
       publishedAt: publishedAt || undefined,
@@ -110,21 +140,29 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
 }
 
 /**
- * 请求内置更新清单并比对本机版本。
+ * 按 IP 归属地选源请求更新清单并比对本机版本；归属地判定不了时两个源依次尝试，先成功的为准。
  * 注意：任何失败都返回「带 error 的结果」而不是抛错 —— 更新检查是附带功能，
  * 不该让标题栏按钮因为网络抖动就崩掉；调用方据此显示错误提示。
  */
 export async function checkUpdate(current: string, ignored?: string): Promise<UpdateCheckResult> {
-  try {
-    return await fetchManifest(UPDATE_MANIFEST_URL, current, ignored)
-  } catch (e: any) {
-    return {
-      current, latest: '', available: false, configured: true,
-      error: e instanceof ManifestError
+  const cn = await isChinaIp()
+  const urls = cn === null
+    ? [MANIFEST_URLS.cn, MANIFEST_URLS.global]
+    : [cn ? MANIFEST_URLS.cn : MANIFEST_URLS.global]
+  let lastErr = ''
+  for (const url of urls) {
+    try {
+      return await fetchManifest(url, current, ignored)
+    } catch (e: any) {
+      lastErr = e instanceof ManifestError
         ? e.message
         : e?.name === 'AbortError'
           ? bi('请求更新接口超时（10 秒）', 'Update endpoint timed out (10s)')
           : bi(`请求更新接口失败：${e?.message || e}`, `Failed to reach update endpoint: ${e?.message || e}`)
     }
+  }
+  return {
+    current, latest: '', available: false, configured: true,
+    error: lastErr || bi('请求更新接口失败', 'Failed to reach update endpoint')
   }
 }

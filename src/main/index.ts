@@ -1237,8 +1237,8 @@ function registerIpc(): void {
   handle('app:checkUpdate', async () => {
     const s = store.settings()
     const r = await checkUpdate(app.getVersion(), s.ignoredUpdateVersion)
-    // 静默检查失败不会弹界面，日志是唯一能查清「为什么没提示」的线索
-    log.info('update:check', `current=${r.current} latest=${r.latest || '-'} available=${r.available}${r.error ? ` error=${r.error}` : ''}`)
+    // 静默检查失败不会弹界面，日志是唯一能查清「为什么没提示」的线索；source 用来确认走的哪个源
+    log.info('update:check', `current=${r.current} latest=${r.latest || '-'} available=${r.available}${r.source ? ` source=${r.source}` : ''}${r.error ? ` error=${r.error}` : ''}`)
     return r
   })
   /** 关于我们：版本 + 运行环境信息 */
