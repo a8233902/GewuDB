@@ -2,12 +2,14 @@ import React, { useEffect, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { useStore } from '../store/useStore'
-import type { UpdateCheckResult } from '@shared/types'
+import type { UpdateCheckResult, UpdateDownloadState } from '@shared/types'
 
 /**
  * 更新中心（更新清单地址内置，无需配置）：
  * - 打开即检查；启动静默检查发现新版本时会传入 initial 直接展示
- * - 有新版本：显示版本对比 + 更新说明 + 「前往下载」/「忽略此版本」
+ * - 有新版本：版本对比 + 更新说明 + 「后台下载 / 忽略此版本」
+ * - 后台下载：主进程下载到系统下载目录，进度条 + 取消；关掉弹窗继续下载，重开恢复状态
+ * - 下载完成：提示「重启并更新」，用户点击后才安装并重启（portable 自替换 / 安装包静默安装）
  * - 已忽略：说明忽略的是哪个版本，并给出「恢复提示」，不再假装「已是最新版本」
  * - 已是最新 / 检查失败：各自给出明确说明，不静默
  */
@@ -16,6 +18,8 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
   const { setSettings } = useStore()
   const [state, setState] = useState<UpdateCheckResult | null>(initial ?? null)
   const [loading, setLoading] = useState(!initial)
+  const [dl, setDl] = useState<UpdateDownloadState>({ status: 'idle' })
+  const [installError, setInstallError] = useState('')
 
   const runCheck = async () => {
     setLoading(true)
@@ -36,6 +40,14 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
     void runCheck()
     // 只在挂载时检查一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    // 下载在主进程：重开弹窗时恢复进度 / 完成态，之后靠事件持续刷新
+    let alive = true
+    void window.api.app.updateDownloadState().then(s => { if (alive) setDl(s) }).catch(() => {})
+    const off = window.api.onUpdateDownloadProgress(s => { if (alive) setDl(s) })
+    return () => { alive = false; off() }
   }, [])
 
   const ignore = async () => {
@@ -59,11 +71,40 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
     await runCheck()
   }
 
-  const openDownload = () => {
-    const u = state?.downloadUrl
-    if (u) void window.api.app.openExternal(u)
+  /** 后台下载：只下载，不安装；完成停在 done，等用户点「重启并更新」 */
+  const startDownload = () => {
+    if (!state?.fileUrl) return
+    setInstallError('')
+    setDl({ status: 'downloading', version: state.latest, loaded: 0, total: 0, percent: null })
+    void window.api.app.downloadUpdate(state.fileUrl, state.latest, state.fileName).then(path => {
+      setDl(prev => prev.status === 'downloading'
+        ? { status: 'done', version: state.latest, path, loaded: prev.loaded ?? 0, total: prev.total ?? 0, percent: 100 }
+        : prev)
+    }).catch((e: any) => {
+      if (e?.name === 'CanceledError') return
+      setDl(prev => prev.status === 'downloading'
+        ? { status: 'error', version: state.latest, error: m(e?.message || String(e)) }
+        : prev)
+    })
   }
 
+  /** 用户确认后安装：主进程随后退出，助手替换 exe 并重启；失败则回到 done 允许重试 */
+  const startInstall = () => {
+    if (!dl.path) return
+    setInstallError('')
+    setDl(prev => ({ ...prev, status: 'installing' }))
+    void window.api.app.installUpdate(dl.path).catch((e: any) => {
+      setInstallError(m(e?.message || String(e)))
+      setDl(prev => ({ ...prev, status: 'done' }))
+    })
+  }
+
+  const cancelDownload = () => { void window.api.app.cancelUpdateDownload() }
+
+  const downloading = dl.status === 'downloading'
+  const installing = dl.status === 'installing'
+  const downloaded = dl.status === 'done'
+  const dlError = dl.status === 'error' ? dl.error : ''
   const hasUpdate = !!state?.available
   const isIgnored = !!state?.ignored && !hasUpdate
   return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
@@ -96,14 +137,40 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
         {hasUpdate && <>
           <div className="update-notes">
             <div className="form-section-title">{t('更新说明')}{state.publishedAt ? <span className="update-date"> · {state.publishedAt}</span> : null}</div>
-            <div className="update-notes-body">{state.notes ? m(state.notes) : t('未提供更新说明，请前往下载页查看。')}</div>
+            <div className="update-notes-body">{state.notes ? m(state.notes) : t('未提供更新说明。')}</div>
           </div>
+
+          {(dlError || installError) && <div className="msg err" style={{ marginTop: 10 }}>{m(dlError || installError)}</div>}
+          {!state.fileUrl && <div className="hint-line" style={{ marginTop: 10 }}>{t('清单未配置安装包直链，无法在应用内更新。')}</div>}
+
+          {downloaded && <div className="hint-line" style={{ marginTop: 10 }}>{t('新版本 v{v} 已下载，重启即可更新', { v: dl.version || state.latest || '' })}</div>}
+
           <div className="update-actions">
-            <button type="button" className="btn primary" disabled={!state.downloadUrl} onClick={openDownload}>
-              <Icon name="download" size={14} /> {t('前往下载')}
-            </button>
-            <button type="button" className="btn ghost" onClick={() => void ignore()}>{t('忽略此版本')}</button>
+            {!downloading && !installing && <button type="button" className="btn ghost" onClick={() => void ignore()}>{t('忽略此版本')}</button>}
+
+            {downloading || installing ? (
+              <div className="update-dl-progress">
+                <div className="update-dl-line">
+                  <span>{installing ? t('正在安装，应用即将重启…') : dl.percent == null ? t('正在下载…') : t('下载中 {p}%', { p: dl.percent })}</span>
+                  {downloading && <button type="button" className="btn ghost icon" title={t('取消下载')} aria-label={t('取消下载')} onClick={cancelDownload}><Icon name="close" size={13} /></button>}
+                </div>
+                <div className="update-dl-track">
+                  <div className={(installing || dl.percent == null) ? 'update-dl-fill indeterminate' : 'update-dl-fill'} style={installing || dl.percent == null ? undefined : { width: `${Math.max(2, dl.percent)}%` }} />
+                </div>
+              </div>
+            ) : downloaded ? (
+              <button type="button" className="btn primary" disabled={!dl.path} onClick={startInstall}>
+                <Icon name="refresh" size={14} /> {t(installError ? '重试更新' : '重启并更新')}
+              </button>
+            ) : (
+              <button type="button" className="btn primary" disabled={!state.fileUrl} title={!state.fileUrl ? t('清单未配置安装包直链，无法在应用内更新。') : undefined} onClick={startDownload}>
+                <Icon name="download" size={14} /> {t(dlError ? '重试下载' : '后台下载')}
+              </button>
+            )}
           </div>
+          <div className="hint-line" style={{ marginTop: 8 }}>{downloaded
+            ? t('点击「重启并更新」后应用会退出并完成安装，请确保已保存工作。')
+            : t('下载完成后不会自动安装，点击「重启并更新」后才会安装并重启。')}</div>
         </>}
       </div>
       <div className="modal-foot">

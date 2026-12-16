@@ -876,13 +876,32 @@ export interface UpdateCheckResult {
   source?: string
   /** 更新说明 / 发布说明（接口 notes 字段） */
   notes?: string
-  /** 下载页 URL（接口 url 字段） */
+  /** 下载页 URL（接口 url / urlCn / urlGlobal 字段，按源选） */
   downloadUrl?: string
+  /** 安装包直链（接口 fileCn / fileGlobal / file 字段，按源选；后台下载用） */
+  fileUrl?: string
+  /** 安装包保存文件名（接口 fileName 字段，缺省时从直链推导） */
+  fileName?: string
   /** 发布日期（接口 publishedAt 字段，原样透传） */
   publishedAt?: string
   /** 是否已配置接口地址（地址已内置，恒为 true；保留字段兼容） */
   configured: boolean
   /** 检查失败时的用户可读错误（成功为空） */
+  error?: string
+}
+
+/** 后台下载状态；进度经 onUpdateDownloadProgress 推送，重开弹窗时用 updateDownloadState 恢复 */
+export interface UpdateDownloadState {
+  /** idle=未开始 / downloading=进行中 / done=已下载待用户确认 / installing=安装中 / canceled=已取消 / error=失败 */
+  status: 'idle' | 'downloading' | 'done' | 'installing' | 'canceled' | 'error'
+  version?: string
+  /** 下载完成后的本地绝对路径 */
+  path?: string
+  loaded?: number
+  total?: number
+  /** 百分比；服务器没给 Content-Length 时为 null（界面显示不确定进度） */
+  percent?: number | null
+  /** 双语编码的错误文案，渲染层用 m() 解码 */
   error?: string
 }
 
@@ -1134,6 +1153,14 @@ mapping: {
     version(): Promise<string>
     /** 请求内置更新清单并比对版本 */
     checkUpdate(): Promise<UpdateCheckResult>
+    /** 后台下载安装包；进度经 onUpdateDownloadProgress 推送，完成 resolve 本地路径 */
+    downloadUpdate(url: string, version: string, fileName?: string): Promise<string>
+    /** 取消正在进行的更新包下载 */
+    cancelUpdateDownload(): Promise<void>
+    /** 查询当前下载状态（重开弹窗时恢复进度 / 完成态） */
+    updateDownloadState(): Promise<UpdateDownloadState>
+    /** 用户点击「重启并更新」后安装已下载的安装包；成功后应用退出，由助手进程替换并重启 */
+    installUpdate(path: string): Promise<void>
     /** 应用与运行环境信息（关于我们页） */
     systemInfo(): Promise<SystemInfo>
     openExternal(url: string): Promise<void>
@@ -1178,6 +1205,8 @@ mapping: {
   }
   // 作业进度推送
   onJobProgress(cb: (p: JobProgress) => void): () => void
+  /** 更新包下载进度 / 状态推送，返回取消订阅函数 */
+  onUpdateDownloadProgress(cb: (s: UpdateDownloadState) => void): () => void
   /** DDL 成功后主进程广播的对象树失效通知，渲染层据此刷新侧栏，返回取消订阅函数 */
   onTreeInvalidated(cb: () => void): () => void
 }

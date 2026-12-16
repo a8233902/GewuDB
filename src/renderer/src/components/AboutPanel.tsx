@@ -128,7 +128,6 @@ export function AboutPanel() {
           : update.ignored
             ? t('已忽略新版本 v{v}', { v: update.latest })
             : t('已是最新版本 v{v}', { v: update.latest || update.current })))}</span>
-        {update.available && update.downloadUrl && <button type="button" className="btn" onClick={() => open(update.downloadUrl!)}>{t('前往下载')}</button>}
       </div>}
     </div>
 

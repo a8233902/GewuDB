@@ -29,6 +29,8 @@ import type {
 import { bi, tr } from '../shared/i18n'
 import { packResult } from '../shared/resultWire'
 import { checkUpdate } from './services/updater'
+import { startUpdateDownload, cancelUpdateDownload, downloadState, isDownloadedFile } from './services/downloader'
+import { installUpdate } from './services/installer'
 
 /**
  * IPC 出口的列式打包：QueryResult 过 IPC 前把 rows 拍平成列数组（见 shared/resultWire.ts），
@@ -1240,6 +1242,19 @@ function registerIpc(): void {
     // 静默检查失败不会弹界面，日志是唯一能查清「为什么没提示」的线索；source 用来确认走的哪个源
     log.info('update:check', `current=${r.current} latest=${r.latest || '-'} available=${r.available}${r.source ? ` source=${r.source}` : ''}${r.error ? ` error=${r.error}` : ''}`)
     return r
+  })
+  /** 后台下载更新包：进度经 update:download-progress 广播，关掉弹窗也继续；完成返回本地路径 */
+  handle('update:download', async (_e, url: string, version: string, fileName?: string) => {
+    const p = await startUpdateDownload(url, version, fileName)
+    log.info('update:download', `done path=${p}`)
+    return p
+  })
+  handle('update:cancelDownload', () => { cancelUpdateDownload() })
+  handle('update:downloadState', () => downloadState())
+  /** 用户点击「重启并更新」后安装：校验路径来自下载服务，随后应用退出、助手替换并重启 */
+  handle('update:install', async (_e, p: string) => {
+    if (!isDownloadedFile(p)) throw new Error('无效的安装包路径')
+    await installUpdate(p)
   })
   /** 关于我们：版本 + 运行环境信息 */
   handle('app:systemInfo', () => ({

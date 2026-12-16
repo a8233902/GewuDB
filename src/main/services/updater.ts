@@ -9,8 +9,11 @@ import type { UpdateCheckResult } from '../../shared/types'
  *     "version": "1.2.0",          // 必填；别名 latest / latestVersion / tag_name（自动去 v 前缀）
  *     "notes": "修复若干问题…",     // 可选；别名 releaseNotes / changelog / body / description
  *     "url": "https://…/releases", // 可选；通用下载地址，别名 releaseUrl / downloadUrl / html_url
- *     "urlCn": "https://gitee.com/…/releases/tag/xxx",    // 可选；国内源专用下载地址（建议填具体 tag 页）
- *     "urlGlobal": "https://github.com/…/releases/tag/xxx" // 可选；境外源专用下载地址
+ *     "urlCn": "https://gitee.com/…/releases/tag/xxx",    // 可选；国内源专用下载页（建议填具体 tag 页）
+ *     "urlGlobal": "https://github.com/…/releases/tag/xxx", // 可选；境外源专用下载页
+ *     "fileCn": "https://gitee.com/…/releases/download/xxx/app.exe",    // 可选；国内源安装包直链（后台下载用）
+ *     "fileGlobal": "https://github.com/…/releases/download/xxx/app.exe", // 可选；境外源安装包直链
+ *     "fileName": "app.exe",       // 可选；保存到下载目录时的文件名
  *     "publishedAt": "2026-12-15"  // 可选；别名 published_at / date
  *   }
  * 下载地址按本次命中的清单源优先取 urlCn / urlGlobal，取不到再回退 url 及其别名。
@@ -122,11 +125,15 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
 
     const d = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
     // 按本次命中的清单源选下载页：国内清单用 urlCn，境外清单用 urlGlobal，都没有再回退通用 url
+    const cnSource = url === MANIFEST_URLS.cn
     const downloadUrl = pick(d,
-      url === MANIFEST_URLS.cn
+      cnSource
         ? ['urlCn', 'url', 'releaseUrl', 'downloadUrl', 'html_url', 'download_url']
         : ['urlGlobal', 'url', 'releaseUrl', 'downloadUrl', 'html_url', 'download_url']
     )
+    // 安装包直链（后台下载用）：fileCn / fileGlobal 按源选，file 为通用兜底
+    const fileUrl = pick(d, cnSource ? ['fileCn', 'file', 'download_url'] : ['fileGlobal', 'file', 'download_url'])
+    const fileName = pick(d, ['fileName', 'filename', 'assetName'])
     const notes = pick(d, ['notes', 'releaseNotes', 'changelog', 'body', 'description'])
     const publishedAt = pick(d, ['publishedAt', 'published_at', 'date'])
 
@@ -139,6 +146,8 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
       source: url,
       notes: notes || undefined,
       downloadUrl: downloadUrl || undefined,
+      fileUrl: fileUrl || undefined,
+      fileName: fileName || undefined,
       publishedAt: publishedAt || undefined,
       configured: true
     }

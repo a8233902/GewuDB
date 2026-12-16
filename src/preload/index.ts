@@ -171,6 +171,10 @@ const api: IpcApi = {
     saveSettings: s => invoke('app:saveSettings', s),
     version: () => invoke('app:version'),
     checkUpdate: () => invoke('app:checkUpdate'),
+    downloadUpdate: (url, version, fileName) => invoke('update:download', url, version, fileName),
+    cancelUpdateDownload: () => invoke('update:cancelDownload'),
+    updateDownloadState: () => invoke('update:downloadState'),
+    installUpdate: path => invoke('update:install', path),
     systemInfo: () => invoke('app:systemInfo'),
     openExternal: url => invoke('app:openExternal', url),
     dataDir: () => invoke('app:dataDir'),
@@ -205,6 +209,11 @@ const api: IpcApi = {
     const listener = (_e: any, p: any) => cb(p)
     ipcRenderer.on('job:progress', listener)
     return () => ipcRenderer.removeListener('job:progress', listener)
+  },
+  onUpdateDownloadProgress(cb) {
+    const listener = (_e: any, s: any) => cb(s)
+    ipcRenderer.on('update:download-progress', listener)
+    return () => ipcRenderer.removeListener('update:download-progress', listener)
   },
   onTreeInvalidated(cb) {
     const listener = () => cb()

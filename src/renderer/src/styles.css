@@ -3620,7 +3620,19 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   color: var(--fg-2); font-size: 12.5px; line-height: 1.7;
   white-space: pre-wrap; max-height: 220px; overflow: auto;
 }
-.update-actions { display: flex; gap: 8px; margin-top: 14px; }
+.update-actions { display: flex; gap: 8px; margin-top: 14px; align-items: center; }
+/* 后台下载进度条（对齐 dbx 更新中心：右侧固定宽度，百分比 + 细进度条 + 取消） */
+.update-dl-progress { width: 208px; margin-left: auto; display: flex; flex-direction: column; gap: 5px; flex-shrink: 0; }
+.update-dl-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.update-dl-line .btn.icon { min-width: 20px; width: 20px; height: 20px; padding: 0; color: var(--fg-3); }
+.update-dl-track { height: 5px; width: 100%; border-radius: 999px; overflow: hidden; background: var(--hover); }
+.update-dl-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width .2s ease; }
+.update-dl-fill.indeterminate { width: 40%; animation: update-dl-pulse 1.2s ease-in-out infinite; }
+@keyframes update-dl-pulse {
+  0%, 100% { opacity: .45; transform: translateX(-40%); }
+  50% { opacity: 1; transform: translateX(160%); }
+}
+.update-dl-saved { margin-top: 8px; overflow-wrap: anywhere; }
 .update-config { margin-top: 18px; border-top: 1px solid var(--line-soft); padding-top: 12px; }
 .update-config-toggle {
   display: inline-flex; align-items: center; gap: 6px;
