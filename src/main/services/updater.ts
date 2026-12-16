@@ -8,10 +8,13 @@ import type { UpdateCheckResult } from '../../shared/types'
  *   {
  *     "version": "1.2.0",          // 必填；别名 latest / latestVersion / tag_name（自动去 v 前缀）
  *     "notes": "修复若干问题…",     // 可选；别名 releaseNotes / changelog / body / description
- *     "url": "https://…/releases", // 可选；别名 releaseUrl / downloadUrl / html_url
+ *     "url": "https://…/releases", // 可选；通用下载地址，别名 releaseUrl / downloadUrl / html_url
+ *     "urlCn": "https://gitee.com/…/releases/tag/xxx",    // 可选；国内源专用下载地址（建议填具体 tag 页）
+ *     "urlGlobal": "https://github.com/…/releases/tag/xxx" // 可选；境外源专用下载地址
  *     "publishedAt": "2026-12-15"  // 可选；别名 published_at / date
  *   }
- * 发布新版本时只需更新仓库里的 update/latest.json，无需改动客户端。
+ * 下载地址按本次命中的清单源优先取 urlCn / urlGlobal，取不到再回退 url 及其别名。
+ * 发布新版本时只需更新两个仓库里的 update/latest.json，无需改动客户端。
  */
 
 /**
@@ -118,7 +121,12 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
     if (!latest) throw new ManifestError(bi('更新接口未返回版本号（需要 version 字段）', 'Update endpoint returned no version (needs a version field)'))
 
     const d = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
-    const downloadUrl = pick(d, ['url', 'releaseUrl', 'downloadUrl', 'html_url', 'download_url'])
+    // 按本次命中的清单源选下载页：国内清单用 urlCn，境外清单用 urlGlobal，都没有再回退通用 url
+    const downloadUrl = pick(d,
+      url === MANIFEST_URLS.cn
+        ? ['urlCn', 'url', 'releaseUrl', 'downloadUrl', 'html_url', 'download_url']
+        : ['urlGlobal', 'url', 'releaseUrl', 'downloadUrl', 'html_url', 'download_url']
+    )
     const notes = pick(d, ['notes', 'releaseNotes', 'changelog', 'body', 'description'])
     const publishedAt = pick(d, ['publishedAt', 'published_at', 'date'])
 
