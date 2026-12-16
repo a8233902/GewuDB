@@ -33,9 +33,9 @@ type CtxTarget =
   | { type: 'object'; connId: string; db: string; obj: DbObject }
 
 /**
- * Navicat 对象分类（实测 MySQL：表 / 视图 / 函数 / 查询 / 备份）。
- * 「函数」同时包含函数与存储过程（Navicat 的「过程或函数」是一个列表）。
- * 「查询」是已保存的查询对象（保存在应用数据目录，对齐 Navicat 的 <连接>/<库>/<查询>.sql）。
+ * 对象分类（实测 MySQL：表 / 视图 / 函数 / 查询 / 备份）。
+ * 「函数」同时包含函数与存储过程。
+ * 「查询」是已保存的查询对象（保存在应用数据目录， <连接>/<库>/<查询>.sql）。
  * 分类清单按连接类型固定，保证不同连接看到的菜单栏一致。
  */
 const CAT_LIB: Record<string, { kind: string; label: string; icon: string; color: string }> = {
@@ -49,7 +49,7 @@ const CAT_LIB: Record<string, { kind: string; label: string; icon: string; color
   backup: { kind: 'backup', label: '备份', icon: 'backup', color: 'var(--fg-3)' },
 }
 /**
- * 树里的分类名英文用复数（Navicat：Tables / Views / Queries…），中文仍是「表 / 视图 …」。
+ * 树里的分类名英文用复数（Tables / Views / Queries…），中文仍是「表 / 视图 …」。
  * 分类名词本身在词条里是单数（供「新建 Table」「Design Table」等按钮拼接），这里单独取复数词条。
  */
 const CAT_PLURAL: Record<string, string> = {
@@ -64,7 +64,7 @@ const CAT_PLURAL: Record<string, string> = {
 }
 /** 关系型数据库：表 / 视图 / 函数 / [事件] / 查询 / 备份 */
 const REL_CATS = ['table', 'view', 'function', 'query', 'backup']
-/** MySQL / MariaDB 独有「事件」（定时任务），与 Navicat 同位置：函数之后、查询之前 */
+/** MySQL / MariaDB 独有「事件」（定时任务） */
 const MYSQL_CATS = ['table', 'view', 'function', 'event', 'query', 'backup']
 /** MongoDB：集合 / 视图 / 备份 */
 const MONGO_CATS = ['collection', 'view', 'backup']
@@ -80,10 +80,10 @@ const kindsOfCat = (kind: string): string[] => (kind === 'function' ? ['function
 /** 这些分类只在树里选中 / 展开，不在主区域打开列表窗格 */
 const NO_PANE_CATS = new Set(['view', 'function', 'event', 'query', 'backup'])
 const catLabel = (kind: string): string => CAT_LIB[kind]?.label || kind
-/** 树层级缩进（Navicat：整行高亮，所以缩进放在行内 padding，背景才能铺满整行） */
+/** 树层级缩进（整行高亮，所以缩进放在行内 padding，背景才能铺满整行） */
 // 每下一级 = 18px（与 15px 品牌图标 / 16px 小三角的视觉节奏对齐，参考 DBX 树）
 const IND = { conn: 8, db: 24, cat: 43, leaf: 69 }
-/** 备份文件名去掉扩展名（Navicat 列表里只显示名字） */
+/** 备份文件名去掉扩展名 */
 const bkBase = (n: string) => n.replace(/\.(nb3|sql|json)$/i, '')
 
 export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRestoreFile, onBeforeDisconnect }: { onWizard?: (kind: WizardKind, init?: { conn?: string; db?: string; table?: string }) => void; onMonitor?: (conn: string, tab?: 'status' | 'users') => void; onOpenBackup?: (connId: string, db: string, file?: string) => void; onNewBackup?: (connId: string, db: string) => void; onRestoreFile?: (connId: string, db: string, file: string) => void; /** 断开前处理该连接下的标签页（有未保存查询时先问），返回 false 表示用户取消 */ onBeforeDisconnect?: (connId: string) => Promise<boolean> }) {
@@ -93,7 +93,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   const catName = (kind: string) =>
     lang === 'en' ? t(CAT_PLURAL[kind] || kind) : (CAT_LIB[kind]?.label || kind)
   const [search, setSearch] = useState('')
-  /** 读取库列表失败的连接（key = connId）：Navicat 式的「已连接但列不出来」要说明原因，不能只显示空 */
+  /** 读取库列表失败的连接（key = connId）：「已连接但列不出来」要说明原因，不能只显示空 */
   const [dbErr, setDbErr] = useState<Record<string, string>>({})
   /** 首次进入时库列表还在路上，别急着说「没有可访问的数据库」 */
   const [treeLoading, setTreeLoading] = useState(true)
@@ -102,11 +102,11 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   const [transferMenu, setTransferMenu] = useState<{ x: number; y: number } | null>(null)
   /** 导出连接：先弹连接勾选（对齐 DBX 的两步式导出） */
   const [exportPick, setExportPick] = useState<ConnectionConfig[] | null>(null)
-  // Navicat 实测：整棵树同一时刻只有一个高亮行（选中的节点），展开与否不参与高亮。
+  // 整棵树同一时刻只有一个高亮行（选中的节点），展开与否不参与高亮。
   // 用单一 key 记录当前选中项：conn:: / db:: / cat:: / obj:: / bak::
   const [selKey, setSelKey] = useState('')
   const [selName, setSelName] = useState('')
-  // 选中节点时同时回写全局 store：点「新建查询」要能带出这个连接 / 数据库（Navicat 行为）
+  // 选中节点时同时回写全局 store：点「新建查询」要能带出这个连接 / 数据库
   const select = (key: string, name: string) => {
     setSelKey(key); setSelName(name)
     const [kind, connId, db] = key.split('::')
@@ -115,7 +115,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   }
   const [ctx, setCtx] = useState<{ x: number; y: number; target: CtxTarget } | null>(null)
   /**
-   * 对象剪贴板：Navicat 里选中表按 Ctrl+C，再到数据库节点按 Ctrl+V 就能粘出一张新表
+   * 对象剪贴板：表按 Ctrl+C，再到数据库节点按 Ctrl+V 就能粘出一张新表
    * （结构 + 数据，弹窗问新表名）。这里只记连通信息，动作在 pasteClipboard 里做。
    */
   const objClip = useRef<{ connId: string; db: string; kind: string; name: string } | null>(null)
@@ -143,16 +143,16 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   useEffect(() => onBackupClipboardChange(setBkClip), [])
   // 「查询」分类的已保存查询（按 连接::库 缓存，保存后由 refreshTree 触发重载）
   const [qryList, setQryList] = useState<Record<string, SavedQuery[] | 'loading'>>({})
-  // 查询分组（Navicat「新建组」）：与查询一起按 连接::库 缓存
+  // 查询分组：与查询一起按 连接::库 缓存
   const [qryGroups, setQryGroups] = useState<Record<string, string[]>>({})
   // 树里组名的内联重命名（新建组后直接进入编辑，默认名 New Group）
   const [grpRename, setGrpRename] = useState<{ key: string; connId: string; db: string; from: string; value: string } | null>(null)
-  // 树里查询名的内联重命名（对齐 Navicat「重命名」：就地编辑）
+  // 树里查询名的内联重命名（「重命名」：就地编辑）
   const [qRename, setQRename] = useState<{ key: string; id: string; value: string } | null>(null)
   /** 最新查询缓存的镜像：refreshTree 时据此重载已展开的「查询」分类 */
   const qryListRef = useRef(qryList)
   qryListRef.current = qryList
-  // 分类按需加载标记（Navicat：分类行一直有小三角，点开才去读，读完确实没有对象才消失）
+  // 分类按需加载标记（分类行一直有小三角，点开才去读，读完确实没有对象才消失）
   const [catLoaded, setCatLoaded] = useState<Record<string, boolean>>({})
   // 异步加载中的行（连接 / 分类）：把小三角换成转圈，避免「点了没反应」的错觉
   const [busy, setBusy] = useState<Record<string, boolean>>({})
@@ -182,25 +182,25 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   } | null>(null)
   const askInput = (title: string, value = '', message?: string, placeholder?: string): Promise<string | null> =>
     new Promise(resolve => setInputDlg({ title, message, value, placeholder, resolve }))
-  // 编辑数据库（Navicat 风格属性页）/ 新建数据库（可指定字符集与排序规则）
+  // 编辑数据库/ 新建数据库（可指定字符集与排序规则）
   const [dbEdit, setDbEdit] = useState<{ connId: string; db: string } | null>(null)
   const [newDbDlg, setNewDbDlg] = useState<string | null>(null)
-  // 转储进度（Navicat 风格轻量进度窗，不走数据传输引擎的暂停/停止窗口）
+  // 转储进度（风格轻量进度窗，不走数据传输引擎的暂停/停止窗口）
   const [dumpInfo, setDumpInfo] = useState<{ name: string; db: string; target: string } | null>(null)
   const [dumpProgress, setDumpProgress] = useState<JobProgress | null>(null)
   // openedDbs 已提升到全局 store（会话级持久化，刷新不丢失）
 
   /**
    * Ctrl+C 复制文本：对象节点给出带库名的限定名（粘到查询窗口不用先 USE 库），
-   * 连接/库节点复制自身名称。Navicat 的「复制」右键只给裸名，这里刻意分开。
+   * 连接/库节点复制自身名称。「复制」右键只给裸名，这里刻意分开。
    */
   /**
-   * 树里 Ctrl+C 写进剪贴板的文本：一律是**裸对象名**（Navicat 的「复制名称」不带库前缀，
+   * 树里 Ctrl+C 写进剪贴板的文本：一律是**裸对象名**（「复制名称」不带库前缀，
    * 粘到 SQL 里补库名更麻烦）。带库名的限定名只在「粘贴表」这条内部链路（objClip）里用。
    */
   const copyTextOf = (_key: string, name: string): string => name
 
-  // Navicat：树里选中表 Ctrl+C → 选中数据库 Ctrl+V 粘出一张新表（结构 + 数据）
+  // 树里选中表 Ctrl+C → 选中数据库 Ctrl+V 粘出一张新表（结构 + 数据）
   // 连接/库/分类节点 Ctrl+C 仍是「复制限定名」；编辑器/输入框内一律不拦截，不影响正常文本操作
   useEffect(() => {
     const editable = (el: EventTarget | null) => {
@@ -342,7 +342,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     })()
   }, [connectedIds, setTree])
 
-  /** 导入连接：菜单里分成 Navicat .ncx 与 GewuDB .json 两个入口（对齐 DBX 的来源列表） */
+  /** 导入连接*/
   const importConnections = async (source: 'navicat' | 'gewudb' = 'gewudb') => {
     setTransferMenu(null)
     try {
@@ -418,7 +418,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     await refresh()
   }
 
-  /** 读取库列表失败后点一下就重试（Navicat 里重新双击连接即可，这里省一步） */
+  /** 读取库列表失败后点一下就重试 */
   const retryDbs = async (id: string) => {
     try {
       const list = await window.api.meta.databases(id)
@@ -434,7 +434,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   }
 
   const disconnect = async (id: string) => {
-    // Navicat：关闭连接时，属于它的查询/表窗口一起关掉；有未保存的查询先问「保存/不保存/取消」
+    // 关闭连接时，属于它的查询/表窗口一起关掉；有未保存的查询先问「保存/不保存/取消」
     if (onBeforeDisconnect && !(await onBeforeDisconnect(id))) return
     await window.api.connections.disconnect(id)
     clearOpenedDbs(id)                        // 只清该连接打开的数据库
@@ -455,7 +455,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     else await connect(id)
   }
 
-  /** Navicat 双击连接的行为：未连接→连接并展开；已连接→仅折叠/展开切换，不关闭连接（关闭走右键菜单） */
+  /**  双击连接的行为：未连接→连接并展开；已连接→仅折叠/展开切换，不关闭连接（关闭走右键菜单） */
   const dblClickConn = async (id: string) => {
     if (useStore.getState().connectedIds.includes(id)) {
       toggleExpanded(`conn::${id}`)
@@ -464,14 +464,14 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     }
   }
 
-  /** Navicat：打开/关闭数据库（打开后图标变绿实心圆柱，并自动展开子分类） */
+  /** 打开/关闭数据库（打开后图标变绿实心圆柱，并自动展开子分类） */
   const toggleDbOpen = async (connId: string, db: string) => {
     const key = `${connId}::${db}`
     const dbKey = `db::${connId}::${db}`
     const isOpen = useStore.getState().openedDbs.includes(key)
     toggleDbOpenStore(key)
     if (isOpen) {
-      // Navicat：关闭数据库时收起该库下所有子项（表/视图/函数…），并清掉各分类的展开态
+      // 关闭数据库时收起该库下所有子项（表/视图/函数…），并清掉各分类的展开态
       // 否则 expanded 残留会让表/视图继续显示，小三角也隐藏不正确
       useStore.setState(s => {
         const expanded = new Set(s.expanded)
@@ -482,7 +482,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       toast(t('已关闭数据库'), 'info')
     } else {
       toast(t('已打开数据库'), 'ok')
-      // Navicat：打开库即展开显示 表/视图/函数 等子分类；对象本身要等点分类小三角才加载
+      // 打开库即展开显示 表/视图/函数 等子分类；对象本身要等点分类小三角才加载
       useStore.setState(s => ({ expanded: new Set(s.expanded).add(dbKey) }))
     }
   }
@@ -497,7 +497,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     } catch { /* 连接失效时忽略 */ }
   }
 
-  /** Navicat：分类小三角一直显示，点开才去读；读出来确实没有对象，小三角才消失 */
+  /** 分类小三角一直显示，点开才去读；读出来确实没有对象，小三角才消失 */
   const toggleCat = async (connId: string, db: string, category: string, catKey: string) => {
     const expandedNow = useStore.getState().expanded
     if (expandedNow.has(catKey)) { toggleExpanded(catKey); return }   // 已展开 → 收起
@@ -523,7 +523,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     useStore.setState(s => ({ expanded: new Set(s.expanded).add(catKey) }))
   }
 
-  /** Navicat 双击数据库：未打开→打开（变绿+展开子项）；已打开→确保展开（不会因双击而收起） */
+  /**  双击数据库：未打开→打开（变绿+展开子项）；已打开→确保展开（不会因双击而收起） */
   const dblClickDb = async (connId: string, db: string, dbKey: string) => {
     const key = `${connId}::${db}`
     if (useStore.getState().openedDbs.includes(key)) {
@@ -533,7 +533,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       return
     }
     await toggleDbOpen(connId, db) // 未打开：打开数据库（内部会自动展开子项）
-    // Navicat：双击数据库 = 打开它并把主区「对象」窗格切到该库的表列表
+    // 双击数据库 = 打开它并把主区「对象」窗格切到该库的表列表
     openCategory(connId, db, 'table', t('表'))
   }
 
@@ -556,7 +556,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       try { useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(node.connId, node.db, node.label)) }
       catch (e: any) { toast(t('读取表结构失败：{msg}', { msg: m(e?.message) }), 'err') }
     }
-    // 标签名折叠成「表名 · 库名」（Navicat 式长标题会把标签栏塞满，完整信息走 tooltip）
+    // 标签名折叠成「表名 · 库名」
     const title = `${node.label} · ${node.db}`
     const existing = useStore.getState().tabs.find(x => x.id === id)
     if (existing) useStore.getState().updateTab(id, { title })
@@ -628,7 +628,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     if (!(await copyToClipboard(name, t('已复制到剪贴板')))) toast(name, 'info')
   }
 
-  /** Navicat 连接「颜色」：颜色持久化到连接配置，树节点文字按颜色高亮 */
+  /**  连接「颜色」：颜色持久化到连接配置，树节点文字按颜色高亮 */
   const setConnColor = async (c: ConnectionConfig, color: string) => {
     try {
       await window.api.connections.save({ ...c, color })
@@ -637,7 +637,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
   }
 
-  // Navicat 连接颜色子菜单（色值取自 Navicat 实测）
+  //  连接颜色子菜单
   const connColorItems = (c: ConnectionConfig): ContextMenuItem[] => {
     const palette = [
       { label: t('红'), value: '#fc6360' },
@@ -657,7 +657,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       id: 'color-custom', label: t('其它颜色…'), dot: (cur && !palette.some(p => p.value === cur)) ? cur : undefined,
       checked: !!cur && !palette.some(p => p.value === cur),
       onClick: () => {
-        // 用原生取色器，贴近 Navicat「其它…」行为
+        // 用原生取色器
         const input = document.createElement('input')
         input.type = 'color'
         input.value = /^#[0-9a-fA-F]{6}$/.test(cur) ? cur : '#3a7d44'
@@ -684,8 +684,6 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     return items
   }
 
-  // —— Navicat 右键动作 ——
-
   /** 只读文本窗口（权限 / DDL / 打印预览） */
   const [textDlg, setTextDlg] = useState<{ title: string; text: string; openFile?: string; openConn?: string; openDb?: string } | null>(null)
 
@@ -698,13 +696,13 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   }
 
   /**
-   * 转储 SQL 文件（Navicat「转储 SQL 文件」三种模式）。
-   * Navicat 会先问「保存到哪里」，产出一个能直接打开的 .sql；这里保持一致，
+   * 转储 SQL 文件（「转储 SQL 文件」三种模式）。
+   * 产出一个能直接打开的 .sql；这里保持一致，
    * 并把落盘路径、对象数、语句数回显出来，避免用户以为没执行。
    */
   const dumpTable = async (connId: string, db: string, table: string, mode: 'all' | 'structure' | 'data', dbLevel = false) => {
     const modeLabel = { all: t('结构和数据'), structure: t('仅结构'), data: t('仅数据') }[mode]
-    // Navicat：表级存「表名.sql」，库级存「库名.sql」，由用户自己决定是否改名
+    // 表级存「表名.sql」，库级存「库名.sql」，由用户自己决定是否改名
     const target = await window.api.file.savePath(`${table || db}.sql`, [
       { name: t('SQL 文件'), extensions: ['sql'] }
     ])
@@ -746,7 +744,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     }
   }
 
-  /** 在查询编辑器里打开已转储的 .sql（Navicat：转储完成后点「打开」用查询编辑器查看） */
+  /** 在查询编辑器里打开已转储的 .sql*/
   const openDumpInEditor = async (file: string, connId: string, db: string) => {
     try {
       const sql = await window.api.file.readText(file)
@@ -757,7 +755,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
   }
 
-  /** 运行 SQL 文件（Navicat 表/库右键）：选文件 → 整段执行 → 回显语句数与影响行数 */
+  /** 运行 SQL 文件：选文件 → 整段执行 → 回显语句数与影响行数 */
   const runSqlFile = async (connId: string, db: string) => {
     const file = await window.api.file.openPath([
       { name: t('SQL 文件'), extensions: ['sql'] },
@@ -837,7 +835,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   /** 新建对象（表 → 设计器；其他 → 输入名称） */
   const newObj = (connId: string, db: string, kind: string) => { void newObject(connId, db, kind) }
 
-  // 右键菜单项构造（逐项对齐 Navicat 16 实测菜单）
+  // 右键菜单项构造
   const buildMenu = (target: CtxTarget): ContextMenuItem[] => {
     if (target.type === 'connection') {
       const c = connections.find(x => x.id === target.connId)
@@ -861,7 +859,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     if (target.type === 'database') {
       const { connId, db } = target
       const isOpen = openedDbs.includes(`${connId}::${db}`)
-      // Navicat 16 实测：数据库节点右键只保留打开/关闭、编辑、新建、删除、转储 SQL 文件、刷新
+      // 数据库节点右键只保留打开/关闭、编辑、新建、删除、转储 SQL 文件、刷新
       return [
         { id: 'open', label: isOpen ? t('关闭数据库') : t('打开数据库'), icon: 'database', onClick: () => toggleDbOpen(connId, db) },
         { kind: 'sep' },
@@ -881,7 +879,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       const { connId, db, category } = target
       const findInDb = () => { const el = document.getElementById('tree-search-input') as HTMLInputElement | null; if (el) { el.focus(); el.select() } }
       if (category === 'table') {
-        // Navicat 实测：新建表 / 导入向导 / 导出向导 / 数据生成 / 运行 SQL 文件 / 在数据库中查找 / 新建组 / 粘贴 / 刷新
+        // 新建表 / 导入向导 / 导出向导 / 数据生成 / 运行 SQL 文件 / 在数据库中查找 / 新建组 / 粘贴 / 刷新
         return [
           { id: 'new', label: t('新建表'), icon: 'table', onClick: () => newObj(connId, db, 'table') },
           { kind: 'sep' },
@@ -927,7 +925,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
         ]
       }
       if (category === 'query') {
-        // Navicat 实测的查询分类右键：新建查询 ┃ 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… / 打开外部查询… ┃ 刷新
+        // 查询分类右键：新建查询 ┃ 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… / 打开外部查询… ┃ 刷新
         return [
           { id: 'new', label: t('新建查询'), icon: 'query', onClick: () => openQuery(connId, db) },
           { kind: 'sep' },
@@ -941,7 +939,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
           { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => { void loadQueries(connId, db) } }
         ]
       }
-      // 备份分类（Navicat 实测）：新建备份 ┃ 还原备份从… / 提取 SQL 从… / 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… ┃ 刷新
+      // 备份分类：新建备份 ┃ 还原备份从… / 提取 SQL 从… / 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… ┃ 刷新
       return [
         { id: 'newBackup', label: t('新建备份'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
         { kind: 'sep' },
@@ -955,7 +953,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       ]
     }
 
-    // ——— 已保存的查询（Navicat 实测：打开 / 设计查询 / 新建查询 / 删除查询 / 导出向导 / 创建图表 / 管理组 / 复制 / 重命名 / 打开所在的文件夹 / 刷新） ———
+    // ——— 已保存的查询（打开 / 设计查询 / 新建查询 / 删除查询 / 导出向导 / 创建图表 / 管理组 / 复制 / 重命名 / 打开所在的文件夹 / 刷新） ———
     if (target.type === 'query') {
       const { connId, db, q } = target
       const key = `qry::${connId}::${db}::${q.id}`
@@ -971,14 +969,14 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
         { id: 'copy', label: t('复制'), icon: 'copy', onClick: () => void copyQuery(q) },
         { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => { select(key, q.name); setQRename({ key, id: q.id, value: q.name }) } },
         { kind: 'sep' },
-        // 查询本身就是磁盘上的一个 .sql 文件，直接定位过去（Navicat「打开所在的文件夹」）
+        // 查询本身就是磁盘上的一个 .sql 文件，直接定位过去
         { id: 'folder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.queries.reveal(q.id) },
         { kind: 'sep' },
         { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void loadQueries(connId, db) }
       ]
     }
 
-    // ——— 查询组（Navicat 实测：新建组(灰) / 删除组 / 重命名 ┃ 刷新） ———
+    // ——— 查询组（新建组(灰) / 删除组 / 重命名 ┃ 刷新） ———
     if (target.type === 'qgroup') {
       const { connId, db, group } = target
       const key = `qg::${connId}::${db}::${group}`
@@ -992,7 +990,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       ]
     }
 
-    // ——— 备份文件（Navicat 实测：树里右键备份文件与备份面板行内右键同一套 9 项） ———
+    // ——— 备份文件（树里右键备份文件与备份面板行内右键同一套 9 项） ———
     if (target.type === 'backup') {
       const { connId, db, name, path } = target
       return [
@@ -1200,7 +1198,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     }
   }
 
-  /** 「查询」分类按需读取（对齐 Navicat：点开分类小三角时才去读该库的查询） */
+  /** 「查询」分类按需读取（点开分类小三角时才去读该库的查询） */
   const loadQueries = async (connId: string, db: string): Promise<{ queries: SavedQuery[]; groups: string[] }> => {
     const k = `${connId}::${db}`
     setQryList(s => ({ ...s, [k]: 'loading' }))
@@ -1226,7 +1224,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     setCatLoaded(m => ({ ...m, [`${connId}::${db}::query`]: true }))
   }
 
-  /** Navicat「新建组」：立即在树里建一个「New Group」并进入就地改名 */
+  /** 「新建组」：立即在树里建一个「New Group」并进入就地改名 */
   const newGroup = async (connId: string, db: string) => {
     try {
       const g = await window.api.queries.newGroup(connId, db)
@@ -1247,7 +1245,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     if (!v || v === r.from) return
     try {
       await window.api.queries.renameGroup(r.connId, r.db, r.from, v)
-      // 组改名后展开 key 也变了：原本展开的就跟着展开（Navicat 改完名字层级不会收起）
+      // 组改名后展开 key 也变了：原本展开的就跟着展开
       const oldKey = `qg::${r.connId}::${r.db}::${r.from}`
       if (useStore.getState().expanded.has(oldKey)) {
         useStore.setState(s => {
@@ -1264,7 +1262,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   }
 
   /**
-   * 删除组（对齐 Navicat 实测）：确认框说明「组内查询也会一起永久删除」，
+   * 删除组：确认框说明「组内查询也会一起永久删除」，
    * 确认后连同组内查询删除，并关掉这些查询已打开的标签。
    */
   const removeGroup = async (connId: string, db: string, name: string) => {
@@ -1304,7 +1302,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     } catch (e: any) { toast(m(e?.message), 'err') }
   }
 
-  /** 打开已保存的查询：标题即查询名（Navicat 不再加「- 查询」后缀） */
+  /** 打开已保存的查询：标题即查询名 */
   const openSavedQuery = (q: SavedQuery) => {
     // 标签用独立的随机 id，绑定关系靠 queryId —— 查询文件改名/换组后 queryId 变了，
     // 标签 id 不用跟着变（否则要连带改 store 里的 key）
@@ -1335,7 +1333,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     if (!v) return
     try {
       const q = await window.api.queries.rename(r.id, v)
-      // 文件改名后 id（相对路径）也变了：把打开着的标签指到新文件，标题同步（Navicat 行为）
+      // 文件改名后 id（相对路径）也变了：把打开着的标签指到新文件，标题同步
       repointQueryTab(r.id, q)
       await loadQueries(q.connId, q.database)
       select(`qry::${q.connId}::${q.database}::${q.id}`, q.name)
@@ -1343,7 +1341,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     } catch (e: any) { toast(m(e?.message), 'err') }
   }
 
-  /** 删除查询（Navicat「删除查询」）：确认后删除并按当前列表重新选中 */
+  /** 删除查询：确认后删除并按当前列表重新选中 */
   const removeQuery = async (q: SavedQuery) => {
     if (!(await confirmOk({ tone: 'warning', message: (t('确定要删除查询「{n}」吗？此操作不可撤销。', { n: q.name })) }))) return
     try {
@@ -1357,7 +1355,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     } catch (e: any) { toast(m(e?.message), 'err') }
   }
 
-  /** Navicat「复制」：在同一个库下生成「名称 - 副本」 */
+  /**「复制」：在同一个库下生成「名称 - 副本」 */
   const copyQuery = async (q: SavedQuery) => {
     try {
       const c = await window.api.queries.duplicate(q.id)
@@ -1415,7 +1413,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   }
 
   /**
-   * 树里「复制备份」：放入备份剪贴板（对齐 Navicat 的复制/粘贴）。
+   * 树里「复制备份」：放入备份剪贴板。
    * 粘贴时才真正写文件，所以同一份备份可以贴到同库、其他库，甚至另一个连接下的库。
    */
   const copyBk = (connId: string, db: string, name: string) => {
@@ -1444,8 +1442,8 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   }
 
   /**
-   * 「管理组 ▸」子菜单 —— 按 Navicat 实测：新建组 / 移动到 ▸ 组列表 / 从组中排除（不在组里时灰显）。
-   * 「移动到」里只列真实存在的组，与 Navicat 一致（没有「不在组中」这一项，移出用「从组中排除」）。
+   * 「管理组 ▸」子菜单 —— ：新建组 / 移动到 ▸ 组列表 / 从组中排除（不在组里时灰显）。
+   * 「移动到」里只列真实存在的组，（没有「不在组中」这一项，移出用「从组中排除」）。
    */
   const qGroupMenu = (q: SavedQuery, connId: string, db: string): ContextMenuItem[] => {
     const names = qryGroups[`${connId}::${db}`] || []
@@ -1453,7 +1451,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       { id: 'g.new', label: t('新建组'), icon: 'plus', onClick: () => void newGroup(connId, db) },
       {
         id: 'g.move', label: t('移动到'), icon: 'folder', disabled: !names.length,
-        // 没有组时按 Navicat 灰显且不出现箭头，所以不给 children
+        // 没有组时不出现箭头，所以不给 children
         children: names.length
           ? names.map(n => ({
             id: `g.move.${n}`, label: n, checked: q.group === n,
@@ -1470,7 +1468,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     { id: 'g.exclude', label: t('从组中排除'), disabled: true, onClick: () => {} }
   ]
 
-  // ——— Navicat 式筛选 ———  // 实测 Navicat：底部搜索框对「连接 / 数据库 / 表 / 视图 / 函数 / 备份…」统一做包含匹配，
+  // ——— 筛选 ———  // 底部搜索框对「连接 / 数据库 / 表 / 视图 / 函数 / 备份…」统一做包含匹配，
   // 命中路径自动展开，未命中的连接整条隐藏；空格分隔多个关键词时需全部命中。
   const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean)
   const searching = terms.length > 0
@@ -1512,7 +1510,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     return () => { stop = true }
   }, [search])
 
-  // 打开的数据库 / 表（有标签页打开即视为 Open，参考 Navicat 用加粗标识）
+  // 打开的数据库 / 表（有标签页打开即视为 Open）
   const openDbs = new Set(tabs.map(t => `${t.connId}::${t.database || ''}`))
   const openTables = new Set(tabs.filter(t => t.table).map(t => `${t.connId}::${t.database}::${t.table}`))
 
@@ -1589,7 +1587,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                       onContextMenu={e => openCtx(e, { type: 'connection', connId: c.id })}
                       onDoubleClick={() => { select(rootKey, c.name); void dblClickConn(c.id) }}
                       onClick={() => {
-                        // Navicat 实测：单击连接行只选中，展开/收起只由小三角控制
+                        // 单击连接行只选中，展开/收起只由小三角控制
                         select(rootKey, c.name)
                       }}>
                       <span className={`caret ${busy[rootKey] ? 'busy' : !isConnected ? 'leaf' : (connOpen ? 'open' : '')}`}
@@ -1624,7 +1622,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                             onContextMenu={e => openCtx(e, { type: 'database', connId: c.id, db: db.name })}
                             onDoubleClick={() => { select(dbKey, db.name); void dblClickDb(c.id, db.name, dbKey) }}
                             onClick={() => {
-                              // Navicat 实测：单击数据库行只选中（刷新右侧对象信息），不展开也不收缩；
+                              // 单击数据库行只选中（刷新右侧对象信息），不展开也不收缩；
                               // 展开/收起只能点最左侧的小三角
                               select(dbKey, db.name)
                             }}>
@@ -1659,7 +1657,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                 key: `qry::${c.id}::${db.name}::${q.id}`, label: q.name,
                                 title: `${t('查询')}: ${q.name}`, icon: 'queryFile', color: 'var(--fg-2)', qry: q
                               })
-                              /** 查询分类：先列组（文件夹，Navicat 实测排在查询之前），再列未分组的查询 */
+                              /** 查询分类：先列组，再列未分组的查询 */
                               const qKids: Kid[] = (() => {
                                 const vis = searching ? qFiles.filter(q => hit(q.name) || (q.group ? hit(q.group) : false)) : qFiles
                                 const names = searching ? qGroups.filter(g => vis.some(q => q.group === g)) : qGroups
@@ -1678,7 +1676,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                   ? qKids
                                   : ((searching && !dbSelfHit) ? catAll.filter(o => hit(o.name)) : catAll)
                                     .map(o => ({ key: `obj::${c.id}::${db.name}::${o.kind}::${o.name}`, label: o.name, title: `${o.kind}: ${o.name}`, icon: cat.icon, color: cat.color, obj: o }))
-                              // Navicat：分类小三角一直显示，点开才加载；确实没有内容时小三角才消失
+                              // 分类小三角一直显示，点开才加载；确实没有内容时小三角才消失
                               const known = searching || (isBackup ? Array.isArray(bks) : isQuery ? Array.isArray(qs) : !!catLoaded[loadKey])
                               const catOpen = searching ? kids.length > 0 : expanded.has(catKey)
                               const showCaret = searching ? kids.length > 0 : (!known || kids.length > 0)
@@ -1688,7 +1686,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                               }
                               /**
                                * 单个叶子行（对象 / 查询 / 备份文件）：右键、单击选中、双击打开、就地重命名。
-                               * pad 是该行的左缩进 —— 组内的查询比组本身多缩进一级（与 Navicat 一致）。
+                               * pad 是该行的左缩进 —— 组内的查询比组本身多缩进一级。
                                */
                               const renderLeaf = (x: Kid, pad: number) => (
                                 <div className={`tree-row obj-row ${selKey === x.key ? 'sel' : ''}`} key={x.key} title={x.title}
@@ -1703,7 +1701,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                         openCtx(e, { type: 'backup', connId: c.id, db: db.name, name: x.file || x.label, path: x.path })
                                       }}
                                   onClick={() => {
-                                    // Navicat：单击仅选中（高亮 + 信息窗格跟随），不打开标签页；
+                                    // 单击仅选中（高亮 + 信息窗格跟随），不打开标签页；
                                     // 备份文件与「查询」一样，单击不弹出备份窗格，双击分类行才打开
                                     select(x.key, x.label)
                                     if (x.obj) void selectObject(c.id, db.name, x.obj)
@@ -1742,7 +1740,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                               )
 
                               /**
-                               * 查询组（Navicat 的黄色文件夹）：点一下选中并展开，小三角 / 双击收起展开，
+                               * 查询组：点一下选中并展开，小三角 / 双击收起展开，
                                * 右键是「新建组 / 删除组 / 重命名 / 刷新」。
                                */
                               const renderGroup = (x: Kid) => {
@@ -1788,7 +1786,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                     else void toggleCat(c.id, db.name, cat.kind, catKey)
                                   }}
                                   onClick={() => {
-                                    // Navicat 实测：分类行单击 = 选中 + 主区域切到该分类的对象窗格；展开只由小三角控制
+                                    // 分类行单击 = 选中 + 主区域切到该分类的对象窗格；展开只由小三角控制
                                     select(catKey, catName(cat.kind))
                                     enterCat()
                                   }}>
@@ -1796,7 +1794,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                     onClick={e => {
                                       e.stopPropagation()
                                       if (!showCaret) return
-                                      // Navicat：点分类小三角同样会把该分类选中，主区「对象」窗格跟着切过去
+                                      // 点分类小三角同样会把该分类选中，主区「对象」窗格跟着切过去
                                       select(catKey, catName(cat.kind))
                                       enterCat()
                                       void toggleCat(c.id, db.name, cat.kind, catKey)

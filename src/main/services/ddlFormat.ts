@@ -252,7 +252,7 @@ function parseOptions(text: string): { key: string; value: string }[] {
 }
 
 /**
- * 把 MySQL 的 `SHOW CREATE TABLE` 输出排成 Navicat 版式。
+ * 把 MySQL 的 `SHOW CREATE TABLE` 输出版式。
  * 返回的字符串**不带**结尾分号（调用方统一补 `;`）。
  */
 export function formatMySqlDdl(ddl: string, tableCharset = '', tableCollation = ''): string {
@@ -267,7 +267,7 @@ export function formatMySqlDdl(ddl: string, tableCharset = '', tableCollation = 
   const closeIdx = src.lastIndexOf('\n)')
   if (openIdx < 0 || closeIdx < 0 || closeIdx < openIdx) return src
 
-  // 表头：`CREATE TABLE \`t\` (` → `CREATE TABLE \`t\`  (`（Navicat 是两个空格）
+  // 表头：`CREATE TABLE \`t\` (` → `CREATE TABLE \`t\`  (`
   const head = src.slice(0, openIdx).replace(/\s+$/, '')
   const header = `${head}  (`
 
@@ -290,7 +290,7 @@ export function formatMySqlDdl(ddl: string, tableCharset = '', tableCollation = 
     const known = new Set(order)
     const engine = pick('ENGINE')
     if (engine) rendered.push(`ENGINE = ${engine}`)
-    // MySQL 在自增计数器为 1 时不写 AUTO_INCREMENT 选项，Navicat 一律写出来
+    // MySQL 在自增计数器为 1 时不写 AUTO_INCREMENT 选项
     const autoInc = pick('AUTO_INCREMENT') || (hasAutoIncColumn(bodyLines) ? '1' : '')
     if (autoInc) rendered.push(`AUTO_INCREMENT = ${autoInc}`)
     const charset = pick('CHARSET') || tableCharset
@@ -300,7 +300,7 @@ export function formatMySqlDdl(ddl: string, tableCharset = '', tableCollation = 
     const commentOpt = opts.find(o => o.key === 'COMMENT')
     if (commentOpt) rendered.push(`COMMENT = ${commentOpt.value}`)
     const rowFormat = pick('ROW_FORMAT')
-    // MySQL 给的是全大写（DYNAMIC / COMPACT），Navicat 写首字母大写（Dynamic）
+    // MySQL 给的是全大写（DYNAMIC / COMPACT），首字母大写（Dynamic）
     if (rowFormat) rendered.push(`ROW_FORMAT = ${rowFormat.charAt(0).toUpperCase()}${rowFormat.slice(1).toLowerCase()}`)
     // 其余选项（PACK_KEYS / STATS_* / KEY_BLOCK_SIZE …）原样保留
     for (const o of opts) {
@@ -314,7 +314,7 @@ export function formatMySqlDdl(ddl: string, tableCharset = '', tableCollation = 
   return [header, ...bodyLines, footer].join('\n')
 }
 
-/** Navicat 把服务端版本写成数字（5.7.44 → 50744），这里跟着对齐 */
+/** 把服务端版本写成数字（5.7.44 → 50744），这里跟着对齐 */
 export function numericVersion(v: string): string {
   const m = String(v || '').match(/^(\d+)\.(\d+)\.(\d+)/)
   if (!m) return String(v || '')
@@ -323,7 +323,7 @@ export function numericVersion(v: string): string {
 
 /**
  * 去掉 `DEFINER=`user`@`host`` 子句。
- * Navicat 转储视图/函数/存储过程/触发器时都不写 DEFINER，这样脚本换账号也能重放
+ * 转储视图/函数/存储过程/触发器时都不写 DEFINER，这样脚本换账号也能重放
  * （否则还原时报「The user specified as a definer does not exist」）。
  */
 export function stripDefiner(ddl: string): string {
@@ -334,12 +334,12 @@ export function stripDefiner(ddl: string): string {
 }
 
 /**
- * 函数 / 存储过程的转储正文，对齐 Navicat 版式：
+ * 函数 / 存储过程的转储正文：
  *
  *   CREATE DEFINER=`root`@`%` FUNCTION `f`(x INT) RETURNS int(11)      ← SHOW CREATE 原文
  *       DETERMINISTIC
  *
- *   CREATE FUNCTION `f`(x INT)          ← Navicat：去 DEFINER，RETURNS/特性各占一行
+ *   CREATE FUNCTION `f`(x INT)          ←去 DEFINER，RETURNS/特性各占一行
  *    RETURNS int(11)
  *     DETERMINISTIC
  */
@@ -353,27 +353,26 @@ export function routineCreate(def: string): string {
 
 /**
  * 触发器的转储正文。`SHOW CREATE TRIGGER` 返回的是原始 `CREATE ... TRIGGER` 语句，
- * Navicat 同样原样输出（只去 DEFINER），BEFORE/AFTER、ON 表名、FOR EACH ROW 都由服务端给出。
+ * 输出（只去 DEFINER），BEFORE/AFTER、ON 表名、FOR EACH ROW 都由服务端给出。
  */
 export function triggerCreate(def: string): string {
   return stripDefiner(String(def || '').trim().replace(/;\s*$/, '')).trim()
 }
 
 /**
- * MySQL 视图的转储写法，对齐 Navicat：
+ * MySQL 视图的转储写法：
  *
  *   DROP VIEW IF EXISTS `v_dept`;
  *   CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v_dept` AS select ...
  *
- * 正文直接取 `SHOW CREATE VIEW` 的原文（Navicat 对视图也是原样输出，不重排 DDL、
- * 不改 DEFINER、不补字符集）。唯一的改写是把 `CREATE OR REPLACE` 降成 `CREATE`：
- * 脚本里已经先 DROP 了，重放时不需要 OR REPLACE，而 Navicat 也不会写 OR REPLACE。
+ * 正文直接取 `SHOW CREATE VIEW` 的原文。唯一的改写是把 `CREATE OR REPLACE` 降成 `CREATE`：
+ * 脚本里已经先 DROP 了，重放时不需要 OR REPLACE。
  */
 export function mysqlViewCreate(def: string): string {
   const s = String(def || '').trim().replace(/;\s*$/, '')
   return s
     .replace(/^CREATE\s+(?:OR\s+REPLACE\s+)?(?=(?:ALGORITHM|DEFINER|SQL|VIEW)\b)/i, 'CREATE ')
-    // Navicat 在等号两边加空格：ALGORITHM = UNDEFINED
+    // 等号两边加空格：ALGORITHM = UNDEFINED
     .replace(/\b(ALGORITHM|SQL\s+SECURITY|DEFINER)\s*=\s*/gi, (_m, k: string) => `${k.toUpperCase().replace(/\s+/g, ' ')} = `)
 }
 

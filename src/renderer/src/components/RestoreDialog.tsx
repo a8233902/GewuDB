@@ -8,7 +8,7 @@ import { confirmOk } from './ConfirmDialog'
 type Tab = 'general' | 'objects' | 'advanced' | 'log'
 type ObjKind = 'table' | 'view' | 'function' | 'event'
 
-/** 实测 Navicat 还原向导「对象选择」的四类对象 */
+/** 还原向导「对象选择」的四类对象 */
 const OBJ_TYPES: Array<{ kind: ObjKind; label: string; icon: string; color: string }> = [
   { kind: 'table', label: '表', icon: 'table', color: 'var(--cyan)' },
   { kind: 'view', label: '视图', icon: 'view', color: 'var(--accent)' },
@@ -30,7 +30,7 @@ const fmtTime = (ms?: number) => {
 }
 
 /**
- * 「还原备份」向导 —— 按 Navicat Premium 16 实测结构复刻（TRestoreForm，616×499）：
+ * 「还原备份」向导：
  * 常规 / 对象选择 / 高级 / 信息日志 四页；常规页展示备份文件信息，
  * 运行中标题显示百分比、底部绿色进度条、[Msg] 信息日志，按钮切换为 暂停 / 停止。
  */
@@ -57,7 +57,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
   const [fileRows, setFileRows] = useState<Record<string, number>>({})
   const [expanded, setExpanded] = useState<Record<ObjKind, boolean>>({ table: false, view: false, function: false, event: false })
 
-  // 高级（与 Navicat 实测同名同默认值）
+  // 高级
   const [skipErrors, setSkipErrors] = useState(true)
   const [createTables, setCreateTables] = useState(true)
   const [createTriggers, setCreateTriggers] = useState(true)
@@ -101,7 +101,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
       const rowsMap: Record<string, number> = {}
       if (entries.length) {
         for (const e of entries) {
-          // 还原向导保持 Navicat 的四类分组：集合/触发器归到表，存储过程归到函数
+          // 还原向导保持 四类分组：集合/触发器归到表，存储过程归到函数
           const kind: ObjKind = e.kind === 'collection' || e.kind === 'trigger' ? 'table'
             : e.kind === 'procedure' ? 'function' : e.kind
           if (kind in all) all[kind].push(e.name)
@@ -133,7 +133,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
         if (!alive) return
         const list = Array.isArray(r) ? r : []
         setBackups(list)
-        // 没有预选文件时自动读第一个，省掉「先点一下」的多余动作（与 Navicat 一致）
+        // 没有预选文件时自动读第一个，省掉「先点一下」的多余动作
         if (!filePath && list[0]) { setFilePath(list[0].path); void inspect(list[0].path) }
       })
       .catch(() => { if (alive) setBackups([]) })
@@ -337,7 +337,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
             </div>
 
             <div className="nbd-split">
-              {/* 左：该库已有的备份列表（Navicat 还原时直接在这里挑） */}
+              {/* 左：该库已有的备份列表 */}
               <div className="nbd-split-left">
                 <div className="nbd-split-head">
                   <span>{t('备份列表')}</span>
@@ -395,7 +395,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
                   const checked = all.length > 0 && cur.length === all.length
                   return <div key={ot.kind}>
                     <div className="nbd-trow lv0">
-                      {/* Navicat：该类型没有对象时不显示小三角（实测 视图/函数/事件 (0/0) 无三角） */}
+                      {/* 该类型没有对象时不显示小三角（实测 视图/函数/事件 (0/0) 无三角） */}
                       <span className={`nbd-caret-icon ${all.length ? (expanded[ot.kind] ? 'open' : '') : 'leaf'}`}
                         onClick={() => { if (all.length) setExpanded(e => ({ ...e, [ot.kind]: !e[ot.kind] })) }}></span>
                       <input type="checkbox" checked={checked}
@@ -477,7 +477,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
   )
 }
 
-/** 叶子节点文字：Navicat 显示「表名 (行数 行)」 */
+/** 叶子节点文字：显示「表名 (行数 行)」 */
 function objLabel(name: string, kind: ObjKind, rows?: number): string {
   if (kind !== 'table' || rows === undefined) return name
   return `${name} (${rows.toLocaleString()} 行)`

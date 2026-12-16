@@ -516,7 +516,7 @@ input[type='checkbox']:indeterminate::after {
 input[type='checkbox']:disabled { opacity: .45; cursor: default; }
 
 .app { display: flex; flex-direction: column; height: 100%; }
-/* 亮色标题抬头：参考 Navicat 的浅色窗口标题栏，与下方深色工具栏分层 */
+/* 亮色标题抬头：浅色窗口标题栏，与下方深色工具栏分层 */
 .app-head {
   height: var(--headbar-h); flex-shrink: 0; display: flex; align-items: center; gap: 8px;
   padding: 0 0 0 12px; background: var(--headbar-bg); color: var(--headbar-fg);
@@ -546,11 +546,11 @@ input[type='checkbox']:disabled { opacity: .45; cursor: default; }
 .tb-btn:hover { background: var(--hover); color: var(--fg); box-shadow: inset 0 0 0 1px var(--line-strong); }
 .tb-btn:active { background: var(--sel); }
 .tb-btn.icon { width: 26px; padding: 0; justify-content: center; }
-/* 顶栏按钮的交互反馈（对齐 Navicat：悬停淡底、按下加深、选中常亮 + 悬停再深一档）。
+/* 顶栏按钮的交互反馈（悬停淡底、按下加深、选中常亮 + 悬停再深一档）。
    按下/悬停不要用 --sel-bg：「列表选中样式 = 实心高对比」时它等于强调色，
    按下瞬间按钮会变成一个纯色方块、图标被自己盖掉（置顶按钮最初的样式异常即此）。 */
 .titlebar .tb-btn {
-  /* Navicat 是 Qt 自绘，悬停/按下即时生效、不带缓动；这里压到 90ms，
+  /*  Qt 自绘，悬停/按下即时生效、不带缓动；这里压到 90ms，
      只留一点防闪烁，手感接近原生 */
   transition-duration: 90ms;
 }
@@ -781,7 +781,7 @@ body.col-resizing .sb-resizer::after { background: var(--accent); }
 .tree { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 0 10px; }
 .tree-node { user-select: none; }
 .tree-empty { padding: 22px 14px; text-align: center; font-size: 12px; color: var(--fg-3); }
-/* 库列表读取失败：红字 + 可点击重试（Navicat 不会静悄悄显示空白） */
+/* 库列表读取失败：红字 + 可点击重试 */
 .tree-row.tree-err { color: var(--red); cursor: pointer; overflow: hidden; text-overflow: ellipsis; display: block; line-height: var(--row-h); }
 .tree-row.tree-err:hover { background: color-mix(in srgb, var(--red) 12%, transparent); }
 .tree-row {
@@ -986,7 +986,7 @@ kbd {
 }
 
 .statusbar {
-  /* 与主题面板同一档底色：Navicat 的 #404040 灰在深色主题里比侧栏亮一大截，
+  /* 与主题面板同一档底色： #404040 灰在深色主题里比侧栏亮一大截，
      看着像「贴了块别的皮肤」，这里统一回 --bg-2 + 细边 */
   height: 28px; background: var(--bg-2); border-top: 1px solid var(--line); display: flex; align-items: center;
   gap: 14px; padding: 0 12px; font-size: 12px; color: var(--fg-2); flex-shrink: 0;
@@ -1035,7 +1035,7 @@ kbd {
 .dtable tbody tr.row-new td { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .dtable tbody tr.row-new td.rownum { color: var(--fg-2); font-weight: 700; }
 .dtable tbody tr.row-del td { opacity: .45; text-decoration: line-through; }
-/* 查询结果网格底栏：逐项对齐 Navicat —— 横向通栏（不是浮层小胶囊）、
+/* 查询结果网格底栏：横向通栏（不是浮层小胶囊）、
    高 20px、浅一档灰底（#404040 / 亮色 #eceef1）、左侧 ＋ − ✓ ✕ 四个 24px 宽按钮，
    图标 12px 居中；只读时四个按钮同为暗灰，无边框无圆角。 */
 .grid-editbar {
@@ -1051,7 +1051,7 @@ kbd {
 }
 .grid-editbar button:hover:not(:disabled) { background: var(--grid-foot-hover); color: var(--grid-foot-fg); }
 .grid-editbar button:disabled { color: var(--grid-foot-fg-dim); cursor: default; }
-/* 待应用时 ✓ 只用一点点强调色点出来，形状与 Navicat 一致（不加底色、不加边框） */
+/* 待应用时 ✓ 只用一点点强调色点出来（不加底色、不加边框） */
 .grid-editbar button.ok { color: var(--grid-foot-fg); }
 .grid-editbar button.ok:disabled { color: var(--grid-foot-fg-dim); }
 .grid-editbar button.ok.armed { color: var(--accent); opacity: 1; }
@@ -1091,17 +1091,17 @@ kbd {
 .dtable td:hover { background: var(--grid-hover-bg); }
 /* 选中行：整行填充 + 行号列左侧 3px 色条（DBX 的 --data-grid-cell-selected-bg / --row-number-selected） */
 .dtable tbody tr.selected td { background: var(--grid-sel-bg); color: var(--fg); }
-/* Ctrl 多选行（Navicat）：与单选行同色，行号列同样带色条 */
+/* Ctrl 多选行：与单选行同色，行号列同样带色条 */
 .dtable tbody tr.multisel td { background: var(--grid-sel-bg); color: var(--fg); }
 .dtable tbody tr.multisel td.rownum { background: var(--grid-sel-rownum-bg); box-shadow: inset 3px 0 0 var(--grid-sel-border); }
 :root:not([data-theme='light']) .dtable tbody tr.multisel td { color: #fff; }
 :root[data-theme='light'] .dtable tbody tr.multisel td { color: #0f2542; }
-/* 点击表头选中整列（Navicat）：表头压深，列内单元格淡蓝，和整行选择互不干扰 */
+/* 点击表头选中整列：表头压深，列内单元格淡蓝，和整行选择互不干扰 */
 .dtable th.col-selected { background: color-mix(in srgb, var(--accent) 30%, var(--grid-head-bg)); color: var(--fg); }
 .dtable td.col-selected { background: color-mix(in srgb, var(--accent) 15%, var(--grid-bg)); }
 .dtable td.col-selected:hover { background: color-mix(in srgb, var(--accent) 24%, var(--grid-hover-bg)); }
-/* 表头排序入口：点表头是选列，排序走这个小箭头或右键菜单（对齐 Navicat） */
-/* —— 表头列宽拖拽手柄（Navicat 式）：拖右边界改宽度，双击按内容自适应 —— */
+/* 表头排序入口：点表头是选列，排序走这个小箭头或右键菜单 */
+/* —— 表头列宽拖拽手柄：拖右边界改宽度，双击按内容自适应 —— */
 /* 选择器带上 .dtable th，否则被 `.dtable th { cursor: pointer }` 压住，拖不动 */
 .dtable th .col-resizer {
   position: absolute; top: 0; right: -4px; width: 9px; height: 100%;
@@ -1514,12 +1514,12 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .modal-head .btn.ghost.icon:hover { color: var(--fg); background: var(--hover); }
 .modal-head .btn.ghost.icon:active { background: var(--sel-bg); }
 .modal-body { padding: 16px 18px 18px; overflow-y: auto; flex: 1; }
-/* 底部按钮统一左对齐（对齐 Navicat）：需要靠右的对话框用 .spacer 自己撑开 */
+/* 底部按钮统一左对齐：需要靠右的对话框用 .spacer 自己撑开 */
 .modal-foot { min-height: 52px; padding: 0 16px; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: flex-start; align-items: center; background: var(--panel); position: relative; z-index: 40; flex-shrink: 0; }
 .modal-foot .spacer { flex: 1; }
 .modal-foot .btn { min-width: 76px; justify-content: center; }
 
-/* 连接对话框：类型选择（对齐 DBX 的 左分类 / 右卡片 两栏布局） */
+/* 连接对话框：类型选择 */
 .conn-picker { display: flex; flex-direction: column; gap: 10px; min-height: 172px; }
 .conn-picker-sub { font-size: 12.5px; color: var(--fg-3); }
 .conn-picker-body { display: flex; gap: 16px; min-height: 0; flex: 1; }
@@ -1625,7 +1625,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .progress-bar .fill { height: 100%; background: var(--accent); border-radius: var(--radius-pill); transition: width .2s var(--ease); }
 .code-preview { background: var(--input-bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; font-family: var(--mono); font-size: 11.5px; color: var(--fg-2); max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
 
-/* 右侧「对象信息」：常驻，不可关闭（对齐 Navicat） */
+/* 右侧「对象信息」：常驻，不可关闭 */
 .info-pane {
   width: 322px; min-width: 322px; background: var(--bg-2); border-left: 1px solid var(--line);
   display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden;
@@ -1657,7 +1657,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .info-tabs button:hover { color: var(--fg-2); }
 .info-tabs button.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 500; }
 .info-tabs button:disabled { opacity: .38; cursor: default; }
-/* 字段 / 索引表格（Navicat 对象信息里的网格） */
+/* 字段 / 索引表格 */
 .info-table-wrap { overflow: auto; margin: 0 -12px; padding: 0 0 4px; }
 .info-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .info-table th {
@@ -1796,7 +1796,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .form-view { height: 100%; display: flex; flex-direction: column; }
 .form-view-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .form-view-pos { font-size: 12px; color: var(--fg-2); font-family: var(--mono); }
-/* Navicat 表单视图实测：字段名右对齐贴住值框，值在输入框内，行距紧凑 */
+/* 表单视图实测：字段名右对齐贴住值框，值在输入框内，行距紧凑 */
 .form-view-body { flex: 1; overflow: auto; padding: 6px 14px 14px; display: block; background: var(--bg); }
 .form-field { display: flex; align-items: flex-start; gap: 8px; padding: 2px 0; }
 .form-field:hover { background: var(--hover, rgba(255,255,255,.03)); }
@@ -1810,7 +1810,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .ff-input.mono { resize: vertical; min-height: 46px; }
 .form-view-hint { padding: 8px 12px; border-top: 1px solid var(--line); font-size: 11px; color: var(--fg-3); }
 
-/* —— 表数据工具栏（Navicat：文本▾ / 筛选 / 排序 / 导出） —— */
+/* —— 表数据工具栏（文本▾ / 筛选 / 排序 / 导出） —— */
 .tdata-bar { display: flex; align-items: center; gap: 2px; padding: 3px 8px; min-height: 34px; background: var(--panel); border-bottom: 1px solid var(--line); flex-shrink: 0; overflow-x: auto; }
 .tdata-bar::-webkit-scrollbar { height: 0; }
 .tdata-bar { scrollbar-width: none; }
@@ -1832,7 +1832,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .tb-caret:hover { color: var(--fg); }
 .tb-dd { color: var(--fg-3); font-size: 8px; margin-left: -1px; transition: transform var(--dur) var(--ease); }
 
-/* —— 排序面板（多字段，对齐 Navicat 排序向导：序号 / 字段 / 升降序 / 上移下移 / 移除） —— */
+/* —— 排序面板（多字段，排序向导：序号 / 字段 / 升降序 / 上移下移 / 移除） —— */
 .sort-pop {
   position: fixed; z-index: 200; width: 420px; padding: 8px;
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg);
@@ -1877,7 +1877,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .tb-hint { font-size: 11px; color: var(--fg-3); white-space: nowrap; }
 .tdata-filter { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel-2); border-bottom: 1px solid var(--line); flex-shrink: 0; }
 
-/* —— 筛选面板（Navicat：准则行 / 括号行 + 行尾 ＋ 与 ( )+ + ↑↓ ✓应用） —— */
+/* —— 筛选面板（准则行 / 括号行 + 行尾 ＋ 与 ( )+ + ↑↓ ✓应用） —— */
 .tdata-filterbar {
   position: relative;
   flex-shrink: 0; background: var(--panel-2); border-bottom: 1px solid var(--line);
@@ -1888,7 +1888,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .flt-rows { display: flex; flex-direction: column; gap: 4px; max-height: 40vh; overflow-y: auto; overflow-x: auto; padding-right: 2px; }
 .flt-row {
   display: flex; align-items: center; gap: 8px; min-height: 30px;
-  /* 长值不截断：行宽随内容撑开，超出面板时横向滚动（与 Navicat 一致） */
+  /* 长值不截断：行宽随内容撑开，超出面板时横向滚动 */
   width: max-content; min-width: 100%;
   padding: 0 5px; border-radius: 2px;
   transition: background var(--dur) var(--ease);
@@ -1896,13 +1896,13 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .flt-row:hover { background: color-mix(in srgb, var(--fg) 4%, transparent); }
 .flt-row.on { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .flt-chk { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); flex-shrink: 0; cursor: pointer; }
-/* 括号行：与它的子行差一级缩进；Navicat 里括号是蓝色标记 */
+/* 括号行：与它的子行差一级缩进；括号是蓝色标记 */
 .flt-paren {
   font-family: var(--mono); font-size: 15px; line-height: 1; font-weight: 600;
   color: var(--accent-2); flex-shrink: 0; padding: 0 3px; user-select: none;
 }
-/* 字段 / 运算符 / and-or：对齐 Navicat 的纯文字外观，去掉下拉三角（点击仍是下拉选择）
-   Navicat 的配色语义：字段名用常规前景色，运算符是蓝色，and/or 是灰色 */
+/* 字段 / 运算符 / and-or：纯文字外观，去掉下拉三角（点击仍是下拉选择）
+   配色语义：字段名用常规前景色，运算符是蓝色，and/or 是灰色 */
 .flt-field, .flt-op, .flt-join {
   -webkit-appearance: none; appearance: none;
   height: 28px; padding: 0 5px; border: 1px solid transparent; border-radius: 2px;
@@ -1911,7 +1911,7 @@ body.grid-selecting .dtable td * { cursor: cell; }
   text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
   transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
-/* 列宽：Navicat 的字段 / 运算符是贴着文字排的（宽度由 TableDataView 的 fitW 按当前值内联给出），
+/* 列宽：字段 / 运算符是贴着文字排的（宽度由 TableDataView 的 fitW 按当前值内联给出），
    不做列对齐，所以 id 后面紧跟 =、telephone 后面紧跟 开头是，值框起点自然各不相同 */
 .flt-field { flex: 0 0 auto; }
 /* 字段改成按钮承载（下拉浮层才撑得高、能搜索）：文字左对齐，长名省略号，选中时与 select 聚焦态一致 */
@@ -1924,12 +1924,12 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .flt-field:hover, .flt-op:hover, .flt-join:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); }
 .flt-field:focus, .flt-op:focus, .flt-join:focus { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--bg); }
 .flt-join { width: 46px; color: var(--fg-3); font-size: 13px; padding: 0 3px; }
-/* 值格：Navicat 里它始终是一段纯文字（空值是蓝色 <?> 占位），即使点开建议值也不画输入框边框；
+/* 值格：始终是一段纯文字（空值是蓝色 <?> 占位），即使点开建议值也不画输入框边框；
    所以任何状态都不给边框，hover / 聚焦只用极淡的底色示意可编辑，宽度贴着内容 */
 .flt-val {
   height: 28px; flex: 0 0 auto;
   padding: 0 5px; border: none; border-radius: 2px;
-  /* 值文本与 Navicat 一致用蓝色，占位 <?> 同色 */
+  /* 值文本用蓝色，占位 <?> 同色 */
   background: transparent; color: var(--accent-2); font-size: 14px; font-family: inherit; outline: none;
   text-align: left; box-shadow: none;
   transition: background var(--dur) var(--ease);
@@ -1946,9 +1946,9 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 }
 .flt-mini:hover:not(:disabled) { color: var(--fg); border-color: var(--fg-3); background: var(--hover); }
 .flt-mini:disabled { opacity: .35; cursor: default; }
-/* ( )+ ：插一个括号组（Navicat 行尾的第二个按钮） */
+/* ( )+ ：插一个括号组 */
 .flt-mini.wide { width: 38px; font-size: 11.5px; letter-spacing: -0.2px; font-family: var(--mono); }
-/* 行尾按钮簇：每层最后一行常显，其它行悬停显示（与 Navicat 的呈现一致） */
+/* 行尾按钮簇：每层最后一行常显，其它行悬停显示 */
 .flt-btns { display: none; align-items: center; gap: 4px; margin-left: 2px; flex-shrink: 0; }
 .flt-row.last > .flt-btns, .flt-row:hover > .flt-btns { display: inline-flex; }
 .flt-empty { gap: 8px; min-height: 30px; }
@@ -1992,7 +1992,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 }
 .flt-link:hover { color: var(--fg); background: var(--hover); }
 .flt-link.on { color: var(--accent); }
-/* 面板底边：上下拖拽调整筛选面板高度（Navicat 同位置的分隔线） */
+/* 面板底边：上下拖拽调整筛选面板高度 */
 .flt-resizer {
   position: absolute; left: 0; right: 0; bottom: -3px; height: 6px;
   cursor: ns-resize; z-index: 3; touch-action: none;
@@ -2002,7 +2002,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   background: transparent; transition: background var(--dur) var(--ease);
 }
 .flt-resizer:hover::after, .flt-resizer:active::after { background: color-mix(in srgb, var(--accent) 65%, transparent); }
-/* —— 「建议值」下拉（对齐 Navicat：标题 / 可勾选列表 / 搜索框 / 确定取消） —— */
+/* —— 「建议值」下拉（标题 / 可勾选列表 / 搜索框 / 确定取消） —— */
 .flt-sug {
   position: absolute; z-index: 40;
   display: flex; flex-direction: column;
@@ -2010,7 +2010,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   box-shadow: 0 10px 28px rgba(0, 0, 0, .5);
   padding-top: 0; max-height: 380px;
 }
-/* 面板顶部的「当前值」输入框（Navicat 建议值面板的第一个元素，可直接编辑，如 27, 28, 80） */
+/* 面板顶部的「当前值」输入框（建议值面板的第一个元素，可直接编辑，如 27, 28, 80） */
 .flt-sug-val { flex-shrink: 0; padding: 8px 8px 0; }
 .flt-sug-val input {
   width: 100%; height: 30px; padding: 0 9px;
@@ -2044,7 +2044,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .flt-sug-actions { display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0; padding: 8px; }
 .flt-sug-actions .btn { height: 28px; padding: 0 16px; font-size: 14px; }
 
-/* —— 字段下拉浮层（Navicat 字段选择器：高列表 + 敲字出搜索栏 + 确定/取消） —— */
+/* —— 字段下拉浮层（字段选择器：高列表 + 敲字出搜索栏 + 确定/取消） —— */
 .flt-fpop {
   position: absolute; z-index: 60; display: flex; flex-direction: column; min-height: 0;
   background: var(--panel); border: 1px solid var(--line-strong); border-radius: 3px;
@@ -2063,7 +2063,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .flt-fpop-item.on { background: var(--sel-bg); color: var(--sel-fg); }
 .flt-fpop-item.on .icon svg { stroke: currentColor; }
 .flt-fpop-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 搜索栏：默认不占位，敲字后从底部滑出（Navicat 同款位置） */
+/* 搜索栏：默认不占位，敲字后从底部滑出 */
 .flt-fpop-search {
   display: flex; align-items: center; gap: 6px; flex-shrink: 0;
   height: 30px; margin: 0 7px 5px; padding: 0 7px;
@@ -2079,7 +2079,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .flt-fpop-actions .btn { flex: 1; height: 28px; padding: 0 14px; font-size: 14px; }
 .th-flt { margin-left: 3px; vertical-align: -1px; opacity: .85; color: var(--accent); }
 
-/* —— 单元格查看器（Navicat 网格下方：文本/十六进制/图像/网页） —— */
+/* —— 单元格查看器（网格下方：文本/十六进制/图像/网页） —— */
 .cell-viewer { flex: 0 0 auto; height: 156px; display: flex; flex-direction: column; border-top: 1px solid var(--line); background: var(--panel); }
 .cv-head { display: flex; align-items: center; gap: 8px; padding: 3px 8px; border-bottom: 1px solid var(--line-soft); font-size: 11px; color: var(--fg-3); flex-shrink: 0; }
 .cv-col { font-family: var(--mono); color: var(--fg-2); }
@@ -2093,19 +2093,19 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .cv-img img { max-height: 100%; max-width: 100%; }
 .cv-frame { width: 100%; height: 100%; border: none; background: #fff; }
 
-/* —— 底部视图切换（Navicat：▦ 网格 / ▤ 表单，当前项蓝底） —— */
+/* —— 底部视图切换（▦ 网格 / ▤ 表单，当前项蓝底） —— */
 .view-toggle { display: flex; gap: 2px; margin-left: 8px; padding-left: 8px; border-left: 1px solid var(--line); }
 .vt-btn { width: 26px; height: 26px; display: grid; place-items: center; background: transparent; border: 1px solid transparent; border-radius: 3px; color: var(--fg-3); }
 .vt-btn:hover { color: var(--fg); background: var(--sel); }
 .vt-btn.on { background: var(--accent-fill-strong); border-color: var(--accent-fill-strong); color: #fff; }
 
-/* ===== Navicat 风格备份工作区 / 新建备份对话框 ===== */
+/* ===== 备份工作区 / 新建备份对话框 ===== */
 .field-label { display: block; font-size: 11px; color: var(--fg-3); margin-bottom: 6px; }
 .check-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--fg-2); padding: 7px 0; cursor: pointer; }
 .check-line input { accent-color: var(--accent); }
 
 /* ============================================================
-   新建备份向导 —— 按 Navicat Premium 16 实测复刻
+   新建备份向导
    标签页为 VCL 方块页签（选中页与内容区同色连成一体），
    正文用 fieldset 分组框，底部「保存▾ | 备份 | 关闭」。
    ============================================================ */
@@ -2214,7 +2214,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .nbd-check.sub .nbd-check { padding-left: 0; }
 .nbd-tree.tall { min-height: 250px; max-height: 300px; }
 .nbd-log.tall { min-height: 190px; max-height: 226px; }
-/* 还原前的确认框（Navicat：你确定吗？警告：全部现有的表和数据将被备份替换。） */
+/* 还原前的确认框（你确定吗？警告：全部现有的表和数据将被备份替换。） */
 .nbd-confirm-layer { display: flex; align-items: center; justify-content: center; }
 .nbd-confirm {
   width: 430px; background: var(--panel);
@@ -2246,7 +2246,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .nbd-trow.lv1 { padding-left: 24px; }
 .nbd-trow.lv2 { padding-left: 24px; }
 .nbd-trow.lv3 { height: 18px; padding-left: 46px; font-size: 11.5px; }
-/* lv1 没有展开三角，用等宽占位让图标与 lv2 对齐（Navicat 里两级图标在同一条竖线上） */
+/* lv1 没有展开三角，用等宽占位让图标与 lv2 对齐（里两级图标在同一条竖线上） */
 .nbd-indent { width: 0; }
 .nbd-trow.lv1 .nbd-indent { width: 12px; flex-shrink: 0; }
 /* 与左侧树同规格：5×8 实心三角，点击热区 16×16 */
@@ -2294,7 +2294,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   color: var(--fg-2); white-space: pre; tab-size: 2;
 }
 .nbd-err { margin-top: 6px; font-size: 11.5px; color: var(--red); }
-/* 进度条：Navicat 为 Windows 原生控件——深色轨道 + 绿色填充 + 浅色细边 */
+/* 进度条：为 Windows 原生控件——深色轨道 + 绿色填充 + 浅色细边 */
 .nbd-progress {
   height: 14px; margin-top: 8px; flex-shrink: 0;
   background: var(--bg-3);
@@ -2340,7 +2340,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .backup-panel { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg); }
 .backup-toolbar { display: flex; align-items: center; gap: 4px; padding: 7px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .backup-toolbar .btn.ghost { font-size: 12px; padding: 5px 10px; display: inline-flex; align-items: center; gap: 6px; }
-/* Navicat 备份面板工具栏：扁平 icon+文字，无边框；禁用时整体变灰 */
+/* 备份面板工具栏：扁平 icon+文字，无边框；禁用时整体变灰 */
 .backup-toolbar.bk-nav { gap: 2px; padding: 3px 10px; min-height: 34px; border-bottom: 1px solid var(--line); }
 .bk-tool {
   display: inline-flex; align-items: center; gap: 5px;
@@ -2382,7 +2382,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 }
 /* 两列布局 */
 .backup-table-head.bk2, .backup-row.bk2 { grid-template-columns: minmax(180px, 1fr) 176px; }
-/* Navicat 备份列表四列：名 / 修改日期 / 文件大小 / 注释 */
+/* 备份列表四列：名 / 修改日期 / 文件大小 / 注释 */
 .backup-table-head.bk4, .backup-row.bk4 { grid-template-columns: minmax(180px, 1fr) 186px 92px 200px; }
 /* 列文字一律继承行前景色：未选中 clear/--fg，选中 --sel-fg（solid 主题下为白）。
    旧版把日期/大小/注释写死 --fg-3，选中行的亮蓝底上暗灰字几乎看不清。 */
@@ -2393,7 +2393,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .backup-row .bk-size { text-align: right; }
 .backup-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; min-height: 220px; color: var(--fg-3); font-size: 13px; }
 
-/* 列表 + 右侧信息窗格（Navicat 备份工作区布局） */
+/* 列表 + 右侧信息窗格（备份工作区布局） */
 .backup-split { flex: 1; min-height: 0; display: flex; }
 .backup-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .backup-info { width: 236px; flex-shrink: 0; border-left: 1px solid var(--line); background: var(--bg-2); overflow-y: auto; padding: 12px 14px; font-size: 12px; }
@@ -2515,11 +2515,11 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .eb-msg { font-size: 12px; color: var(--red); font-family: var(--mono); word-break: break-all; white-space: pre-wrap; max-height: 180px; overflow: auto; }
 .eb-actions { display: flex; gap: 8px; margin-top: 14px; justify-content: flex-end; }
 
-/* 表数据窗口：内容区与 Navicat 一致使用 #282828，避免数据少时下方出现大片死黑 */
+/* 表数据窗口：内容区使用 #282828，避免数据少时下方出现大片死黑 */
 .query-body.tdata { background: var(--bg); }
 .query-body.tdata .grid-wrap { background: var(--bg); }
 
-/* —— Navicat 式「对象」窗格（点分类后在主区显示对象列表） —— */
+/*「对象」窗格（点分类后在主区显示对象列表） —— */
 .objlist { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg); }
 .objlist-bar { display: flex; align-items: center; gap: 2px; padding: 3px 8px; background: var(--panel); border-bottom: 1px solid var(--line); flex-shrink: 0; overflow-x: auto; }
 .objlist-bar::-webkit-scrollbar { height: 0; }
@@ -2533,7 +2533,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .objlist-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
 .objlist-search input { border: none; outline: none; background: transparent; color: var(--fg); font-size: 12px; width: 140px; font-family: inherit; }
 .objlist-head { display: flex; align-items: center; padding: 0 14px 0 10px; height: 30px; background: var(--panel-2); border-bottom: 1px solid var(--line); font-size: 11px; font-weight: 600; color: var(--fg-3); flex-shrink: 0; letter-spacing: .2px; }
-/* 对齐 DBX 的对象列表：列之间没有分割线（不用竖线/虚线），靠留白分列 */
+/* 对象列表：列之间没有分割线（不用竖线/虚线），靠留白分列 */
 .objlist-body { flex: 1; min-height: 0; overflow: auto; }
 .objlist-row { display: flex; align-items: center; height: 28px; padding: 0 14px 0 10px; font-size: 12px; color: var(--fg-2); cursor: default; transition: background var(--dur) var(--ease); }
 .objlist-row:hover { background: var(--hover); }
@@ -2549,11 +2549,11 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .objlist-loading { display: flex; align-items: center; justify-content: center; gap: 9px; padding: 34px 26px; }
 .objlist-foot { display: flex; align-items: center; gap: 10px; padding: 4px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: 11px; color: var(--fg-3); flex-shrink: 0; }
 
-/* Navicat 空表占位行：灰 (N/A)，点一下即新增记录 */
+/* 空表占位行：灰 (N/A)，点一下即新增记录 */
 .dtable tr.grid-null-row td.na { color: var(--fg-3); font-style: italic; }
 .dtable tr.grid-null-row:hover td { background: var(--sel); }
 
-/* 信息窗格顶部对象块（Navicat：大图标 + 名称 + 类型） */
+/* 信息窗格顶部对象块（大图标 + 名称 + 类型） */
 .info-obj { display: flex; align-items: center; gap: 10px; padding: 12px 0 10px; }
 .io-icon {
   width: 36px; height: 36px; border-radius: var(--radius); display: flex; align-items: center; justify-content: center;
@@ -2575,13 +2575,13 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 }
 
 
-/* 空「对象」窗格（Navicat 启动时的样子：动作按钮全灰、中间留白） */
+/* 空「对象」窗格（ 启动时的样子：动作按钮全灰、中间留白） */
 .objlist-blank { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
 .ob-blank-title { font-size: 13px; font-weight: 700; color: var(--fg-2); }
 .ob-blank-hint { font-size: 12px; color: var(--fg-3); max-width: 360px; line-height: 1.7; }
 
 /* ============================================================
-   启动首页（对齐 DBX 的 WelcomeScreen 工作台模式）
+   启动首页
    —— 没有打开任何标签时占据主区域；统计卡 + 快速开始 + 常用操作 + 历史查询。
    ============================================================ */
 .welcome { flex: 1; min-width: 0; overflow: auto; background: var(--bg); }
@@ -2747,7 +2747,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .picker-empty { padding: 28px; text-align: center; color: var(--fg-3); font-size: 12px; }
 
 /* ============================================================
-   查询窗口：可拖拽分隔条 / 精简工具栏 / Navicat 式报错
+   查询窗口：可拖拽分隔条 / 精简工具栏
    ============================================================ */
 /* 查询窗口高度由内联 flex-basis 控制（拖分隔条），结果窗口吃掉剩余高度 */
 .query-body > .editor-wrap { flex: 0 0 50%; min-height: 90px; }
@@ -2781,7 +2781,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   border-radius: var(--radius-pill); padding: 0 7px; line-height: 16px;
 }
 
-/* 报错面板：错误码 + 原始消息 + 提示，样式接近 Navicat 的报错框 */
+/* 报错面板：错误码 + 原始消息 + 提示，报错框 */
 .qerr { margin: 12px; border: 1px solid color-mix(in srgb, var(--red) 45%, transparent); border-radius: var(--radius-sm); overflow: hidden; background: color-mix(in srgb, var(--red) 7%, var(--panel)); }
 .qerr-head { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-bottom: 1px solid color-mix(in srgb, var(--red) 30%, transparent); font-size: 12px; color: var(--fg); }
 .qerr-code { font-family: var(--mono); font-size: 11px; color: var(--red); border: 1px solid color-mix(in srgb, var(--red) 45%, transparent); border-radius: var(--radius-pill); padding: 0 7px; line-height: 15px; }
@@ -2893,10 +2893,10 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .editor-wrap .cm-theme { height: 100%; }
 .editor-wrap .cm-editor { height: 100%; }
 .editor-wrap .cm-editor.cm-focused { outline: none; }
-/* 行号列：Navicat 观感是「一条窄灰条 + 无分隔线」，宽度随位数自然增长 */
+/* 行号列：观感是「一条窄灰条 + 无分隔线」，宽度随位数自然增长 */
 .editor-wrap .cm-gutters { user-select: none; }
 .editor-wrap .cm-lineNumbers { min-width: 0; }
-/* 上面 1264 行有一条全局 .cm-activeLine 底色，会盖掉查询编辑器的设置（Navicat 不高亮当前行） */
+/* 上面 1264 行有一条全局 .cm-activeLine 底色，会盖掉查询编辑器的设置 */
 .editor-wrap .cm-activeLine { background: var(--sql-active-line) !important; }
 /* 当前语句高亮带：整段铺底色 + 左侧 2px 蓝条 */
 .cm-stmt-line {
@@ -3096,7 +3096,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 :root[data-theme='light'] .cm-completionIcon-class { color: #4a9ed8; }
 
 /* —— 结果区工具条 —— */
-/* 结果页签：照抄 Navicat —— 直角方块页签，相邻共用边框，激活页签与网格连成一片 */
+/* 结果页签：—— 直角方块页签，相邻共用边框，激活页签与网格连成一片 */
 .result-bar {
   display: flex; align-items: flex-end; gap: 6px; height: 27px; padding: 0 8px;
   border-bottom: 1px solid var(--line); background: var(--bg-2); flex-shrink: 0;
@@ -3128,7 +3128,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .rb-tab.active:hover { background: var(--bg); }
 .rb-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--red); margin-left: 2px; }
 
-/* 翻页控件（查询底部状态栏 / 结果页签栏共用，照抄 Navicat 的小方块按钮） */
+/* 翻页控件（查询底部状态栏 / 结果页签栏共用，小方块按钮） */
 .rf-nav { display: inline-flex; align-items: center; }
 .rf-btn {
   /* 24×24：状态栏高 26px，再大就顶边 */
@@ -3140,7 +3140,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .rf-page { min-width: 34px; text-align: center; color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .rf-pending { padding: 0 6px; color: var(--amber, #e5c07b); font-size: 11px; }
 
-/* 查询状态栏：整条照抄 Navicat —— 左「执行的 SQL」，右「运行时间 / 第 N 条记录 / 分页 / 导航」 */
+/* 查询状态栏： —— 左「执行的 SQL」，右「运行时间 / 第 N 条记录 / 分页 / 导航」 */
 .statusbar.sb-query { height: 26px; gap: 10px; padding: 0 10px; font-size: 12px; }
 .statusbar.sb-query .sb-sql {
   flex: 0 1 auto; min-width: 0; max-width: 46%;
@@ -3158,7 +3158,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   border: 1px solid var(--grid-foot-line); border-radius: 2px; outline: none;
 }
 
-/* 信息页：Navicat 那种纯文本日志（时间 + SQL + 结果），不再用三列表格 */
+/* 信息页：纯文本日志（时间 + SQL + 结果），不再用三列表格 */
 .result-log { flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
 .rl-lines { padding: 4px 0 14px; }
 .rl-line {
@@ -3192,7 +3192,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .res-summary td { color: var(--fg-2); padding: 5px 26px 5px 0; vertical-align: top; }
 .res-summary td.mono { font-family: var(--sql-font); color: var(--fg); word-break: break-all; }
 
-/* 摘要页：Navicat 是一张「查询 / 信息 / 查询时间」的表，SQL 单元格自动换行 */
+/* 摘要页：一张「查询 / 信息 / 查询时间」的表，SQL 单元格自动换行 */
 .res-summary-grid-wrap { flex: 1; min-height: 0; overflow: auto; }
 .res-summary-grid { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
 .res-summary-grid th {
@@ -3236,7 +3236,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .res-empty .re-title { font-size: 12.5px; color: var(--fg-2); }
 .res-empty .re-sub { font-size: 11.5px; color: var(--fg-3); }
 
-/* —— 多语句执行清单：查询 / 信息 / 查询时间（照抄 Navicat 的三列表） —— */
+/* —— 多语句执行清单：查询 / 信息 / 查询时间 —— */
 /* 信息表：滚动区 + 固定底栏，拆成两段避免底栏覆盖数据行 */
 .stmt-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--grid-bg); }
 .stmt-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--grid-bg); }
@@ -3254,7 +3254,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 /* 被「停止」打断 / 未执行的语句：灰色，别和真正的报错混在一起 */
 .dtable.stmt-grid tbody tr.stmt-muted td { color: var(--fg-3); font-style: italic; }
 .dtable.stmt-grid tbody tr.stmt-muted.selected td { color: inherit; font-style: italic; }
-/* 正在执行的那一条（Navicat 的「信息」页同样会把当前语句顶在最后一行）。
+/* 正在执行的那一条。
    不用斜体：斜体 + 小字号在暗色底上看着像被压扁，反而不像「正在跑」 */
 .dtable.stmt-grid tbody tr.stmt-running td { color: var(--fg-2); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 /* 转圈放在内层 flex 里：直接把 td 改成 flex 会破坏表格单元格的高度与对齐 */
@@ -3289,14 +3289,14 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   border-radius: 4px; padding: 1px 6px; line-height: 15px;
 }
 
-/* 查询结果暂存编辑：与 Navicat 的「已改未提交」态一致 —— 整格洋红（略暗于编辑中）+ 白字，
+/* 查询结果暂存编辑： —— 整格洋红（略暗于编辑中）+ 白字，
    点左下角 ✓ 应用、✕ 取消前一直保持高亮 */
 .dtable td.dirty { background: #c5349c; color: #fff; }
 .dtable tr.selected td.dirty { background: #c5349c; color: #fff; }
 .dtable td.dirty.null { color: #ffd7f1; }
 .grid-status .btn.icon:disabled { opacity: .35; }
 
-/* Navicat「选项 → 编辑器」设置行 */
+/* 「选项 → 编辑器」设置行 */
 .opt-num {
   width: 58px; height: 24px; margin: 0 6px; padding: 0 6px;
   background: var(--input-bg); color: var(--fg); border: 1px solid var(--line);
@@ -3327,7 +3327,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .editor-wrap .cm-gutters { background: var(--sql-gutter-bg) !important; color: var(--sql-gutter-fg) !important; }
 .editor-wrap .cm-activeLineGutter { color: var(--sql-gutter-fg-active) !important; }
 
-/* ——— 「保存为」对话框（对齐 Navicat：查询名 / 保存位置 / 连接 / 模式） ——— */
+/* ——— 「保存为」对话框（查询名 / 保存位置 / 连接 / 模式） ——— */
 .modal.saveq-modal { width: 380px; }
 .saveq-body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 9px; }
 .saveq-row { display: flex; align-items: center; gap: 8px; min-height: 26px; }
@@ -3338,11 +3338,11 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .saveq-foot { justify-content: flex-start; gap: 8px; padding-left: 16px; }
 .saveq-foot .btn { min-width: 68px; }
 
-/* 查询工具栏的「保存」：与 Navicat 一样放在最左侧第一个 */
+/* 查询工具栏的「保存」 */
 .q-act.q-save { gap: 5px; }
 .q-act.q-save.dirty { color: var(--fg); }
 
-/* ===================== 历史日志面板（对齐 DBX 的版式） ===================== */
+/* ===================== 历史日志面板 ===================== */
 .hist-page { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
 
 .hist-head {
@@ -3447,7 +3447,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .modal.cfm-modal { width: 430px; max-width: calc(100vw - 48px); }
 .cfm-head-title { font-size: 13.5px; font-weight: 600; color: var(--fg); }
 .cfm-body { display: flex; align-items: flex-start; gap: 13px; padding: 20px 20px 18px 18px; }
-/* 问号图标用 Navicat 的固定蓝（主题的 --accent 偏灰蓝，做图标不够醒目） */
+/* 问号图标固定蓝（主题的 --accent 偏灰蓝，做图标不够醒目） */
 .cfm-icon {
   flex: 0 0 28px; width: 28px; height: 28px; margin-top: 1px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;

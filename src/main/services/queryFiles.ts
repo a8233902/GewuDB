@@ -9,7 +9,7 @@ import { configDir, queriesDir } from './paths'
 import { log } from './log'
 
 /**
- * 已保存的查询 —— 与 Navicat 同构：**一条查询就是一个真实的 .sql 文件**，
+ * 已保存的查询：**一条查询就是一个真实的 .sql 文件**，
  * 树上看到的就是磁盘上的目录结构，右键「打开所在的文件夹」能直接定位到文件。
  *
  *   <数据根>/queries/<连接名>/<库名>/<查询名>.sql
@@ -206,7 +206,7 @@ export function getQuery(id: string): SavedQuery | null {
 
 /**
  * 保存查询：带 id 表示覆盖（id 指向的文件不存在时退回「新建」），不带 id 为另存为。
- * Navicat 允许同库同名（不同文件靠文件名区分），这里名称撞车时自动加「 (2)」。
+ * 允许同库同名（不同文件靠文件名区分），这里名称撞车时自动加「 (2)」。
  */
 export function saveQuery(input: { id?: string; name: string; connId: string; database: string; sql: string; group?: string }): SavedQuery {
   ensureMigrated()
@@ -247,7 +247,7 @@ export function renameQuery(id: string, name: string): SavedQuery {
   return record(target)
 }
 
-/** Navicat 的「复制」：同目录下生成「原名 - 副本」 */
+/**「复制」：同目录下生成「原名 - 副本」 */
 export function duplicateQuery(id: string): SavedQuery {
   ensureMigrated()
   const cur = absOf(id)
@@ -274,7 +274,7 @@ export function removeQueriesOfConn(connId: string): void {
 }
 
 /**
- * 连接改名后把查询目录一起改名（Navicat 同样按连接名建目录）。
+ * 连接改名后把查询目录一起改名（按连接名建目录）。
  * 必须在 connections.json 已经写入新名字之后调用，connDirName 才拿得到新目录名。
  */
 export function onConnectionRenamed(connId: string, oldName: string): void {
@@ -334,7 +334,7 @@ export function renameQueryGroup(connId: string, database: string, from: string,
 
 /**
  * 删除组。withQueries=true 时组内查询一并删除（返回被删查询的 id，渲染层据此关标签页）；
- * 否则把组内查询提到库根目录，与 Navicat「删除组但保留查询」一致。
+ * 否则把组内查询提到库根目录，「删除组但保留查询」一致。
  */
 export function removeQueryGroup(connId: string, database: string, name: string, withQueries = false): string[] {
   ensureMigrated()

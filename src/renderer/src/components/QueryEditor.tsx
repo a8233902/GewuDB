@@ -324,12 +324,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 本次执行是否被用户停止：结果区显示持久「已取消」标记，不随 toast 4 秒消失 */
   const [cancelled, setCancelled] = useState(false)
   const [running, setRunning] = useState(false)
-  /** 多语句执行时每个结果集各占一个页签（Navicat：结果 1 / 结果 2 …） */
+  /** 多语句执行时每个结果集各占一个页签 */
   const [resultSets, setResultSets] = useState<ResultSet[]>([])
-  /** 多语句执行时每条语句的执行情况（Navicat 的「查询 / 信息 / 查询时间」表） */
+  /** 多语句执行时每条语句的执行情况 */
   const [batches, setBatches] = useState<NonNullable<QueryResult['batches']>>([])
   /**
-   * 执行过程实时清单（Navicat 的「信息」页边跑边追加）。
+   * 执行过程实时清单。
    * 与最终结果 batches 分开存：执行中是主进程一条条推过来的，执行完再被最终结果整体覆盖，
    * 这样即使某条推送晚于返回也不会重复。
    */
@@ -358,7 +358,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 停止中：按钮置灰，等主进程把已取回的行交回来 */
   const [stopping, setStopping] = useState(false)
   /**
-   * 结果分页（照抄 Navicat）：每页行数，0 = 全部；默认 1000 行/页。
+   * 结果分页：每页行数，0 = 全部；默认 1000 行/页。
    * 行号跨页连续（1、1001、2001…），翻页只是切显示，不重跑 SQL。
    */
   const [pageSize, setPageSize] = useState(() => {
@@ -368,7 +368,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const [page, setPage] = useState(1)
   /** 暂存修改条数（DataGrid 上报，底栏据此显示「应用 / 取消」） */
   const [pendingCount, setPendingCount] = useState(0)
-  /** 单元格仍在编辑态且改过原文：Navicat 的小勾此时也可直接点，不能等失焦 */
+  /** 单元格仍在编辑态且改过原文：小勾此时也可直接点，不能等失焦 */
   const [editDirty, setEditDirty] = useState(false)
   const runIdRef = useRef('')
   const startedAtRef = useRef(0)
@@ -380,9 +380,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const zoomTipTimer = useRef<number | null>(null)
   /** 结果集可编辑上下文：仅单表查询且能定位主键时给出 */
   const [editCtx, setEditCtx] = useState<{ connId: string; database: string; table: string } | null>(null)
-  /** 只读原因（对齐 Navicat：只有「能定位到一张有主键的表」的结果才可编辑，其余一律只读） */
+  /** 只读原因（只有「能定位到一张有主键的表」的结果才可编辑，其余一律只读） */
   const [editWhy, setEditWhy] = useState('')
-  /** 暂存修改对应的 UPDATE 语句，照 Navicat 显示在状态栏左侧 */
+  /** 暂存修改对应的 UPDATE 语句，显示在状态栏左侧 */
   const [pendingSql, setPendingSql] = useState('')
   /**
    * 出错的那条语句原文（保留反引号、大小写与换行）。
@@ -401,7 +401,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const settings = useStore(s => s.settings)
   const { t, m } = useI18n()
   /**
-   * Ctrl + 滚轮缩放字号（Navicat 交互）：先改 CSS 变量立即生效，
+   * Ctrl + 滚轮缩放字号：先改 CSS 变量立即生效，
    * 400ms 后写回设置（避免滚轮狂转时反复落盘）；右下角给一个字号提示。
    */
   const onZoom = useCallback((size: number) => {
@@ -417,11 +417,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     }, 400)
   }, [])
   const conn = connections.find(c => c.id === connId)
-  // 未保存修改标记（Navicat）：已保存的查询比对上次保存的正文，新查询只要有内容就算改动
+  // 未保存修改标记：已保存的查询比对上次保存的正文，新查询只要有内容就算改动
   const tabQueryId = useStore(s => s.tabs.find(x => x.id === tabId)?.queryId)
   const tabSavedSql = useStore(s => s.tabs.find(x => x.id === tabId)?.savedSql)
   const queryDirty = tabQueryId ? sqlText !== (tabSavedSql ?? '') : !!sqlText.trim()
-  /** 编辑器是否有非空选区：决定执行按钮显示「执行」还是「执行已选择的」（Navicat） */
+  /** 编辑器是否有非空选区：决定执行按钮显示「执行」还是「执行已选择的」 */
   const [hasSelection, setHasSelection] = useState(false)
   const viewRef = useRef<EditorView | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -439,7 +439,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   useEffect(() => { const tab = useStore.getState().tabs.find(x => x.id === tabId); if (tab?.sql) setSqlText(tab.sql) }, [tabId])
 
   /**
-   * 新开 / 恢复的查询标签要直接把键盘焦点放进编辑器（Navicat 同款）。
+   * 新开 / 恢复的查询标签要直接把键盘焦点放进编辑器。
    * 否则从历史详情点「恢复到编辑器」后焦点还留在原按钮上，新标签看着打开了，
    * 但敲字没有落点，容易被当成恢复失败。
    */
@@ -527,7 +527,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }, [connId, tabId])
 
   /**
-   * 连接被换掉（工具栏下拉 / 外部改 tab）时，Navicat 会把结果区清空 ——
+   * 连接被换掉（工具栏下拉 / 外部改 tab）时，把结果区清空 ——
    * 否则底栏还挂着上一个连接的 SQL、行数与翻页，看着像串了库。
    */
   const prevConnRef = useRef(connId)
@@ -560,7 +560,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (Array.isArray(list) && list.length) {
         st.setTree(`${connId}::`, list.map((name: string) => ({ kind: 'database', name, container: '' })))
       }
-      // Navicat 的查询窗口默认不选库：SQL 里直接写 "库名".表 或 库名.表 即可。
+      // 查询窗口默认不选库：SQL 里直接写 "库名".表 或 库名.表 即可。
       // 这里只登记库列表供补全使用，绝不替用户自动选库。
     }).catch((e: any) => {
       // 连接没建起来（密码解不开 / 网络不通）时库列表必然为空：把原因留在下拉里，别让用户对着空白框猜
@@ -574,10 +574,10 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     return () => { cancelled = true }
   }, [connId, tabId, updateTab])
 
-  /** 切换连接：跟 Navicat 一样不自动选库；SQLite 沿用连接里的文件路径 */
+  /** 切换连接：不自动选库；SQLite 沿用连接里的文件路径 */
   const switchConn = async (nextId: string) => {
     if (!nextId || nextId === connId) return
-    // 上一个连接还在跑：先停掉，否则「正在执行…」会挂在新连接上（Navicat 切连接即丢弃当前结果）
+    // 上一个连接还在跑：先停掉，否则「正在执行…」会挂在新连接上
     if (running) {
       stoppingRef.current = false
       await window.api.query.cancel(connId, runIdRef.current || undefined, tabId)
@@ -588,7 +588,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (!st.connectedIds.includes(nextId)) st.setConnectedIds([...st.connectedIds, nextId])
     const target = connections.find(c => c.id === nextId)
     const db = target?.type === 'sqlite' ? (target?.database || '') : ''
-    // 标题跟着连接变（Navicat 是「查询 @ 连接名」），否则切了连接标签还写着旧名字
+    // 标题跟着连接变，否则切了连接标签还写着旧名字
     updateTab(tabId, {
       connId: nextId,
       database: db,
@@ -721,7 +721,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }, [connId])
 
   /**
-   * 未指定默认库时（Navicat 的默认状态），`FROM tb_dept d WHERE d.` 里的表不知道属于哪个库。
+   * 未指定默认库时，`FROM tb_dept d WHERE d.` 里的表不知道属于哪个库。
    * 先查全库索引（内存），再退回系统表单查。都拿不到就返回 ''（本次不弹字段），
    * 且**不缓存空值**：元数据可能只是还没就绪，缓存了之后怎么敲都不再提示。
    */
@@ -781,7 +781,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       } else if (type === 'class' || type === 'property') {
         // 表名 / 字段名（order、带连字符的视图名）同样补反引号
         apply = needsQuote(label) ? `\`${label}\`` : undefined
-        // 选表时顺手带出别名（Navicat / DBX 行为）：FROM order_pe_service → ... ops
+        // 选表时顺手带出别名：FROM order_pe_service → ... ops
         if (type === 'class' && alias) apply = `${apply ?? label} ${alias}`
       }
       return {
@@ -802,7 +802,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         else if (l.includes(q)) mid.push(o)
         else if ((o.detail || '').toLowerCase().includes(q)) byDetail.push(o)
       }
-      // 一个都没命中就干脆不弹窗（Navicat 也是如此），避免把刚敲的内容替换成列表里第一张表。
+      // 一个都没命中就干脆不弹窗，避免把刚敲的内容替换成列表里第一张表。
       // 每组内部再按 boost 排序：SELECT 列表里字段（3）要排在表名（0）之前，
       // 否则跨库表名会把「敲 o 想补 order_id」的候选全挤掉。
       const byBoost = (a: Opt, b: Opt) => (b.boost || 0) - (a.boost || 0)
@@ -834,7 +834,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     const withMatch = (opts: Opt[], typed: string, from: number): CompletionResult | null => {
       const list = rank(opts, typed)
       // 候选被输入内容过滤光时**不要弹窗**：以前返回空 options，CodeMirror 会渲染一个
-      // 空的小白框（截图里那个 40px 的空块），既没信息又挡住视线。Navicat 此时什么都不弹。
+      // 空的小白框（截图里那个 40px 的空块），既没信息又挡住视线。
       if (!list.length) return null
       return { from, options: list, filter: false, getMatch: c => matchRanges(c.label, typed) }
     }
@@ -869,7 +869,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         ? (name: string) => generateTableAlias(name, usedAliasNames(aliasesIn(stmtOf(ctx))))
         : undefined
       if (dbList.includes(q) || useStore.getState().tree[`${connId}::${q}`]) {
-        // 库名. → 该库的表（Navicat 截图里的 "healthy-shop". 就是这条路径）
+        // 库名. → 该库的表
         const cachedObjs = useStore.getState().tree[`${connId}::${q}`]
         if (!cachedObjs?.length) {
           // 先用全库索引过滤，省掉一次对象列表往返
@@ -885,7 +885,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         }
         const objs = cachedObjs?.length ? cachedObjs : await ensureDbObjects(q)
         if (ctx.aborted) return null
-        // Navicat 的补全弹窗右两列分别显示「库.表」与中文注释
+        // 补全弹窗右两列分别显示「库.表」与中文注释
         return withMatch(tableOpts(objs, q, aliasFor), typed, from)
       }
       // 表名. / 别名. → 字段（未指定默认库时先跨库定位这张表在哪个库）
@@ -909,7 +909,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       const before = ctx.state.sliceDoc(winStart, ctx.pos)
       if (inStringOrComment(before)) return null // 注释 / 字符串里不补全（用光标前窗口，支持跨行）
       // 词边界要包含连字符，否则输入 healthy-sh 时只把 sh 当待替换词，
-      // 选库名后会拼成 healthy-sheet1（把库名拆坏，Navicat 不会这样）
+      // 选库名后会拼成 healthy-sheet1
       const seg = /[\w$`"\[\]-]*$/.exec(before)?.[0] || ''
       const typed = unquoteIdent(seg)
       const from = ctx.pos - seg.length
@@ -1021,7 +1021,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }, [connId, database, dbs, ensureDbObjects, ensureTableMeta, resolveTableDb, getDbs, getTableIndex])
 
   /**
-   * 表名悬停 → 表结构浮层（对齐 DBX / Navicat）。
+   * 表名悬停 → 表结构浮层。
    * 支持 FROM/JOIN 后的表名、`库.表`、以及语句里定义过的别名；
    * 别名.字段 这种限定列不会当成表名弹整张表。DDL 优先用元数据里的 SHOW CREATE TABLE 原文。
    */
@@ -1098,12 +1098,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     return [sql({ dialect: PostgreSQL })] // MongoDB 使用类 JS 语法，高亮够用
   }, [conn])
 
-  // Navicat「选项 → 编辑器」：大文件超过阈值时自动关语法高亮，避免卡顿
+  // 「选项 → 编辑器」：大文件超过阈值时自动关语法高亮，避免卡顿
   const syntaxOff = settings.editorSyntaxHighlight === false
     || sqlText.length > (settings.editorSyntaxMaxMB ?? 10) * 1024 * 1024
   const extensions = useMemo(() => [
     ...dialect,
-    // 选区变化 → 执行按钮在「执行 / 执行已选择的」间切换（Navicat 行为）
+    // 选区变化 → 执行按钮在「执行 / 执行已选择的」间切换
     EditorView.updateListener.of(u => {
       if (u.selectionSet || u.docChanged) setHasSelection(!u.state.selection.main.empty)
     }),
@@ -1124,9 +1124,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 必须排在 Mod-Enter 之前：忽略选区、强制跑整个面板（文档里的 Ctrl+Shift+Enter）
       { key: 'Mod-Shift-Enter', run: () => { runRef.current('all'); return true } },
       { key: 'Mod-Enter', run: () => { runRef.current('auto'); return true } },
-      // Navicat 的「运行」也是 Ctrl+R（实测句柄：Ctrl+R 才会执行，F5 只刷新）
+      // 「运行」也是 Ctrl+R（实测句柄：Ctrl+R 才会执行，F5 只刷新）
       { key: 'Mod-r', run: () => { runRef.current('auto'); return true } },
-      // Navicat 的编辑器快捷键：Ctrl+/ 注释、Ctrl+Shift+U/L 大小写
+      // 编辑器快捷键：Ctrl+/ 注释、Ctrl+Shift+U/L 大小写
       { key: 'Mod-/', run: toggleComment },
       { key: 'Mod-Shift-u', run: caseSel(true) },
       { key: 'Mod-Shift-l', run: caseSel(false) }
@@ -1139,7 +1139,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   ], [dialect, completion, tableHover, settings.autoComplete, settings.theme, settings.editorWordWrap, syntaxOff, onZoom])
 
   /**
-   * 取出要执行的部分（对齐 Navicat 的「运行」）：
+   * 取出要执行的部分：
    * - 有选中文本 → 只执行选区
    * - 没有选中 → 执行当前面板里的**全部** SQL（不做「光标所在语句」的裁剪）
    *
@@ -1212,11 +1212,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   useEffect(() => { window.dispatchEvent(new CustomEvent('gewudb:result-view', { detail: { view: 'grid' } })) }, [])
 
   /**
-   * 结果集是否可就地编辑：照 Navicat 的判定——
+   * 结果集是否可就地编辑
    * ① 单表 SELECT（无 JOIN / UNION / 子查询 / 聚合 / GROUP BY / DISTINCT / 表达式）
    * ② 必须知道库上下文（库下拉 + SQL 里能定位到表）
    * ③ 这张表得有主键，且主键列要在结果集里（否则定位不到行）
-   * 任一条不满足就是只读，状态栏只显示「只读」（Navicat 在可编辑时不显示「可编辑」）
+   * 任一条不满足就是只读，状态栏只显示「只读」
    */
   const resolveEditable = async (text: string, cols: string[] = []) => {
     const target = parseSingleTable(text)
@@ -1244,14 +1244,14 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }
 
   const run = async (mode: 'auto' | 'all' = 'auto', override?: string) => {
-    // 执行时收起补全弹窗（Navicat 里一按运行候选框就消失，不会挂在结果上）
+    // 执行时收起补全弹窗
     if (viewRef.current) closeCompletion(viewRef.current)
     const picked = mode === 'all'
       ? { text: override ?? (viewRef.current ? viewRef.current.state.doc.toString() : sqlText), scope: 'all' as const, from: 0 }
       : pickSql()
     const text = picked.text.trim()
     // 空内容 / 只有注释：在本地就拦下来，别把 1065「Query was empty」这种驱动错误甩给用户。
-    // 注意用「提示」而不是红条：Navicat 执行纯注释脚本不报错，也不清掉上一次的结果
+    // 注意用「提示」而不是红条： 执行纯注释脚本不报错，也不清掉上一次的结果
     if (!text || !text.replace(/--[^\n]*/g, '').replace(/#[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').trim()) {
       // 三种来源分开说：选区内为空 / 整个面板为空 / 只剩注释。
       // 结果区只要还有上一次的结果，.re-title 就不渲染 → 这条提示会被结果挡住看不见，
@@ -1277,7 +1277,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       useStore.getState().setStatusInfo({ sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg, durationMs: undefined, rowCount: undefined })
       return
     }
-    // 没选默认库时，只有「确实引用了未限定表名」才拦下来给可操作提示（DBX/Navicat 的行为）。
+    // 没选默认库时，只有「确实引用了未限定表名」才拦下来给可操作提示。
     // 旧实现只用一条 from/join/update/into + 两段名的正则判断「SQL 已带库名」，于是
     //   DROP TABLE IF EXISTS db.schema.table   ← 三段式 + DDL 动词 + IF EXISTS 修饰
     // 被误判成未限定名，在 (no database) 状态下拦下来，直接阻断正常操作。
@@ -1304,7 +1304,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       return
     }
     const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-    // 第一次从「无结果」变成「有结果」：把结果区拉大一点（Navicat 执行后结果区占大头）；
+    // 第一次从「无结果」变成「有结果」：把结果区拉大一点；
     // 用户自己拖过分隔条时（本地有记录）不覆盖
     if (!hasPanelRef.current && !localStorage.getItem('gewudb.queryEditorPct')) setEditorPct(40)
     runIdRef.current = runId
@@ -1318,7 +1318,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     try {
       // 主进程按列式传输结果（shared/resultWire.ts），这里还原成带惰性 rows 的 QueryResult
       const r = adoptResult<QueryResult>(await window.api.query.run(connId, sqlToSend, database || undefined, runId, tabId))
-      // 期间切了连接 / 又执行了一次：这次的结果已经过时，直接丢掉（Navicat 也不会把旧结果留到新连接）
+      // 期间切了连接 / 又执行了一次：这次的结果已经过时，直接丢掉
       if (runIdRef.current !== runId) return
       // 主进程的 info 是中英双语编码串，显示前必须解码
       const info = r.stopped
@@ -1341,7 +1341,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         : (r.columns.length ? [{ sql: text, result: r }] : [])
       setResultSets(sets)
       setBatches(r.batches || [])
-      // 只有语句清单、没有结果集时默认停在「信息」页签（Navicat 同款）；
+      // 只有语句清单、没有结果集时默认停在「信息」页签；
       // 被「停止」的脚本停在信息页签，让用户先看到哪几条没跑
       setActiveRs(r.stopped || !sets.length ? -1 : 0)
       const nextResult = sets[0]?.result || null
@@ -1383,7 +1383,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   runRef.current = run
 
   /**
-   * 在编辑器里选中对应的那条语句（信息表双击行触发，Navicat 同款）。
+   * 在编辑器里选中对应的那条语句（信息表双击行触发）。
    * batches 里的 sql 就是主进程切分出来的原文，直接在文档里找位置即可；
    * 找不到（用户改过脚本）就退化成按首行片段定位，避免双击没反应。
    */
@@ -1403,7 +1403,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     v.focus()
   }
 
-  /* —— 实时运行时间：Navicat 在结果区右下角一直跳「运行时间: 12.4s」 —— */
+  /* —— 实时运行时间：在结果区右下角一直跳「运行时间: 12.4s」 —— */
   useEffect(() => {
     if (!running) return
     const id = window.setInterval(() => setElapsed(Date.now() - startedAtRef.current), 100)
@@ -1429,7 +1429,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }), [connId])
 
   /**
-   * 逐条语句的执行过程（Navicat 的「信息」页就是边跑边追加的）。
+   * 逐条语句的执行过程（ 「信息」页就是边跑边追加的）。
    * 脚本一跑几十条时，只等最后一次汇总返回会让人以为卡死 ——
    * 这里跟着主进程的推送把「信息」表一行行长出来，正在跑的那条单独占一行。
    */
@@ -1457,7 +1457,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }
 
   /**
-   * 停止：只发取消请求，等主进程把「已取回的行」交回来再收尾（Navicat 的行为）。
+   * 停止：只发取消请求，等主进程把「已取回的行」交回来再收尾。
    * 等数据交回再收尾，才能看到半截结果。
    */
   const cancel = () => {
@@ -1526,14 +1526,14 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     document.addEventListener('mouseup', up)
   }
 
-  /** 切换结果页签：换成对应结果集（Navicat 的「结果 1 / 结果 2 …」） */
+  /** 切换结果页签：换成对应结果集 */
   const selectResultSet = (i: number) => {
     const set = resultSets[i]
     if (!set) return
     setActiveRs(i)
     setResult(set.result)
     setPage(1)
-    // 状态栏跟随当前结果集，显示这条语句而不是整段脚本（对齐 Navicat）
+    // 状态栏跟随当前结果集，显示这条语句而不是整段脚本
     lastSqlRef.current = set.sql
     if (useStore.getState().activeTab === tabId) {
       useStore.getState().setStatusInfo({
@@ -1551,7 +1551,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 数据库原始错误的「人话解释」：错误正文下方给一句解释 + 排查建议 */
   const help = error ? explainSqlError(error, conn?.type) : null
 
-  /* —— 结果分页（Navicat 版式）：只渲染当前页，行号跨页连续 —— */
+  /* —— 结果分页：只渲染当前页，行号跨页连续 —— */
   const totalRows = result ? result.rows.length : 0
   const pageScale = pageSize > 0 ? pageSize : Math.max(1, totalRows)
   const pageCount = Math.max(1, Math.ceil(totalRows / pageScale))
@@ -1566,11 +1566,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     localStorage.setItem('gewudb.resultPageSize', String(n))
   }
 
-  /** 结果区出现条件：Navicat 新建查询时只有编辑器 + 底部状态栏，结果区根本不出现 */
+  /** 结果区出现条件：新建查询时只有编辑器 + 底部状态栏，结果区根本不出现 */
   const hasPanel = running || !!result || !!error || !!message || resultSets.length > 0
   hasPanelRef.current = hasPanel
 
-  /** 语句清单：单条语句也会有一行（Navicat 对单条 DML 同样记 `Affected rows: N`） */
+  /** 语句清单：单条语句也会有一行 */
   const stmtRows = batches
   /**
    * 执行中的「信息」表用实时清单（主进程逐条推），执行完换成最终结果的 batches。
@@ -1583,7 +1583,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 普通的单条 SELECT：保持「只有结果网格、没有页签条」的简洁版式 */
   const singleSelectOnly = stmtRows.length === 1 && resultSets.length === 1
 
-  /* —— 底部状态栏：查询标签下换成 Navicat 那一条（SQL / 只读 / 运行时间 / 第 N 条记录 / 分页 / 导航） —— */
+  /* —— 底部状态栏：查询标签下换成一条（SQL / 只读 / 运行时间 / 第 N 条记录 / 分页 / 导航） —— */
   const elapsedSec = running ? Math.floor(elapsed / 100) * 100 : 0
   const recordPos = result && totalRows > 0
     ? (pageCount > 1
@@ -1596,11 +1596,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (st.activeTab !== tabId) return
     st.setStatusInfo({
       mode: 'query',
-      // 有暂存修改时，Navicat 会在状态栏左侧直接显示即将执行的 UPDATE，这里照做
+      // 有暂存修改时，在状态栏左侧直接显示即将执行的 UPDATE，这里照做
       sql: ((pendingCount > 0 || editDirty) && pendingSql ? pendingSql : lastSqlRef.current).replace(/\s+/g, ' ').slice(0, 200),
       /**
        * 运行时间：单条语句用结果集自带的耗时；
-       * 多语句则要报**整段脚本**的耗时（Navicat 的「运行时间」是这一次执行的总时长）。
+       * 多语句则要报**整段脚本**的耗时。
        * result.durationMs 只是当前页签那条语句的耗时，多语句不能用它。
        */
       durationMs: running
@@ -1652,7 +1652,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
 
   return (
     <div className="query-body" ref={rootRef} onKeyDown={onKeyDown} onMouseDownCapture={() => setFocusArea('other')}>
-      {/* 查询工具栏：保存 / 目标连接 / 数据库 + 执行 / 停止 / 美化 SQL（保存按 Navicat 放在最左侧第一个） */}
+      {/* 查询工具栏：保存 / 目标连接 / 数据库 + 执行 / 停止 / 美化 SQL */}
       <div className="query-toolbar">
         <button className={`btn q-act q-save ${queryDirty ? 'dirty' : ''}`}
           onClick={() => window.dispatchEvent(new CustomEvent('gewudb:save-query', { detail: { tabId } }))}
@@ -1713,7 +1713,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             lineNumbers: settings.editorLineNumbers !== false,
             highlightActiveLine: true,
             highlightActiveLineGutter: settings.editorLineNumbers !== false,
-            // Navicat 选中文本只画一层蓝色选区：不额外把「相同文字的另一处」涂成绿色
+            // 选中文本只画一层蓝色选区：不额外把「相同文字的另一处」涂成绿色
             highlightSelectionMatches: false,
             // 编辑器内 Ctrl+F 交给应用自己的查找条（main.tsx 全局快捷键），
             // 否则 CodeMirror 会在编辑器底部再弹一个 Find / Replace 面板（两个查找框并存）
@@ -1740,7 +1740,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           <span>{t('已取消执行')}{result?.rowCount ? ` · ${t('已取回 {n} 行', { n: result.rowCount })}` : ''}</span>
           <span className="q-cancelled-note">{t('取消前的执行记录仍保留在查询历史中')}</span>
         </div>}
-        {/* 结果页签：信息 / 结果 1 / 结果 2 …（Navicat 版式；单条 SELECT 不出页签条） */}
+        {/* 结果页签：信息 / 结果 1 / 结果 2 … */}
         {!singleSelectOnly && (stmtRows.length > 0 || resultSets.length > 1) && <div className="result-bar">
           {stmtRows.length > 0 && <div className={`rb-tab ${activeRs < 0 ? 'active' : ''}`}
             onClick={() => setActiveRs(-1)} title={t('每条语句的执行情况')}>
@@ -1813,7 +1813,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             <div className="re-sub">{message ? '' : t('按 Ctrl+R 执行全部 SQL，或选中一段后只执行选中部分')}</div>
           </div>}
 
-          {/* 多语句执行清单：查询 / 信息 / 查询时间（对齐 Navicat，出错的行在「信息」列标红）。
+          {/* 多语句执行清单：查询 / 信息 / 查询时间（出错的行在「信息」列标红）。
               执行中主进程逐条推结果，这里一行行实时长出来，正在跑的那条显示在最下面。 */}
           {showStmt && <StatementGrid batches={shownStmt} live={liveStmt} onLocate={i => locateStatement(shownStmt[i]?.sql || '')} />}
 
@@ -1826,7 +1826,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             stageEdits={!!editCtx} onRefresh={refreshResult} rowOffset={pageStart} hideStatus onPendingCount={setPendingCount} singleHeader
             onPendingSql={setPendingSql} onEditingDirty={setEditDirty}
             cornerSlot={<div className="grid-editbar">
-              {/* 照抄 Navicat 结果网格底栏的 ＋ − ✓ ✕（通栏一条、24px 按钮）：＋ 追加空行、− 标记删除，均暂存到点 ✓ 时写库 */}
+              {/* 结果网格底栏的 ＋ − ✓ ✕（通栏一条、24px 按钮）：＋ 追加空行、− 标记删除，均暂存到点 ✓ 时写库 */}
               <button disabled={!editCtx} title={editCtx ? t('添加记录 ＋') : t('只读结果集不能添加记录')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'addRow' } }))}>
                 <Icon name="plus" size={15} strokeWidth={3.2} />

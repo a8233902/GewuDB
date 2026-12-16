@@ -1,5 +1,5 @@
 /**
- * 表名悬停浮层（对齐 DBX / Navicat）：
+ * 表名悬停浮层：
  * 鼠标停在 FROM/JOIN 后的表名或它的别名上，弹出表结构 DDL，可搜索、可复制。
  *
  * 这里全部用原生 DOM，不引 React —— CodeMirror 的 hoverTooltip 只接受 DOM 节点，

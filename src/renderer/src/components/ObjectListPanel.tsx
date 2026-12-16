@@ -6,8 +6,8 @@ import type { DbObject } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 
 /**
- * Navicat 的「对象」窗格：在树里点「表 / 视图 / 函数 / …」分类后，
- * 主区域显示该分类的对象列表（实测 Navicat 16：列表 + 顶部动作按钮 + 底部计数）。
+ * 对象」窗格：在树里点「表 / 视图 / 函数 / …」分类后，
+ * 主区域显示该分类的对象列表。
  *
  * 列：名 / 表大小 / 注释 / 修改日期（大小与修改日期来自 listObjects 的元数据，取不到时显示 —）
  * 动作：打开 / 设计 / 新建 / 删除 / 刷新，双击行 = 打开
@@ -56,7 +56,7 @@ export function ObjectListPanel({ connId, database, category }: {
     try {
       const all = await window.api.meta.objects(connId, database)
       // 视图在部分驱动里也可能报成 table，这里按 kind 精确过滤；
-      // 「函数」分类与 Navicat 的「过程或函数」一致，同时列出函数与存储过程
+      // 「函数」分类，同时列出函数与存储过程
       const kinds = category === 'function' ? ['function', 'procedure'] : [category]
       setObjs(all.filter(o => kinds.includes(o.kind)))
     } catch (e: any) {
@@ -68,7 +68,7 @@ export function ObjectListPanel({ connId, database, category }: {
 
   const list = useMemo(() => {
     const kw = q.trim().toLowerCase()
-    // Navicat 的对象搜索同时匹配对象名和注释：只输中文注释里的词也能筛出表
+    // 对象搜索同时匹配对象名和注释：只输中文注释里的词也能筛出表
     return (objs || []).filter(o => !kw
       || o.name.toLowerCase().includes(kw)
       || String(o.meta?.comment || '').toLowerCase().includes(kw))
@@ -139,7 +139,7 @@ export function ObjectListPanel({ connId, database, category }: {
     else toast(r.message, 'err')
   }
 
-  // Navicat 启动时主区就是一个空「对象」窗格（动作按钮全灰），这里保持一致的空白态
+  //启动时主区就是一个空「对象」窗格（动作按钮全灰），这里保持一致的空白态
   if (!connId || !database) {
     return <div className="objlist">
       <div className="objlist-bar">

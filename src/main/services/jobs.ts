@@ -675,7 +675,7 @@ export class JobEngine {
       let pageNo = 1
       let tableRows = 0
       let recordsHead = false
-      // SQL Server 的 IDENTITY 列不接受显式插值：Navicat 在记录段前后包 SET IDENTITY_INSERT，
+      // SQL Server 的 IDENTITY 列不接受显式插值：记录段前后包 SET IDENTITY_INSERT，
       // 少了这两行，导出的脚本回放时每条 INSERT 都报 8101，备份等于废的
       const hasIdentity = !!mssql && (meta.columns || []).some((c: any) => c.autoIncrement)
       const openRecords = () => {
@@ -692,7 +692,7 @@ export class JobEngine {
         })
         if (page.rows.length) openRecords()
         for (const row of page.rows) {
-          // Navicat 不写列名，直接按建表顺序给值
+          // 写列名，直接按建表顺序给值
           const keys = Object.keys(row)
           const insert = `INSERT INTO ${target} VALUES (${keys.map(k => sqlLiteral(row[k], conn.type)).join(', ')});`
           lines.push(mssql ? `${insert}\nGO` : insert)
@@ -717,7 +717,7 @@ export class JobEngine {
 
     if (mysqlLike && backupOpts.lockAllTables) lines.push(`UNLOCK TABLES;`, '')
     if (mysqlLike && backupOpts.singleTransaction) lines.push('COMMIT;', '')
-    // 注意：Navicat 的 SET FOREIGN_KEY_CHECKS = 1 放在**整个脚本最后**（触发器之后），
+    // 注意：SET FOREIGN_KEY_CHECKS = 1 放在**整个脚本最后**（触发器之后），
     // 中途恢复会让后面建视图/函数时的引用校验又活过来
 
     // ——— 视图：只有定义 ———
@@ -729,7 +729,7 @@ export class JobEngine {
       try {
         const def = await a.objectDefinition(db, 'view', v)
         if (def) {
-          // Navicat 对视图统一是「DROP VIEW IF EXISTS + SHOW CREATE VIEW 原文」，
+          // 对视图统一是「DROP VIEW IF EXISTS + SHOW CREATE VIEW 原文」，
           // MySQL 建表虽有重排，视图不重排（没有可重排的结构选项），原样输出即对齐。
           const ddl = String(def).trim().replace(/;\s*$/, '')
           lines.push(SEP, `-- View structure for ${v}`, SEP)
@@ -745,7 +745,7 @@ export class JobEngine {
       this.setRows(id, rowsDone)
     }
 
-    // ——— 函数 / 存储过程：Navicat 分段为「Function structure」与「Procedure structure」，
+    // ——— 函数 / 存储过程： 分段为「Function structure」与「Procedure structure」，
     //     且带 DROP ... IF EXISTS，脚本可直接重放 ———
     const dumpRoutine = async (name: string, kind: 'function' | 'procedure') => {
       await this.gate(id)
@@ -793,7 +793,7 @@ export class JobEngine {
       this.setRows(id, rowsDone)
     }
 
-    // ——— 触发器：按所属表分段（Navicat：Triggers structure for table X） ———
+    // ——— 触发器：按所属表分段 ———
     for (const tr of triggers) {
       await this.gate(id)
       if (stopIfNeeded()) return
@@ -817,14 +817,14 @@ export class JobEngine {
       this.setRows(id, rowsDone)
     }
 
-    // ——— 收尾：Navicat 的 SET FOREIGN_KEY_CHECKS = 1 是脚本最后一行 ———
+    // ——— 收尾： SET FOREIGN_KEY_CHECKS = 1 是脚本最后一行 ———
     if (mysqlLike) lines.push('SET FOREIGN_KEY_CHECKS = 1;')
     else if (conn.type === 'sqlite') lines.push('', 'PRAGMA foreign_keys=ON;')
 
-    // Navicat 的段间空行最多只有一个，这里顺手压掉连续空行
+    // 段间空行最多只有一个，这里顺手压掉连续空行
     const plain: string[] = []
     for (const l of lines) if (!(l === '' && plain[plain.length - 1] === '')) plain.push(l)
-    // Navicat 在 Windows 上用 CRLF 写文件；跟它保持一致，用文本比对工具时不会整篇飘红
+    // 在 Windows 上用 CRLF 写文件
     const eol = process.platform === 'win32' ? '\r\n' : '\n'
     const body = `${plain.join(eol)}${eol}`
     if (isNb3Name(cfg.filePath!)) {
@@ -1000,7 +1000,7 @@ export class JobEngine {
       this.p(id, bi('清空目标表', 'Clearing target table'), 0, total, table)
       await a.truncateObject(db, conn.type === 'mongodb' ? 'collection' : 'table', table)
     } else if (conn.type !== 'mongodb') {
-      // 追加模式：自增 / 序列列必须接着现有最大值，否则第一批就撞主键（Navicat 也是续号）
+      // 追加模式：自增 / 序列列必须接着现有最大值，否则第一批就撞主键
       const q = SQL_TYPES[conn.type] || ((s: string) => s)
       for (const c of configs) {
         if (c.type !== 'sequence') continue
@@ -1180,13 +1180,13 @@ export class JobEngine {
   // ——————————————— 备份还原 ———————————————
 
   /**
-   * 还原备份 —— 结构与信息日志按 Navicat 实测复刻：
+   * 还原备份 —— 结构与信息日志实测复刻：
    *   [Msg] Decompressing backup file...
    *   [Msg] Dropping existing objects for overwrite... / Table dropped: x
    *   [Msg] Creating objects...                      / Table created: x
    *   [Msg] Restoring data...                        / Data restored: x
    *   [Msg] Finished successfully
-   * 数据写入按「同表多行 INSERT」合并批量提交（Navicat 同样按批发送，逐条往返会慢几十倍）。
+   * 数据写入按「同表多行 INSERT」合并批量提交。
    */
   private async runRestore(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): Promise<void> {
     const a = getAdapter(cfg.sourceConnId)
@@ -1324,14 +1324,14 @@ export class JobEngine {
     /**
      * 外键约束在整个「建表 + 导数据」阶段必须关闭：
      * 备份 DDL 里外键是内联在 CREATE TABLE 的，按备份顺序建表时被引用的表可能还没建，
-     * 直接建会报 Cannot add foreign key constraint。Navicat 也是先关检查、最后统一打开。
+     * 直接建会报 Cannot add foreign key constraint。先关检查、最后统一打开。
      * 放在覆盖阶段之前开启，覆盖阶段不再重复。
      */
     let fkChecksOff = false
     if (mysqlLike) { await execMisc('SET FOREIGN_KEY_CHECKS=0'); fkChecksOff = true }
     if (conn.type === 'sqlite') { await execMisc('PRAGMA foreign_keys=OFF'); fkChecksOff = true }
 
-    // ——— 1) 覆盖阶段：先删掉同名对象（Navicat：Dropping existing objects for overwrite...） ———
+    // ——— 1) 覆盖阶段：先删掉同名对象 ———
     if (opts.clearFirst || opts.overwriteTables) {
       this.lg(id, '[Msg] Dropping existing objects for overwrite...')
       for (const t of tables) {

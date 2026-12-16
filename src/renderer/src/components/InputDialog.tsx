@@ -43,7 +43,7 @@ export function InputDialog({ title, message, defaultValue = '', placeholder, on
             onChange={e => setValue(e.target.value)} />
         </div>
         <div className="modal-foot">
-          {/* 左对齐的底部按 Navicat 排：主操作在前、取消在后 */}
+          {/* 左对齐的底部：主操作在前、取消在后 */}
           <button className="btn primary" disabled={!value.trim()} onClick={confirm}>{t('确定')}</button>
           <button className="btn" onClick={onClose}>{t('取消')}</button>
         </div>

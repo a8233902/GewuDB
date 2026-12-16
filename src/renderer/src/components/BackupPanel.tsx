@@ -210,7 +210,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
   ]
 
   return <div className="backup-panel" ref={panelRef}>
-    {/* Navicat 实测：扁平 icon+文字，无边框；右侧只有一个放大镜 */}
+    {/* 扁平 icon+文字，无边框；右侧只有一个放大镜 */}
     <div className="backup-toolbar bk-nav">
       <button className="bk-tool" onClick={doRestore} disabled={!sel} title={t('还原备份')}>
         <Icon name="sync" size={15} color={sel ? 'var(--accent)' : 'currentColor'} /> {t('还原备份')}

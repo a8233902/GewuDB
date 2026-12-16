@@ -3,7 +3,7 @@ import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 
 /**
- * 新建数据库（Navicat 风格）：名称 + 字符集 / 排序规则。
+ * 新建数据库：名称 + 字符集 / 排序规则。
  * MySQL / MariaDB 会带上 CREATE DATABASE 的 CHARACTER SET / COLLATE 子句；
  * 其他数据库类型只填名称，并给出明确说明。
  */

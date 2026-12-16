@@ -19,7 +19,7 @@ type Props = {
   pageSize?: number
   /** 多字段排序（数组顺序即优先级），表头按优先级显示 ↑/↓ 与序号 */
   sorts?: SortKey[]
-  /** 已参与筛选的列（表头列名后显示漏斗，对齐 Navicat 的筛选标记） */
+  /** 已参与筛选的列（表头列名后显示漏斗，筛选标记） */
   filterFields?: string[]
   onPage?: (p: number) => void
   onSortsChange?: (s: SortKey[]) => void
@@ -33,7 +33,7 @@ type Props = {
   onView?: (v: 'grid' | 'form') => void
   /** 活动单元格变化（表格下方单元格查看器用） */
   onActiveCell?: (cell: { row: number; col: string } | null) => void
-  /** 插在网格与底部记录栏之间的内容（Navicat 的单元格查看器就在这个位置） */
+  /** 插在网格与底部记录栏之间的内容 */
   bottomSlot?: React.ReactNode
   /** 列类型（列名 → 类型串）：查询结果没有表元数据时由外部直接提供，用于表头第二行 */
   columnTypeMap?: Record<string, string>
@@ -41,21 +41,21 @@ type Props = {
   onCellPatched?: (row: number, col: string, value: any) => void
   /** 查询耗时（毫秒）：查询结果集底栏显示，对齐 DBX 的「行 · 列 · 耗时」 */
   durationMs?: number
-  /** 查询结果：编辑先暂存，点「应用」才写库（对齐 Navicat / DBX 的提交模式） */
+  /** 查询结果：编辑先暂存，点「应用」才写库 */
   stageEdits?: boolean
   /** 刷新回调（查询结果重跑产生该结果的 SQL） */
   onRefresh?: () => void
-  /** 行号起始偏移：查询结果分页时让行号跨页连续（1、1001、2001…，与 Navicat 一致） */
+  /** 行号起始偏移：查询结果分页时让行号跨页连续（1、1001、2001…） */
   rowOffset?: number
-  /** 隐藏内部「行 · 列 · 耗时」底栏（查询结果由外层画 Navicat 式底栏） */
+  /** 隐藏内部「行 · 列 · 耗时」底栏 */
   hideStatus?: boolean
   /** 暂存修改条数变化（外层底栏据此显示「应用 / 取消」） */
   onPendingCount?: (n: number) => void
-  /** 表头只显示列名（Navicat 查询结果只有一行表头；表数据视图仍是「列名 + 类型」两行） */
+  /** 表头只显示列名（ 查询结果只有一行表头；表数据视图仍是「列名 + 类型」两行） */
   singleHeader?: boolean
-  /** 暂存修改对应的 UPDATE 语句（Navicat 把已生成但未执行的 DML 显示在状态栏左侧） */
+  /** 暂存修改对应的 UPDATE 语句（ 把已生成但未执行的 DML 显示在状态栏左侧） */
   onPendingSql?: (sql: string) => void
-  /** 叠在网格左下角的浮层（Navicat 结果网格的 ＋ − ✓ ✕ 小工具条） */
+  /** 叠在网格左下角的浮层（ 结果网格的 ＋ − ✓ ✕ 小工具条） */
   cornerSlot?: React.ReactNode
   /** 正处于编辑中且改过原文（外层小勾据此保持可点，避免焦点锁死） */
   onEditingDirty?: (dirty: boolean) => void
@@ -94,7 +94,7 @@ const ROW_H = 26
 const VIRTUAL_THRESHOLD = 120
 /** 虚拟滚动上下缓冲行数（越大越不容易滚出白屏，代价是每帧多渲染 OVERSCAN*2 行） */
 const OVERSCAN = 8
-/** 列宽拖拽的可调范围（对齐 Navicat：能压得很窄，也能拉到很宽） */
+/** 列宽拖拽的可调范围*/
 const COL_MIN_W = 48
 const COL_MAX_W = 1200
 
@@ -171,12 +171,12 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   /** 单元格文本（null 显示空串，对象转 JSON）—— 查找与导出都要用，定义在最前面避免 TDZ */
   const cellText = (v: any) => (v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v))
   const [pending, setPending] = useState<Record<string, { row: number; col: string; value: any }>>({})
-  /** 暂存的新增行 / 删除行（查询结果集：＋ 加一行、− 删选中行，点 ✓ 一起写库，对齐 Navicat） */
+  /** 暂存的新增行 / 删除行（查询结果集：＋ 加一行、− 删选中行，点 ✓ 一起写库） */
   const [newRows, setNewRows] = useState<number[]>([])
   const [delRows, setDelRows] = useState<number[]>([])
   /**
    * 粘贴进来的「自增列原值」：key = `行:列`。
-   * 粘贴时保留源行的 id 显示（与 Navicat 一样能看到完整一行），但提交时若用户没改过它，
+   * 粘贴时保留源行的 id 显示（能看到完整一行），但提交时若用户没改过它，
    * 就跳过这一列交给数据库生成 —— 否则必然撞主键。改过则按用户的值插。
    */
   const [pastedAuto, setPastedAuto] = useState<Record<string, any>>({})
@@ -200,13 +200,13 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const draftRef = useRef('')
   const [selected, setSelected] = useState<number | null>(null)
   /**
-   * Navicat 式选择：Ctrl 点击可多选整行；点击表头选中整列（Ctrl 点击多列）。
+   * 选择：Ctrl 点击可多选整行；点击表头选中整列（Ctrl 点击多列）。
    * `selected` 仍保留为「最后点击的那一行」，供原有行操作（− / 删除）直接复用。
    */
   const [selectedRows, setSelectedRows] = useState<number[]>([])
   const [selectedCols, setSelectedCols] = useState<string[]>([])
   /**
-   * 选区模式（对齐 Navicat）：
+   * 选区模式：
    * cell = 点了某个单元格（复制走单元格）；row = 点行首选中整行（复制走整行）；
    * col = 点表头选中整列。没有这个标志时，点过单元格就永远抢不到整行复制。
    */
@@ -279,7 +279,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   /**
    * 列宽：按「表头 + 前 60 行内容」估算，夹在 80–320px 之间。
    * 之前不设宽度，60 列的表会被浏览器均分到 20 多像素，GUID / 时间列全成省略号；
-   * 现在给出最小宽度后表格自然横向滚动，与 Navicat 一致。
+   * 现在给出最小宽度后表格自然横向滚动。
    */
   const colWidths = useMemo(() => {
     const w: Record<string, number> = {}
@@ -308,7 +308,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   useEffect(() => () => document.body.classList.remove('col-resizing'), [])
   const finalWidths = useMemo(() => ({ ...colWidths, ...userWidths }), [colWidths, userWidths])
   /**
-   * 拖拽列右边界调宽（Navicat 式）。
+   * 拖拽列右边界调宽。
    * 只改这一列：其它列的宽度保持不动，表格总宽随之变化，超出容器就横向滚动。
    */
   const startResize = (col: string, e: React.MouseEvent) => {
@@ -328,7 +328,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
   }
-  /** 双击列右边界：按该列内容最长值自适应宽度（Navicat 同款） */
+  /** 双击列右边界：按该列内容最长值自适应宽度 */
   const autoFitCol = (col: string, e: React.MouseEvent) => {
     e.preventDefault(); e.stopPropagation()
     let chars = col.length + 2
@@ -345,7 +345,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   }
   /**
    * 暂存修改 → 生成一条 UPDATE（只用于显示，不会执行）。
-   * Navicat 在状态栏左侧直接显示这条「还没跑」的 DML，让用户看清要写什么。
+   * 在状态栏左侧直接显示这条「还没跑」的 DML，让用户看清要写什么。
    */
   const pushPendingSql = useCallback(() => {
     if (!onPendingSql) return
@@ -443,7 +443,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   const visible = useVirtual ? rows.slice(range.start, range.end) : rows
   const colSpan = visibleColumns.length + (settings.showRowNumbers ? 1 : 0)
 
-  /* —— Navicat 式选择模型：整行多选 / 整列选择 / 单元格矩形选区 / Ctrl+C 复制所选 —— */
+  /* —— 选择模型：整行多选 / 整列选择 / 单元格矩形选区 / Ctrl+C 复制所选 —— */
   const isRowSelected = (i: number) => selectedRows.includes(i)
   const selectedRowList = () => (selectedRows.length
     ? selectedRows.slice().sort((a, b) => a - b)
@@ -533,7 +533,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     window.addEventListener('mouseup', up)
     return () => window.removeEventListener('mouseup', up)
   }, [])
-  /** 点行首（行号列）→ 选中整行；Ctrl 加选、Shift 连选（与 Navicat 一致） */
+  /** 点行首（行号列）→ 选中整行；Ctrl 加选、Shift 连选 */
   const clickRowNum = (i: number, e: React.MouseEvent) => {
     if (e.ctrlKey || e.metaKey) {
       const has = selectedRows.includes(i)
@@ -597,7 +597,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       }
     }
     if (activeCell && rows[activeCell.row]) {
-      // 矩形选区：按可见列顺序展开成 TSV 块（与 Excel / Navicat 一致，可直接粘回网格）
+      // 矩形选区：按可见列顺序展开成 TSV 块（与 Excel 一致，可直接粘回网格）
       if (cellRange) {
         const rc = visibleColumns.slice(cellRange.c1, cellRange.c2 + 1)
         const lines: string[] = []
@@ -659,7 +659,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     return () => window.removeEventListener('keydown', h, true)
   })
   /**
-   * Ctrl+V：粘贴整行 / 多行（Navicat 式）。
+   * Ctrl+V：粘贴整行 / 多行。
    * 有活动单元格 → 从该格向右下展开；行号模式 → 从该行第 1 列开始；
    * 什么都没选 → 追加到结果集末尾。焦点在侧栏 / 输入框里不拦截，树里粘表不受影响。
    */
@@ -848,8 +848,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       setLocalRows(prev => prev.map((r, i) => i === row ? { ...r, [col]: value } : r))
       return
     }
-    // 表数据 / 查询结果统一走「暂存 → 应用」模式（Navicat）：回车只标洋红，点 ✓ 才写库。
-    // 不做 toast —— Navicat 的反馈就是洋红单元格 + 底栏「已暂存 N 处」。
+    // 表数据 / 查询结果统一走「暂存 → 应用」模式：回车只标洋红，点 ✓ 才写库。
+    // 不做 toast —— 反馈就是洋红单元格 + 底栏「已暂存 N 处」。
     if (stageEdits) {
       setPending(prev => ({ ...prev, [`${row}:${col}`]: { row, col, value } }))
       setLocalRows(prev => prev.map((r, i) => i === row ? { ...r, [col]: value } : r))
@@ -865,7 +865,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
 
   /**
    * 把正在编辑的单元格一并纳入本次提交。
-   * Navicat 的 ✓ 在单元格仍处于编辑态时就可点；此前按钮按 pendingCount 禁用，
+   *  ✓ 在单元格仍处于编辑态时就可点；此前按钮按 pendingCount 禁用，
    * 而输入框失焦才会暂存，点禁用按钮既不会失焦也不会提交 —— 焦点被锁死。
    */
   const flushEditing = () => {
@@ -882,7 +882,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     return Object.values(next)
   }
 
-  /** 应用所有暂存修改：先插新行，再改值，最后删行（对齐 Navicat 的 ＋ − ✓ ✕ 流程） */
+  /** 应用所有暂存修改：先插新行，再改值，最后删行 */
   const applyPending = async () => {
     if (!ctx || readOnly) return
     const cells = flushEditing()
@@ -922,7 +922,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     }
     let ok = 0, fail = 0, firstErr = '', autoSkipped = 0
     for (const idx of newRows) {
-      // 留空的列不写进 INSERT —— 交给数据库默认值/NULL 规则，和 Navicat 新增记录的行为一致
+      // 留空的列不写进 INSERT —— 交给数据库默认值/NULL 规则
       const values: Record<string, any> = {}
       for (const c of baseColumns) {
         const v = localRows[idx]?.[c]
@@ -1081,7 +1081,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   }
 
   /**
-   * ＋添加记录：照 Navicat，先在网格里插一条**客户端空行**，用户填完点 ✓ 才 INSERT。
+   * ＋添加记录：先在网格里插一条**客户端空行**，用户填完点 ✓ 才 INSERT。
    */
   const addRow = () => { addStagedRow() }
 
@@ -1217,7 +1217,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     }).join(',')].join('\n')
 
   /**
-   * Navicat「复制为 INSERT 语句」：复制出来的 SQL 必须能直接粘贴执行。
+   * 复制出来的 SQL 必须能直接粘贴执行。
    * 标识符引号按连接方言生成——MySQL 用反引号、SQL Server 用方括号；**双引号在 MySQL 下
    * 会被当成字符串字面量直接报 1064**（曾照截图误用双引号，实测粘贴即错）。
    * 值：字符串单引号、NULL 裸写、数字不加引号、**空字符串保留 ''**（当 NULL 会毁数据）。
@@ -1280,7 +1280,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     ]
   }
 
-  /** 表头右键菜单：Navicat 里点表头是选中整列，排序/隐藏走右键（与列选择不冲突） */
+  /** 表头右键菜单：表头是选中整列，排序/隐藏走右键（与列选择不冲突） */
   const headerMenuItems = (): ContextMenuItem[] => {
     if (!headerMenu) return []
     const c = headerMenu.col
@@ -1325,13 +1325,13 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
 
   /** 从剪贴板粘贴到单元格（多行则以制表符切分到相邻列） */
   /**
-   * 粘贴：支持「整行 / 多行」的剪贴板内容（Navicat 式）。
+   * 粘贴：支持「整行 / 多行」的剪贴板内容。
    * 三种落点，语义必须区分开：
    * - 落点是 ＋ 新增出来的空行（newRows）→ 只把值填进这条**本地空行**，什么都不写库，
    *   点 ✓ 才拼成 INSERT。
    * - 落点是已有记录 → 覆盖（按主键 update，不动主键）。
    * - 落点超出当前结果集 → 追加成本地新增行（同样待提交）。
-   * 自增列的值会照原样填进来（显示上是一条完整的行，和 Navicat 一致），
+   * 自增列的值会照原样填进来（显示上是一条完整的行），
    * 但提交时若用户没改过它，就不写进 INSERT，交给数据库生成 —— 复制一行插一条不会撞主键。
    */
   const pasteInto = async (rowIdx: number, col: string) => {
@@ -1364,7 +1364,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     for (let li = 0; li < patches.length; li++) {
       const target = rowIdx + li
       if (target >= rows.length) {
-        // 保留整行（含自增列的源值）：显示上要和 Navicat 一样完整，提交时再决定跳不跳过
+        // 保留整行（含自增列的源值）：提交时再决定跳不跳过
         appended.push({ ...patches[li] })
         noteAuto(rows.length + appended.length - 1, patches[li])
         continue
@@ -1441,7 +1441,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         {isNew ? '*' : baseOffset + absoluteIndex + 1}
       </td>}
       {visibleColumns.map(c => {
-        // 新增行：空值直接留白（Navicat 新增的就是一条待填的空行），其余与普通行一致
+        // 新增行：空值直接留白，其余与普通行一致
         const d = isNew && (r[c] === null || r[c] === undefined) ? { text: '', isNull: true } : display(r[c], t)
         const isEditing = editing?.row === absoluteIndex && editing.col === c
         const isActive = !!activeCell && activeCell.row === absoluteIndex && activeCell.col === c
@@ -1473,7 +1473,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
           onMouseEnter={() => { if (dragSelect.current) selectCell(absoluteIndex, c, true) }}
           onContextMenu={e => openCellMenu(absoluteIndex, c, e)}
           onDoubleClick={() => {
-            // 双击进入编辑（查询结果集在可定位主键时同样可改，对齐 Navicat）
+            // 双击进入编辑（查询结果集在可定位主键时同样可改）
             if (readOnly || !ctx) return
             const init = d.isNull ? '' : d.text
             draftRef.current = init
@@ -1491,7 +1491,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
 
   return (
     <div className="grid-wrap" onMouseDownCapture={() => setFocusArea('grid')}>
-      {/* Navicat 的结果集没有常驻工具栏：复制全量 / 复制为 INSERT 走右键「复制为」，
+      {/* 结果集没有常驻工具栏：复制全量 / 复制为 INSERT 走右键「复制为」，
           查找条只由聚焦数据网格后按 Ctrl+F 打开（见 main.tsx openFind → grid-op find） */}
       {findOpen && <div className="findbar-inline">
         <Icon name="search" size={13} color="var(--fg-3)" />
@@ -1539,7 +1539,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
             {useVirtual && range.start > 0 && <tr style={{ height: range.start * rowH }} aria-hidden><td colSpan={colSpan} style={{ padding: 0, border: 'none' }} /></tr>}
             {visible.map((r, ri) => renderRow(r, ri, useVirtual ? range.start + ri : ri))}
             {useVirtual && range.end < rows.length && <tr style={{ height: (rows.length - range.end) * rowH }} aria-hidden><td colSpan={colSpan} style={{ padding: 0, border: 'none' }} /></tr>}
-            {/* 不再渲染底部星号空行：结果集有几条就显示几行（与 Navicat 一致）。
+            {/* 不再渲染底部星号空行：结果集有几条就显示几行。
                 新增记录走工具栏 ＋／快捷键，粘贴时落点自动落到末尾之后的暂存行 */}
             {rows.length === 0 && !useVirtual && <tr><td colSpan={colSpan} style={{ textAlign: 'center', color: 'var(--fg-3)', padding: '22px 10px' }}>
               <div>{t('没有数据')}</div>
@@ -1564,7 +1564,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         {onRefresh && <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={onRefresh}><Icon name="refresh" size={13} /></button>}
         <button className="btn ghost icon" title={t('复制全部 (CSV)')} onClick={() => void copy([columns.join(','), ...rows.map(r => visibleColumns.map(c => cellText(r[c])).join(','))].join('\n'), t('已复制全部结果'))}><Icon name="copy" size={13} /></button>
       </div>}
-      {/* 表数据视图：Navicat 底栏顺序 ＋ − ✓ ✕ ⟳ | 记录导航 | 统计 | 视图切换 */}
+      {/* 表数据视图：底栏顺序 ＋ − ✓ ✕ ⟳ | 记录导航 | 统计 | 视图切换 */}
       {total != null && <div className="rec-nav">
         {!readOnly && ctx && <>
           <button className="btn ghost icon" onClick={() => void addRow()} title={t('添加记录 ＋')}><Icon name="plus" size={13} /></button>
@@ -1575,7 +1575,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
           <button className="btn ghost icon" onClick={async () => { if (await confirmDiscard(t('刷新'))) onChanged?.() }} title={t('刷新 ⟳')}><Icon name="refresh" size={13} /></button>
           <span className="mtb-sep" />
         </>}
-        {/* 记录导航（对应 Navicat 网格底部工具栏） */}
+        {/* 记录导航（网格底部工具栏） */}
         <button className="btn ghost icon" disabled={page <= 1} onClick={() => void goPage(1)} title={t('首页')}><Icon name="skipStart" size={13} /></button>
         <button className="btn ghost icon" disabled={page <= 1} onClick={() => void goPage(page - 1)} title={t('上一页')}><Icon name="chevronLeft" size={13} /></button>
         <span className="rec-pos">{t('第 {i} 条记录（共 {n} 条）', { i: ((page - 1) * pageSize + 1).toLocaleString(), n: total.toLocaleString() })}</span>

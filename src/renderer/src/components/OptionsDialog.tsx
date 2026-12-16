@@ -62,7 +62,7 @@ const FONTS: Array<{ id: string; label: string }> = [
 /** 字体显示名：自定义 CSS 栈去掉引号 */
 const fontName = (id: string) => (id ? id.replace(/["']/g, '') : '系统默认')
 
-/** Navicat「编辑器字体」下拉候选 */
+/** 「编辑器字体」下拉候选 */
 const EDITOR_FONTS = [
   '"Consolas"', '"Courier New"', '"JetBrains Mono"', '"Cascadia Code"',
   '"Fira Code"', '"Source Code Pro"', '"SFMono-Regular"', 'monospace'
@@ -284,7 +284,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
     toast(t('已恢复默认外观'), 'ok')
   }
 
-  /** 编辑器设置恢复 Navicat 默认值 */
+  /** 编辑器设置恢复默认值 */
   const resetEditor = () => {
     update({
       editorLineNumbers: true, editorBracketMatch: true,
@@ -470,7 +470,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
 
             <div className="opt-cell" style={{ marginTop: 12 }}>
               <label className="opt-label">{t('强调色')}</label>
-              {/* Navicat 的强调色只影响按钮/选中/链接这一层，不动背景；「跟随配色」= 用配色自带主色 */}
+              {/*强调色只影响按钮/选中/链接这一层，不动背景；「跟随配色」= 用配色自带主色 */}
               <div className="accent-row">
                 <button className={`accent-dot auto ${(settings.accent || 'blue') === 'auto' ? 'on' : ''}`}
                   title={t('跟随配色')} onClick={() => update({ accent: 'auto' })}>
@@ -540,13 +540,13 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
             <div className="opt-check-row col">
               <label className="checkbox"><input type="checkbox" checked={settings.minimizeToTray} onChange={e => update({ minimizeToTray: e.target.checked })} /> {t('关闭窗口时最小化到系统托盘')}</label>
               <label className="checkbox"><input type="checkbox" checked={settings.notifyOnFailure} onChange={e => update({ notifyOnFailure: e.target.checked })} /> {t('作业失败时弹出系统通知')}</label>
-              {/* 对齐 Navicat「选项 → 常规」同名选项：默认不勾选，临时查询关闭时不打扰 */}
+              {/* 「选项 → 常规」同名选项：默认不勾选，临时查询关闭时不打扰 */}
               <label className="checkbox"><input type="checkbox" checked={settings.promptSaveNewQuery === true} onChange={e => update({ promptSaveNewQuery: e.target.checked })} /> {t('关闭前提示保存新建的查询')}</label>
             </div>
           </>}
 
           {section === 'editor' && <>
-            {/* 与 Navicat「工具 → 选项 → 编辑器」逐项对齐 */}
+            {/* 「工具 → 选项 → 编辑器」逐项对齐 */}
             <div className="form-section-title">{t('常规')}</div>
             <div className="opt-check-row col">
               <label className="checkbox"><input type="checkbox" checked={settings.editorLineNumbers !== false} onChange={e => update({ editorLineNumbers: e.target.checked })} /> {t('显示编辑器行号')}</label>

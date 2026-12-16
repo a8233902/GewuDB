@@ -3,7 +3,7 @@ import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 
 /**
- * 编辑数据库（Navicat 风格属性页）：读取当前字符集 / 排序规则，
+ * 编辑数据库：读取当前字符集 / 排序规则，
  * 用下拉选择后执行 ALTER DATABASE。仅 MySQL / MariaDB 支持修改。
  */
 export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {

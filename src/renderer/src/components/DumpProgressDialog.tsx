@@ -4,7 +4,7 @@ import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 
 /**
- * 转储 SQL 文件的轻量进度窗（对齐 Navicat：进度条 + 当前对象 + 行数 / 时间，
+ * 转储 SQL 文件的轻量进度窗（进度条 + 当前对象 + 行数 / 时间，
  * 但不提供「暂停 / 停止」——那是数据传输引擎的窗口，不是转储）。
  */
 export function DumpProgressDialog({ info, progress }: {

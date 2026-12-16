@@ -353,7 +353,7 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
                       <Icon name={ot.icon} size={13} color={ot.color} />
                       <span className="nbd-tlabel">{t('自定义')} ({cnt}/{st.available.length})</span>
                     </div>
-                    {/* 自定义展开：逐个对象勾选（Navicat 是内嵌在树里的滚动列表） */}
+                    {/* 自定义展开：逐个对象勾选 */}
                     {st.expanded && <div className="nbd-sub">
                       {st.available.length === 0 && <div className="nbd-sub-empty">{t('（无）')}</div>}
                       {st.available.map(n => <div key={n} className={`nbd-trow lv3 ${st.names.includes(n) ? 'checked' : ''}`}

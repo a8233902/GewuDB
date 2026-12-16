@@ -406,7 +406,7 @@ export const DICT: Record<string, { zh: string; en: string
   '字段:值 快速筛选': { zh: '字段:值 快速筛选', en: 'field:value quick filter' },
   '字段:值，回车筛选': { zh: '字段:值，回车筛选', en: 'field:value, Enter to filter' },
   '清除筛选 ✕': { zh: '清除筛选 ✕', en: 'Clear filter ✕' },
-  // 筛选面板（Navicat 风格准则行）
+  // 筛选面板
   '包含': { zh: '包含', en: 'Contains' },
   '列表内': { zh: '列表内', en: 'In list' },
   '列表外': { zh: '列表外', en: 'Not in list' },
@@ -1105,7 +1105,7 @@ export const DICT: Record<string, { zh: string; en: string
   '计划任务失败时弹出系统通知': { zh: '计划任务失败时弹出系统通知', en: 'Show a system notification when a scheduled job fails' },
   'GewuDB 已最小化到托盘': { zh: 'GewuDB 已最小化到托盘', en: 'GewuDB minimized to tray' },
   '计划任务仍在后台运行，双击托盘图标可恢复窗口': { zh: '计划任务仍在后台运行，双击托盘图标可恢复窗口', en: 'Scheduled jobs keep running; double-click the tray icon to restore' },
-  // ——— Navicat 风格备份工作区 ———
+  // ——— 备份工作区 ———
   '新建备份': { zh: '新建备份', en: 'New Backup' },
   '服务器': { zh: '服务器', en: 'Server' },
   '对象选择': { zh: '对象选择', en: 'Object Selection' },
@@ -1150,7 +1150,7 @@ export const DICT: Record<string, { zh: string; en: string
   '正在创建备份…': { zh: '正在创建备份…', en: 'Creating backup…' },
   '例如 20261116092958.sql': { zh: '例如 20261116092958.sql', en: 'e.g. 20261116092958.sql' },
 
-  // ——— Navicat 菜单 / 右键菜单补齐 ———
+  // ———  菜单 / 右键菜单补齐 ———
   '新建项目': { zh: '新建项目', en: 'New Project' },
   '新建': { zh: '新建', en: 'New' },
   '用户': { zh: '用户', en: 'User' },
@@ -1212,7 +1212,7 @@ export const DICT: Record<string, { zh: string; en: string
   '暂无执行计划': { zh: '暂无执行计划', en: 'No execution plan' },
   '执行一次查询后，这里显示 EXPLAIN 结果': { zh: '执行一次查询后，这里显示 EXPLAIN 结果', en: 'Run a query to see the EXPLAIN plan here' },
   '执行中… 已取回 {n} 行': { zh: '执行中… 已取回 {n} 行', en: 'Running… {n} rows fetched' },
-  // —— 结果分页（Navicat 版式）——
+  // —— 结果分页——
   '分页': { zh: '分页', en: 'Page' },
   '全部': { zh: '全部', en: 'All' },
   '每页记录数': { zh: '每页记录数', en: 'Records per page' },
@@ -1345,7 +1345,7 @@ export const DICT: Record<string, { zh: string; en: string
   '复制全部': { zh: '复制全部', en: 'Copy All' },
   '（无内容）': { zh: '（无内容）', en: '(No content)' },
   '已保存': { zh: '已保存', en: 'Saved' },
-  // ——— 查询对象（Navicat 查询模块） ———
+  // ——— 查询对象（查询模块） ———
   '保存为': { zh: '保存为', en: 'Save As' },
   '查询名': { zh: '查询名', en: 'Query name' },
   '保存位置': { zh: '保存位置', en: 'Save to' },
@@ -1625,7 +1625,7 @@ export const DICT: Record<string, { zh: string; en: string
   '导出 {n} 个连接': { zh: '导出 {n} 个连接', en: 'Export {n} connection(s)' },
   '导出文件包含连接密码，仅用于本机迁移或在可信环境中分享，请妥善保管。': { zh: '导出文件包含连接密码，仅用于本机迁移或在可信环境中分享，请妥善保管。', en: 'The exported file contains connection passwords. Use it only for local migration or trusted sharing.' },
 
-  // ——— 选项 → 编辑器（对齐 Navicat） ———
+  // ——— 选项 → 编辑器 ———
   '显示编辑器行号': { zh: '显示行号', en: 'Show line numbers' },
   '使用括号高亮显示': { zh: '使用括号高亮显示', en: 'Highlight matching brackets' },
   '使用语法高亮显示': { zh: '使用语法高亮显示', en: 'Use syntax highlighting' },
