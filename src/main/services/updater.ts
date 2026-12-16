@@ -15,9 +15,10 @@ import type { UpdateCheckResult } from '../../shared/types'
  */
 
 /**
- * 内置更新清单地址（写死）：GitHub raw，实时无缓存。
- * 不用 jsDelivr：它按分支缓存 12 小时，发版后客户端会一直拿到旧清单；
- * raw 偶发断连时宁可报「检查失败」，也不拿过期版本号冒充最新。
+ * 内置更新清单地址（写死）：GitHub raw。
+ * 不用 jsDelivr：它按分支缓存 12 小时，发版后客户端会一直拿到旧清单。
+ * raw 前面也有 Fastly 缓存（cache-control: max-age=300），发版后 5 分钟内仍可能拿到上一版；
+ * 偶发断连时宁可报「检查失败」，也不拿过期版本号冒充最新。
  */
 export const UPDATE_MANIFEST_URL = 'https://raw.githubusercontent.com/a8233902/GewuDB/master/update/latest.json'
 
