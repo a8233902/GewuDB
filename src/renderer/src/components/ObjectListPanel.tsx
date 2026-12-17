@@ -122,6 +122,10 @@ export function ObjectListPanel({ connId, database, category }: {
     const title = `${o.name} @${database} (${useStore.getState().connections.find(c => c.id === connId)?.name || connId}) - ${t(o.kind === 'view' ? '视图' : o.kind === 'collection' ? '集合' : '表')}`
     if (useStore.getState().tabs.some(x => x.id === id)) useStore.getState().updateTab(id, { title })
     useStore.getState().addTab({ id, kind: 'table', title, connId, database, table: o.name })
+    // 每次打开表都重置筛选状态（标签已存在时同样重置）
+    window.dispatchEvent(new CustomEvent('gewudb:table-opened', {
+      detail: { connId, database, table: o.name }
+    }))
     useStore.getState().setInfo(true, { connId, database, table: o.name })
   }
 

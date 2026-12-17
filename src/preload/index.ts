@@ -162,7 +162,7 @@ const api: IpcApi = {
   file: {
     savePath: (name, filters) => invoke('file:savePath', name, filters),
     openPath: filters => invoke('file:openPath', filters),
-    writeData: (path, rows, format, tableName, dialect) => invoke('file:writeData', path, rows, format, tableName, dialect),
+    writeData: (path, rows, format, tableName, dialect, columnTypes) => invoke('file:writeData', path, rows, format, tableName, dialect, columnTypes),
     writeText: (path, content) => invoke('file:writeText', path, content),
     readText: (path: string) => invoke('file:readText', path)
   },

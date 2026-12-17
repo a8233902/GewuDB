@@ -1210,10 +1210,10 @@ function registerIpc(): void {
     })
     return r.canceled || !r.filePaths.length ? null : grantPath(r.filePaths[0])
   })
-  handle('file:writeData', async (e, filePath: string, rows: any[], format: ExportFormat, tableName?: string, dialect?: string) => {
+  handle('file:writeData', async (e, filePath: string, rows: any[], format: ExportFormat, tableName?: string, dialect?: string, columnTypes?: Record<string, string>) => {
     requireOwn(e)
     try {
-      writeRowsToFile(safePath(filePath), rows || [], format, tableName || 'result', dialect)
+      writeRowsToFile(safePath(filePath), rows || [], format, tableName || 'result', dialect, columnTypes)
       return { ok: true, message: bi(`已写入 ${(rows || []).length} 行到 ${filePath}`, `${(rows || []).length} row(s) written to ${filePath}`) }
     } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
   })

@@ -37,6 +37,8 @@ type Props = {
   bottomSlot?: React.ReactNode
   /** 列类型（列名 → 类型串）：查询结果没有表元数据时由外部直接提供，用于表头第二行 */
   columnTypeMap?: Record<string, string>
+  /** 列备注（列名 → 备注/注释）：表视图从 tableMeta 自动取，外部也可直接传入 */
+  columnCommentMap?: Record<string, string>
   /** 单元格写库成功后的回调（查询结果集就地更新，避免整段 SQL 重跑丢失滚动位置） */
   onCellPatched?: (row: number, col: string, value: any) => void
   /** 查询耗时（毫秒）：查询结果集底栏显示「行 · 列 · 耗时」 */
@@ -162,7 +164,7 @@ function CellEditor({ initial, onInput, onCommit, onCancel }: {
   )
 }
 
-export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, onCellPatched, durationMs, stageEdits, onRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onViewCell, onExport }: Props) {
+export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, columnCommentMap, onCellPatched, durationMs, stageEdits, onRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onViewCell, onExport }: Props) {
   const { settings, toast } = useStore()
   /** 本地显示行：暂存编辑先改这里，点「应用」才真正写库 */
   const [localRows, setLocalRows] = useState(sourceRows)
@@ -245,6 +247,29 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     tm?.columns.forEach(c => { map[c.name] = c.type })
     return map
   }, [tm, columnTypeMap])
+  /** 列备注（列名 → 注释/备注）：表视图取 tableMeta 的列注释，悬浮表头时显示 */
+  const columnComments = useMemo(() => {
+    const map: Record<string, string> = { ...(columnCommentMap || {}) }
+    tm?.columns.forEach(c => { if (c.comment) map[c.name] = c.comment })
+    return map
+  }, [tm, columnCommentMap])
+  /** 表头悬浮提示：字段名 / 类型 / 备注（延迟一点出现，避免扫过表头时乱闪） */
+  const [colTip, setColTip] = useState<{ col: string; left: number; top: number } | null>(null)
+  const colTipTimer = useRef<number | null>(null)
+  const hideColTip = useCallback(() => {
+    if (colTipTimer.current != null) { window.clearTimeout(colTipTimer.current); colTipTimer.current = null }
+    setColTip(null)
+  }, [])
+  const showColTip = (col: string, el: HTMLElement) => {
+    if (colTipTimer.current != null) window.clearTimeout(colTipTimer.current)
+    colTipTimer.current = window.setTimeout(() => {
+      const r = el.getBoundingClientRect()
+      // 提示框最大宽 340：靠右的列往左收一点，避免被窗口右边界裁掉
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - 348))
+      setColTip({ col, left, top: r.bottom + 6 })
+    }, 160)
+  }
+  useEffect(() => () => { if (colTipTimer.current != null) window.clearTimeout(colTipTimer.current) }, [])
 
   /**
    * 结果集列：空表（0 行）时后端不给列元数据，`columns` 会是空数组
@@ -1250,10 +1275,74 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
   }
 
   /**
-   * 单元格右键：只保留「复制 / 复制为 / 粘贴」。
-   * 设置值（空字符串 / NULL / UUID）、删除记录、复制整列、排序、筛选、移除排序筛选、显示、刷新、
-   * 保存数据为… 都不再从菜单走 —— 排序与隐藏列在表头右键、删除记录与刷新在工具栏、
-   * 筛选在筛选栏、导出走「编辑 → 保存数据为…」。
+   * 右键「设为 NULL」（参考 dbx）：把可编辑选区批量置 NULL。
+   * 作用范围与复制一致：整列 > Ctrl 离散点选 > 矩形块 > 多选行 > 右键那一格。
+   * 与单元格编辑一样只暂存（洋红 + 底栏「已暂存 N 处」），点 ✓ 才写库；
+   * 主键 / 自增 / ObjectId 列不能为 NULL（更新时要用主键定位行），直接跳过。
+   */
+  const setSelectionNull = () => {
+    if (readOnly || !menu) return
+    const targets: Array<{ row: number; col: string }> = []
+    const cols = selectedCols.filter(c => visibleColumns.includes(c))
+    if (cols.length) {
+      for (let row = 0; row < rows.length; row++) for (const col of cols) targets.push({ row, col })
+    } else if (sparseCells.size) {
+      sparseCells.forEach(k => {
+        const sep = k.indexOf('\u0000')
+        const row = Number(k.slice(0, sep))
+        const col = k.slice(sep + 1)
+        if (row >= 0 && row < rows.length && col) targets.push({ row, col })
+      })
+    } else if (cellRange) {
+      for (let row = cellRange.r1; row <= cellRange.r2; row++) {
+        for (let ci = cellRange.c1; ci <= cellRange.c2; ci++) {
+          const col = visibleColumns[ci]
+          if (col != null) targets.push({ row, col })
+        }
+      }
+    } else {
+      const idxs = selectedRowList()
+      if (idxs.length > 1) {
+        for (const row of idxs) for (const col of columns) targets.push({ row, col })
+      } else {
+        targets.push({ row: menu.row, col: menu.col })
+      }
+    }
+    const pks = new Set(tm?.primaryKeys || [])
+    const blocked = (col: string) => pks.has(col) || autoIncr.has(col)
+      || (tm?.columns || []).some(c => c.name === col && (c.primaryKey || c.autoIncrement))
+      || /ObjectId/.test(columnTypes[col] || '')
+    const next = { ...pending }
+    const edits: Record<number, Record<string, any>> = {}
+    let count = 0, skipped = 0
+    for (const { row, col } of targets) {
+      if (row < 0 || row >= rows.length || !rows[row] || delRows.includes(row)) continue
+      if (blocked(col)) { skipped++; continue }
+      // 本地显示同步为 null（否则单元格还是旧值，看不到变化）：
+      // 新增行还没插入数据库，点 ✓ 时 NULL 不进 INSERT（交给默认值 / NULL 规则）；
+      // 已有行同时进暂存队列，点 ✓ 才写库
+      edits[row] = edits[row] || {}
+      edits[row][col] = null
+      if (!isNewRow(row)) next[`${row}:${col}`] = { row, col, value: null }
+      count++
+    }
+    setPending(next)
+    if (Object.keys(edits).length) {
+      setLocalRows(prev => prev.map((r, i) => edits[i] ? { ...r, ...edits[i] } : r))
+    }
+    // 编辑中的草稿会被 flushEditing 覆盖回 pending：命中目标格时丢弃草稿，让 NULL 生效
+    if (editing && targets.some(t => t.row === editing.row && t.col === editing.col)) {
+      setEditing(null); setEditingDirty(false)
+    }
+    if (count) toast(t('已将 {n} 个单元格设为 NULL，点 ✓ 应用', { n: count }), 'info')
+    if (skipped) toast(t('{n} 个主键 / 自增列已跳过，不能设为 NULL', { n: skipped }), 'info')
+    if (!count && !skipped) toast(t('请先选择单元格'), 'info')
+  }
+
+  /**
+   * 单元格右键：复制 / 复制为 / 粘贴 / 设为 NULL / 导出为 / 查看单元格内容。
+   * 删除记录、复制整列、排序、筛选、显示、刷新、保存数据为… 不从菜单走 ——
+   * 排序与隐藏列在表头右键、删除记录与刷新在工具栏、筛选在筛选栏、导出在弹窗里。
    */
   const menuItems = (): ContextMenuItem[] => {
     if (!menu) return []
@@ -1268,6 +1357,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         ]
       },
       { id: 'paste', label: t('粘贴'), icon: 'edit', shortcut: 'Ctrl+V', disabled: !writable, onClick: () => void pasteInto(menu.row, menu.col) },
+      { id: 'setNull', label: t('设为 NULL'), icon: 'close', disabled: !writable, onClick: setSelectionNull },
       {
         id: 'export', label: t('导出为'), icon: 'download', children: [
           { id: 'ex.xlsx', label: t('Excel 工作簿…'), onClick: () => void exportRows('xlsx') },
@@ -1418,7 +1508,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     const real = formatOfPath(path, fmt)
     // INSERT 脚本的标识符引号要跟连接方言一致，否则 MySQL 上 `"t"` 会被当成字符串
     const dialect = useStore.getState().connections.find(c => c.id === ctx?.connId)?.type
-    const res = await window.api.file.writeData(path, rows, real, name, dialect)
+    const res = await window.api.file.writeData(path, rows, real, name, dialect, columnTypes)
     toast(res.ok ? t('已导出 {n} 行', { n: rows.length.toLocaleString() }) : res.message, res.ok ? 'ok' : 'err')
   }
 
@@ -1503,7 +1593,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         <button className="btn ghost" onClick={() => gotoHit(hitIndex + 1)}>▶</button>
         <button className="btn ghost icon" onClick={() => { setFindOpen(false); setFindText('') }}><Icon name="close" size={13} /></button>
       </div>}
-      <div className="grid-scroll" ref={scrollRef}>
+      <div className="grid-scroll" ref={scrollRef} onScroll={hideColTip}>
         <table className={`dtable ${settings.gridZebra !== false ? 'zebra' : ''}`}>
           <thead>
             <tr>
@@ -1511,7 +1601,10 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
               {visibleColumns.map(c => (
                 <th key={c} data-col={c}
                   className={[selectedCols.includes(c) ? 'col-selected' : '', colHitSet.has(c) ? 'th-hit' : '', currentHit && currentHit.row < 0 && currentHit.col === c ? 'th-hit-active' : ''].filter(Boolean).join(' ')}
-                  title={columnTypes[c] ? `${c} · ${columnTypes[c]}` : t('点击选择整列，右键排序')}
+                  aria-label={columnComments[c] ? `${c} · ${columnTypes[c] || ''} · ${t('备注')}：${columnComments[c]}` : (columnTypes[c] ? `${c} · ${columnTypes[c]}` : t('点击选择整列，右键排序'))}
+                  onMouseEnter={e => showColTip(c, e.currentTarget)}
+                  onMouseLeave={hideColTip}
+                  onMouseDown={hideColTip}
                   style={finalWidths[c] ? { width: finalWidths[c], minWidth: finalWidths[c], maxWidth: finalWidths[c] } : undefined}
                   onClick={e => clickHeader(c, e)}
                   onContextMenu={e => { e.preventDefault(); setHeaderMenu({ x: e.clientX, y: e.clientY, col: c }) }}>
@@ -1597,6 +1690,23 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
       {cornerSlot}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems()} onClose={() => setMenu(null)} />}
       {headerMenu && <ContextMenu x={headerMenu.x} y={headerMenu.y} items={headerMenuItems()} onClose={() => setHeaderMenu(null)} />}
+      {/* 表头悬浮提示：字段名 / 类型 / 备注（取表元数据里的列注释） */}
+      {colTip && (() => {
+        const c = colTip.col
+        const comment = columnComments[c]
+        const type = columnTypes[c]
+        return (
+          <div className="col-tip" role="tooltip" style={{ left: colTip.left, top: colTip.top }}>
+            <div className="col-tip-name">{c}</div>
+            {type && <div className="col-tip-type">{type}</div>}
+            {comment && <div className="col-tip-comment">
+              <span className="col-tip-label">{t('备注')}</span>
+              <span className="col-tip-text">{comment}</span>
+            </div>}
+            {!type && !comment && <div className="col-tip-hint">{t('点击选择整列，右键排序')}</div>}
+          </div>
+        )
+      })()}
     </div>
   )
 }

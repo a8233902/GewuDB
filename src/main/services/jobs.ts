@@ -12,6 +12,7 @@ import { createContext, generateRows, loadForeignRefs, recommendAll } from './ge
 import { compareStructures, foreignKeyStatements, indexStatements, tablePlan } from './structure'
 import { stripSqlComments } from './restore'
 import { readTableFile, toTsvText, toXmlText } from './tabular'
+import { applyExcelTemporalCells } from './exporters'
 import { isNb3Name, packNb3, readBackupBody, readNb3Meta, type Nb3Entry, type Nb3Meta } from './nb3'
 import { formatMySqlDdl, mysqlViewCreate, numericVersion, routineCreate, triggerCreate } from './ddlFormat'
 
@@ -411,6 +412,12 @@ export class JobEngine {
     this.p(id, bi('读取数据', 'Reading data'), 0, 2, `${cfg.sourceDatabase}.${cfg.sourceTable}`)
     const all = await readAllPages(a, { database: cfg.sourceDatabase, table: cfg.sourceTable!, filters: {} }, n => this.p(id, bi('读取数据', 'Reading data'), 0, 2, bi(`已读取 ${n} 行`, `${n} rows read`)))
     const r = { rows: all.rows, rowCount: all.total, columns: all.columns }
+    // 列类型：Excel 导出据此把日期/时间列写成真正的日期单元格（对齐 DBX）
+    const colTypes: Record<string, string> = {}
+    try {
+      const tm = await a.tableMeta(cfg.sourceDatabase, cfg.sourceTable!)
+      tm?.columns.forEach(c => { if (c.type) colTypes[c.name] = c.type })
+    } catch { /* 取不到元数据时按文本导出 */ }
     // 列选择 / 重命名（导出映射）
     const picked: string[] | undefined = Array.isArray(cfg.options?.columns) && cfg.options!.columns.length ? cfg.options!.columns : undefined
     const renameMap: Record<string, string> = (cfg.options?.rename as Record<string, string>) || {}
@@ -452,6 +459,7 @@ export class JobEngine {
     } else {
       const wb = XLSX.utils.book_new()
       const ws = XLSX.utils.json_to_sheet(rows)
+      applyExcelTemporalCells(XLSX, ws, rows, colTypes)
       XLSX.utils.book_append_sheet(wb, ws, cfg.sourceTable || 'Sheet1')
       XLSX.writeFile(wb, cfg.filePath!, { bookType: 'xlsx' })
     }

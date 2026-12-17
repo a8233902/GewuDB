@@ -1,11 +1,11 @@
 {
-  "version": "1.0.1",
-  "notes": "- 首个公开版本\n- 支持 MySQL / SQL Server / MongoDB / Redis / PostgreSQL / SQLite\n- 支持 SQL 编辑器、数据浏览编辑、导入导出、结构同步、备份与计划任务",
-  "url": "https://gitee.com/yanjie001/gewu-db/releases/tag/GeWuDB-V1.0.0_beat",
-  "urlCn": "https://gitee.com/yanjie001/gewu-db/releases/tag/GeWuDB-V1.0.0_beat",
-  "urlGlobal": "https://github.com/a8233902/GewuDB/releases/tag/GeWuDB-V1.0.0_beat",
-  "fileCn": "https://gitee.com/yanjie001/gewu-db/releases/download/GeWuDB-V1.0.0_beat/GewuDB-1.0.0-portable.exe",
-  "fileGlobal": "https://github.com/a8233902/GewuDB/releases/download/GeWuDB-V1.0.0_beat/GewuDB-1.0.0-portable.exe",
-  "fileName": "GewuDB-1.0.0-portable.exe",
+  "version": "1.0.2",
+  "notes": "- 迭代优化\n- 表字体添加备注查看\n- 字段值新增右键设置NULL功能\n- 导出数据时间格式数据优化\n- 数据筛选新增多组切换功能",
+  "url": "https://gitee.com/yanjie001/gewu-db/releases/tag/GeWuDB-V1.0.2",
+  "urlCn": "https://gitee.com/yanjie001/gewu-db/releases/tag/GeWuDB-V1.0.2",
+  "urlGlobal": "https://github.com/a8233902/GewuDB/releases/tag/GeWuDB-V1.0.2",
+  "fileCn": "https://gitee.com/yanjie001/gewu-db/releases/download/GeWuDB-V1.0.2/GewuDB-1.0.2-portable.exe",
+  "fileGlobal": "https://github.com/a8233902/GewuDB/releases/download/GeWuDB-V1.0.2/GewuDB-1.0.0-portable.exe",
+  "fileName": "GewuDB-1.0.2-portable.exe",
   "publishedAt": "2026-12-16"
 }

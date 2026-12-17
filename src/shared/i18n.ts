@@ -425,6 +425,14 @@ export const DICT: Record<string, { zh: string; en: string
   '尚未生成有效筛选条件': { zh: '尚未生成有效筛选条件', en: 'No valid filter condition yet' },
   '复制 SQL 条件': { zh: '复制 SQL 条件', en: 'Copy SQL condition' },
   '共 {n} 条准则': { zh: '共 {n} 条准则', en: '{n} criterion(s)' },
+  // 多组筛选（筛选面板顶部标签）
+  '筛选组': { zh: '筛选组', en: 'Filter groups' },
+  '筛选组 {n}': { zh: '筛选组 {n}', en: 'Filter group {n}' },
+  '新建筛选组': { zh: '新建筛选组', en: 'New filter group' },
+  '删除筛选组': { zh: '删除筛选组', en: 'Delete filter group' },
+  '双击重命名': { zh: '双击重命名', en: 'Double-click to rename' },
+  '筛选组名称': { zh: '筛选组名称', en: 'Filter group name' },
+  '确定删除筛选组「{name}」吗？': { zh: '确定删除筛选组「{name}」吗？', en: 'Delete filter group "{name}"?' },
   '添加准则': { zh: '添加准则', en: 'Add criterion' },
   '添加括号组': { zh: '添加括号组', en: 'Add parentheses group' },
   '移除括号': { zh: '移除括号', en: 'Remove parentheses' },
@@ -751,6 +759,7 @@ export const DICT: Record<string, { zh: string; en: string
   '默认值': { zh: '默认值', en: 'Default' },
   '自增': { zh: '自增', en: 'Auto' },
   '注释': { zh: '注释', en: 'Comment' },
+  '备注': { zh: '备注', en: 'Comment' },
   '上移': { zh: '上移', en: 'Move up' },
   '下移': { zh: '下移', en: 'Move down' },
   '删除字段': { zh: '删除字段', en: 'Delete column' },
@@ -1908,7 +1917,11 @@ export const DICT: Record<string, { zh: string; en: string
   '未提供更新说明。': { zh: '未提供更新说明。', en: 'No release notes provided.' },
   '检查更新依赖外部接口，请在下方确认接口地址是否正确、可访问。': { zh: '检查更新依赖外部接口，请在下方确认接口地址是否正确、可访问。', en: 'Update checks rely on an external endpoint. Verify the URL below is correct and reachable.' },
   '未配置更新接口，请在下方填写接口地址后保存。': { zh: '未配置更新接口，请在下方填写接口地址后保存。', en: 'No update endpoint configured. Enter a URL below and save.' },
-  '检查更新依赖外部网络，请确认网络可访问后重试。': { zh: '检查更新依赖外部网络，请确认网络可访问后重试。', en: 'Update checks require network access. Check your connection and try again.' }
+  '检查更新依赖外部网络，请确认网络可访问后重试。': { zh: '检查更新依赖外部网络，请确认网络可访问后重试。', en: 'Update checks require network access. Check your connection and try again.' },
+  '设为 NULL': { zh: '设为 NULL', en: 'Set to NULL' },
+  '已将 {n} 个单元格设为 NULL，点 ✓ 应用': { zh: '已将 {n} 个单元格设为 NULL，点 ✓ 应用', en: '{n} cells set to NULL; click ✓ to apply' },
+  '{n} 个主键 / 自增列已跳过，不能设为 NULL': { zh: '{n} 个主键 / 自增列已跳过，不能设为 NULL', en: '{n} primary key / auto-increment columns skipped; NULL not allowed' },
+  '请先选择单元格': { zh: '请先选择单元格', en: 'Select a cell first' }
 }
 
 /** 静态文案翻译 + {param} 插值；未收录的 key 原样返回（中文回退） */

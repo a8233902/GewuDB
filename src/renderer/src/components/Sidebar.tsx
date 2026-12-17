@@ -561,6 +561,10 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     const existing = useStore.getState().tabs.find(x => x.id === id)
     if (existing) useStore.getState().updateTab(id, { title })
     addTab({ id, kind: 'table', title, connId: node.connId, database: node.db, table: node.label })
+    // 每次从树里打开表都重置该表的筛选状态（包括标签已存在、只是重新激活的情况）
+    window.dispatchEvent(new CustomEvent('gewudb:table-opened', {
+      detail: { connId: node.connId, database: node.db, table: node.label }
+    }))
     // 双击打开表也同步选中态（此时可能还没打开过「表列表」标签）
     setObjectSel({ connId: node.connId, db: node.db, category: node.kind, name: node.label })
     setInfo(true, { connId: node.connId, database: node.db, table: node.label })

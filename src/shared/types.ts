@@ -255,6 +255,17 @@ export interface FilterCondition {
   enabled?: boolean
 }
 
+/**
+ * 一组筛选准则（筛选面板顶部的「筛选组」标签）：
+ * 同一张表可保存多套筛选方案，按标签切换、新建、重命名、删除。
+ */
+export interface FilterGroup {
+  id: string
+  name: string
+  /** 该组的准则行（含括号行），结构与 FilterCondition[] 一致 */
+  conditions: FilterCondition[]
+}
+
 /** 一个排序键（字段 + 方向）；多个键按数组顺序决定优先级 */
 export interface SortKey {
   field: string
@@ -1087,8 +1098,8 @@ export interface IpcApi {
   file: {
     savePath(defaultName: string, filters?: Array<{ name: string; extensions: string[] }>): Promise<string | null>
     openPath(filters?: Array<{ name: string; extensions: string[] }>): Promise<string | null>
-    /** 把结果集写入文件（由主进程写盘，避免渲染层无 fs 权限）。dialect 决定 INSERT 脚本的标识符引号 */
-    writeData(path: string, rows: Array<Record<string, any>>, format: 'csv' | 'json' | 'xlsx' | 'sql' | 'markdown', tableName?: string, dialect?: string): Promise<{ ok: boolean; message: string }>
+    /** 把结果集写入文件（由主进程写盘，避免渲染层无 fs 权限）。dialect 决定 INSERT 脚本的标识符引号；columnTypes 用于 Excel 把日期/时间列写成日期单元格 */
+    writeData(path: string, rows: Array<Record<string, any>>, format: 'csv' | 'json' | 'xlsx' | 'sql' | 'markdown', tableName?: string, dialect?: string, columnTypes?: Record<string, string>): Promise<{ ok: boolean; message: string }>
     /** 直接写出文本文件（SVG / Mermaid / 脚本等） */
     writeText(path: string, content: string): Promise<{ ok: boolean; message: string }>
     /** 读取文本文件（连接导入：.ncx / .json），自动按 BOM 识别 UTF-16 */

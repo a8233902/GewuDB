@@ -1,11 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useStore, tableKey } from '../store/useStore'
 import { useI18n, tPlain } from '../i18n'
 import { DataGrid } from './DataGrid'
 import { DocTreeView } from './DocTreeView'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
-import type { DataPageResult, TablePref, FilterCondition, FilterOp, SortKey } from '@shared/types'
+import type { DataPageResult, TablePref, FilterCondition, FilterGroup, FilterOp, SortKey } from '@shared/types'
 import { adoptResult } from '../resultWire'
 import {
   buildFilterTree, treeToSql, filterDepths, nextSibling, isLastOfLevel, rowKind,
@@ -18,6 +18,10 @@ import { copyToClipboard } from '../utils/clipboard'
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
 
 /** 筛选运算符顺序 */
+/** 筛选面板默认高度 / 最小高度：打开筛选即给足空间（约 200px），不再随内容缩成窄条；
+    拖拽也不能低于最小高度，旧偏好里存过更小高度的在恢复时兜底 */
+const FILTER_H_DEFAULT = 200
+const FILTER_H_MIN = 160
 /** 运算符下拉：含「列表内 / 列表外」（即 IN / NOT IN），值是逗号分隔的一串，每个值可带单引号 */
 const FILTER_OPS: FilterOp[] = ['=', '<>', '>', '>=', '<', '<=', 'in', 'notIn', 'contains', 'notContains', 'startsWith', 'endsWith', 'isNull', 'isNotNull']
 
@@ -80,6 +84,18 @@ function formatSugText(op: FilterOp | undefined, vals: string[]): string {
 
 /* 字段 / 运算符列用固定宽度，各行纵向对齐，长字段名靠省略号截断 */
 
+/** 生成筛选组 id（本地唯一即可，用于标签 key 与偏好里的当前组） */
+const newFilterGroupId = () => `fg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+
+/** 新建一个筛选组（默认空准则） */
+const makeFilterGroup = (name: string, conditions: FilterCondition[] = []): FilterGroup => ({
+  id: newFilterGroupId(), name, conditions
+})
+
+/** 判断当前组的准则是否与已生效筛选一致（决定「已编辑准则」提示） */
+const sameFilterRows = (a: FilterCondition[], b: FilterCondition[]) =>
+  JSON.stringify(a) === JSON.stringify(b)
+
 /**
  * 表数据查看器：网格视图 / 表单视图（MongoDB 额外支持树视图）。
  * 布局与交互对齐实测：
@@ -95,15 +111,30 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const [page, setPage] = useState(1)
   /** 多字段排序：数组顺序即优先级（排序面板同样按添加顺序生效） */
   const [sorts, setSorts] = useState<SortKey[]>([])
-  /** 面板里正在编辑的准则（草稿） */
-  const [conds, setConds] = useState<FilterCondition[]>([])
+  /** 多组筛选条件：每组保存名称与自己的准则行（草稿），顶部标签切换 */
+  const [groups, setGroups] = useState<FilterGroup[]>(() => [makeFilterGroup(tPlain('筛选组 {n}', { n: 1 }))])
+  /** 当前选中的筛选组 id（空串或找不到时回退到第一组） */
+  const [activeGroupId, setActiveGroupId] = useState('')
+  const activeGroup = groups.find(g => g.id === activeGroupId) || groups[0]
+  /** 面板里正在编辑的准则（当前筛选组的草稿，随组切换） */
+  const conds = activeGroup ? activeGroup.conditions : []
+  /** 当前组 id 的同步引用：稳定回调（全局事件监听里调 setConds）也能改到正确的组 */
+  const activeGroupIdRef = useRef('')
+  if (activeGroup) activeGroupIdRef.current = activeGroup.id
+  /** 写当前筛选组的准则：保留原 setConds(数组 | updater) 的调用方式 */
+  const setConds = useCallback((updater: FilterCondition[] | ((prev: FilterCondition[]) => FilterCondition[])) => {
+    const id = activeGroupIdRef.current
+    setGroups(gs => gs.map(g => g.id === id
+      ? { ...g, conditions: typeof updater === 'function' ? (updater as (prev: FilterCondition[]) => FilterCondition[])(g.conditions) : updater }
+      : g))
+  }, [])
   /** 已点「应用」生效的准则（决定实际查询与列头漏斗） */
   const [applied, setApplied] = useState<FilterCondition[]>([])
   const [filterDirty, setFilterDirty] = useState(false)
   const [activeCond, setActiveCond] = useState(0)
   /** 新增准则后要聚焦的行（自动选中「下一个字段」后把光标交给值输入框） */
   const [focusIdx, setFocusIdx] = useState<number | null>(null)
-  /** 筛选面板高度（拖拽调整；null = 跟随内容自适应） */
+  /** 筛选面板高度（拖拽调整；null = 使用默认高度，保证各表打开时高度一致、不会缩成一条） */
   const [filterH, setFilterH] = useState<number | null>(null)
   const [mongoMode, setMongoMode] = useState(false)
   const [mongoFilter, setMongoFilter] = useState('')
@@ -132,6 +163,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const rootRef = useRef<HTMLDivElement>(null)
   const filterRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<{ y: number; h: number } | null>(null)
+  /** 已从偏好加载完的 prefKey：避免切表瞬间把上一张表的筛选组写到新表偏好里 */
+  const loadedPrefKeyRef = useRef<string | null>(null)
   /** 请求序号：丢弃快速翻页/连改筛选时后到的旧响应 */
   const loadSeq = useRef(0)
 
@@ -173,31 +206,61 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     finally { if (seq === loadSeq.current) setLoading(false) }
   }
 
-  // 打开表时只恢复排序 / 面板高度；筛选准则不保留历史（每次打开都是全新筛选）
+  /** 每次打开表都从空白开始：只有一个默认筛选组，没有已应用筛选、排序或 Mongo 条件 */
+  const resetFresh = () => {
+    setGroups([makeFilterGroup(tPlain('筛选组 {n}', { n: 1 }))])
+    setActiveGroupId('')
+    setApplied([])
+    setFilterDirty(false)
+    setActiveCond(0)
+    setFocusIdx(null)
+    setSorts([])
+    setPage(1)
+    setMongoMode(false)
+    setMongoFilter('')
+    setFld(null); setFldQ(''); setFldSearch(false)
+    setSug(null)
+  }
+
+  // 打开表时只恢复面板高度；筛选条件、筛选组、排序一律从空白开始
   useEffect(() => {
     let cancelled = false
+    loadedPrefKeyRef.current = null
+    resetFresh()
     void (async () => {
-      try {
-        const pref = await window.api.prefs.get(prefKey)
-        if (pref && !cancelled && typeof pref.filterHeight === 'number') setFilterH(pref.filterHeight)
-      } catch { /* 忽略 */ }
-      // 每次打开表都是裸表：不恢复历史排序（「排序」按钮不应带状态进来），
-      // 筛选准则同样每次从空白开始。
-      if (!cancelled) {
-        setSorts([])
-        setConds([])
-        setApplied([])
-        setFilterDirty(false)
-      }
+      let pref: TablePref | null = null
+      try { pref = await window.api.prefs.get(prefKey) } catch { /* 忽略 */ }
+      if (cancelled) return
+      // 旧偏好里可能存着很小的拖拽高度（最小曾允许 64px），恢复时兜底到最小高度；
+      // 同时写回一次，清掉旧版本留在偏好里的筛选准则 / 筛选组字段
+      const restoredH = pref && typeof pref.filterHeight === 'number'
+        ? Math.max(FILTER_H_MIN, Math.round(pref.filterHeight))
+        : null
+      if (restoredH !== null) setFilterH(restoredH)
+      void window.api.prefs.set(prefKey, { filterHeight: restoredH ?? undefined })
+      loadedPrefKeyRef.current = prefKey
     })()
     return () => { cancelled = true }
+  }, [connId, database, table])
+
+  // 从侧栏或对象列表再次打开同一张表（标签已存在、只是重新激活）时，同样重置为全新筛选
+  useEffect(() => {
+    const h = (e: Event) => {
+      const d = (e as CustomEvent).detail || {}
+      if (d.connId !== connId || d.database !== database || d.table !== table) return
+      resetFresh()
+    }
+    window.addEventListener('gewudb:table-opened', h as EventListener)
+    return () => window.removeEventListener('gewudb:table-opened', h as EventListener)
   }, [connId, database, table])
 
   useEffect(() => { void load() }, [page, sorts, applied, mongoFilter, mongoMode])
 
   useEffect(() => {
+    // 偏好还没加载完（或正在切表）时不写回
+    if (loadedPrefKeyRef.current !== prefKey) return
     const id = setTimeout(() => {
-      // 只记住筛选面板高度；排序和筛选都不写回，下次打开表一律是裸表
+      // 只记住面板高度；筛选条件 / 筛选组 / 排序都不写回，每次打开表都是全新空白
       const pref: TablePref = { filterHeight: filterH ?? undefined }
       void window.api.prefs.set(prefKey, pref)
     }, 400)
@@ -658,6 +721,76 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   }
   const clearConds = () => { setConds([]); setApplied([]); setFilterDirty(false); setPage(1) }
 
+  /* —— 多组筛选条件：顶部标签切换 / 新建 / 双击重命名 / 删除 —— */
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameText, setRenameText] = useState('')
+  const renamingIdRef = useRef<string | null>(null)
+  /** 激活筛选组：把该组准则设为生效筛选并立即查询，网格显示该组对应的结果 */
+  const activateGroup = (g: FilterGroup) => {
+    setApplied(g.conditions.map(c => ({ ...c })))
+    setFilterDirty(false)
+    setActiveCond(0)
+    setFld(null); setFldQ(''); setFldSearch(false)
+    setSug(null)
+    setPage(1)
+  }
+  const switchGroup = (id: string) => {
+    if (id === activeGroup?.id) return
+    const g = groups.find(x => x.id === id)
+    if (!g) return
+    setActiveGroupId(id)
+    if (sameFilterRows(g.conditions, applied)) {
+      // 目标组的准则与当前生效筛选一致，不重复查询
+      setFilterDirty(false); setActiveCond(0); setFld(null); setSug(null)
+      return
+    }
+    activateGroup(g)
+  }
+  const addFilterGroup = () => {
+    const names = new Set(groups.map(g => g.name))
+    let n = groups.length + 1
+    let name = t('筛选组 {n}', { n })
+    while (names.has(name)) { n++; name = t('筛选组 {n}', { n }) }
+    const g = makeFilterGroup(name)
+    setGroups(gs => [...gs, g])
+    setActiveGroupId(g.id)
+    activateGroup(g)
+  }
+  const beginRenameGroup = (g: FilterGroup) => {
+    setRenamingId(g.id); renamingIdRef.current = g.id; setRenameText(g.name)
+  }
+  const commitRenameGroup = () => {
+    const id = renamingIdRef.current
+    if (!id) return
+    renamingIdRef.current = null
+    const name = renameText.trim().slice(0, 40)
+    if (name) setGroups(gs => gs.map(g => g.id === id ? { ...g, name } : g))
+    setRenamingId(null); setRenameText('')
+  }
+  const cancelRenameGroup = () => {
+    renamingIdRef.current = null
+    setRenamingId(null); setRenameText('')
+  }
+  const removeFilterGroup = async (id: string) => {
+    if (groups.length <= 1) return
+    const target = groups.find(g => g.id === id)
+    if (!target) return
+    if (target.conditions.length) {
+      const ok = await confirmOk({ tone: 'warning', message: t('确定删除筛选组「{name}」吗？', { name: target.name }) })
+      if (!ok) return
+    }
+    const idx = groups.findIndex(g => g.id === id)
+    const next = groups.filter(g => g.id !== id)
+    setGroups(next)
+    if (renamingIdRef.current === id) cancelRenameGroup()
+    if (activeGroup?.id === id) {
+      // 删掉当前组：切到相邻组并显示该组的筛选结果
+      const to = next[Math.min(Math.max(idx, 0), next.length - 1)]
+      setActiveGroupId(to.id)
+      activateGroup(to)
+    }
+  }
+
   /** 新增行后把焦点交给它的值输入框（字段已自动选好，可以直接输值） */
   useEffect(() => {
     if (focusIdx == null) return
@@ -679,8 +812,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     const d = dragRef.current
     if (!d) return
     const host = filterRef.current?.parentElement?.getBoundingClientRect().height || 640
-    const max = Math.max(96, host - 120)
-    setFilterH(Math.round(Math.min(max, Math.max(64, d.h + (e.clientY - d.y)))))
+    const max = Math.max(FILTER_H_MIN, host - 120)
+    setFilterH(Math.round(Math.min(max, Math.max(FILTER_H_MIN, d.h + (e.clientY - d.y)))))
   }
   const onRezUp = (e: React.PointerEvent) => {
     dragRef.current = null
@@ -913,8 +1046,40 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       {/* 筛选面板（点击「筛选」展开，结构对齐：每行 勾选 / 字段 / 运算符 / 值 / and-or，
           每层最后一行的行尾是 ＋ 与 ( )+，下方 ↑ ↓ ✓ 应用 与「已编辑准则」提示；
           面板底边可上下拖拽调整高度） */}
-      {filterOpen && <div className={`tdata-filterbar ${filterH ? 'fixed' : ''}`} ref={filterRef}
-        style={filterH ? { height: filterH } : undefined}>
+      {filterOpen && <div className="tdata-filterbar fixed" ref={filterRef}
+        style={{ height: Math.max(FILTER_H_MIN, filterH ?? FILTER_H_DEFAULT) }}>
+        {/* 多组筛选：顶部标签切换（单击切换并立即显示该组筛选结果；双击重命名；× 删除；+ 新建） */}
+        <div className="flt-groups" role="tablist" aria-label={t('筛选组')}>
+          <span className="flt-groups-label">{t('筛选组')}</span>
+          {groups.map(g => {
+            const on = g.id === activeGroup?.id
+            const renaming = renamingId === g.id
+            const count = g.conditions.filter(c => rowKind(c) === 'cond').length
+            return <div key={g.id} role="tab" aria-selected={on}
+              className={`flt-group ${on ? 'on' : ''} ${renaming ? 'editing' : ''}`}
+              title={renaming ? undefined : t('双击重命名')}
+              onClick={() => { if (!renaming) switchGroup(g.id) }}
+              onDoubleClick={() => { if (!renaming) beginRenameGroup(g) }}>
+              {renaming
+                ? <input className="flt-group-input" value={renameText} autoFocus maxLength={40}
+                  placeholder={t('筛选组名称')}
+                  onChange={e => setRenameText(e.target.value)}
+                  onClick={e => e.stopPropagation()}
+                  onDoubleClick={e => e.stopPropagation()}
+                  onFocus={e => e.currentTarget.select()}
+                  onBlur={commitRenameGroup}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') { e.preventDefault(); commitRenameGroup() }
+                    else if (e.key === 'Escape') { e.preventDefault(); cancelRenameGroup() }
+                  }} />
+                : <span className="flt-group-name">{g.name}</span>}
+              {!renaming && !!count && <span className="flt-group-count">{count}</span>}
+              {!renaming && groups.length > 1 && <button type="button" className="flt-group-x" title={t('删除筛选组')}
+                onClick={e => { e.stopPropagation(); void removeFilterGroup(g.id) }}>×</button>}
+            </div>
+          })}
+          <button type="button" className="flt-group-add" title={t('新建筛选组')} onClick={addFilterGroup}>+</button>
+        </div>
         <div className="flt-rows">
         {conds.map((c, i) => {
           const k = rowKind(c)

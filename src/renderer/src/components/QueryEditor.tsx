@@ -1889,7 +1889,7 @@ async function exportResult(r: QueryResult, fmt: ExportFmt = 'xlsx', tableName =
     : lower.endsWith('.sql') ? 'sql' : lower.endsWith('.md') ? 'markdown' : fmt === 'json' ? 'json' : 'csv'
   // rows 可能是惰性数组代理：导出走 IPC 前先摊平成普通数组，保证跨 contextBridge 克隆可靠
   const allRows = Array.isArray(r.rows) ? [...r.rows] : []
-  const res = await window.api.file.writeData(path, allRows, format as any, tableName, dialect)
+  const res = await window.api.file.writeData(path, allRows, format as any, tableName, dialect, r.columnTypes)
   useStore.getState().toast(
     res.ok
       ? tPlain('已导出 {n} 行到 {name}', { n: allRows.length.toLocaleString(), name: path.split(/[\\/]/).pop() || '' })
