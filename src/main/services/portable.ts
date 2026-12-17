@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 /**
@@ -12,18 +12,41 @@ import { dirname, join } from 'node:path'
  * 2. exe 同级存在 `data` 目录或 `gewudb.portable` 标记文件 —— 目录版（zip 解压）直接双击即用，
  *    打包时随包附带 `gewudb.portable`，拷到 U 盘/新机器也不丢数据。
  *
- * 判不出来就返回 null，一切照旧走 `%APPDATA%`：安装版与开发模式行为完全不变。
+ * 但标记文件也会随 `extraFiles` 进到 NSIS 安装目录（C:\Program Files\GewuDB 也有），
+ * 那里对普通用户不可写、不能把数据写进去。所以绿色判定必须带「目录可写」这一条：
+ * 不可写的程序目录一律按安装版处理，数据回到 %APPDATA%。
  */
 export const PORTABLE_FLAG = 'gewudb.portable'
+
+/** 实际写一个探针文件验证目录可写（Windows 上 accessSync 只看只读属性，不看 ACL，不可靠） */
+function canWriteDir(dir: string): boolean {
+  const probe = join(dir, `.gewudb-write-probe-${process.pid}`)
+  try {
+    writeFileSync(probe, '')
+    try { unlinkSync(probe) } catch { /* 删除失败不影响判定，下次启动仍会覆盖同名探针 */ }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function detectPortableDir(): string | null {
+  const envDir = (process.env.PORTABLE_EXECUTABLE_DIR || '').trim()
+  if (envDir) return canWriteDir(envDir) ? envDir : null
+  const exeDir = dirname(process.execPath)
+  if (existsSync(join(exeDir, PORTABLE_FLAG)) || existsSync(join(exeDir, 'data'))) {
+    return canWriteDir(exeDir) ? exeDir : null
+  }
+  return null
+}
+
+let cached: string | null | undefined
 
 export function portableDir(): string | null {
   // 开发模式（electron .）没有意义，也避免把仓库目录当数据目录
   if (!app.isPackaged) return null
-  const envDir = (process.env.PORTABLE_EXECUTABLE_DIR || '').trim()
-  if (envDir) return envDir
-  const exeDir = dirname(process.execPath)
-  if (existsSync(join(exeDir, PORTABLE_FLAG)) || existsSync(join(exeDir, 'data'))) return exeDir
-  return null
+  if (cached === undefined) cached = detectPortableDir()
+  return cached
 }
 
 /**
