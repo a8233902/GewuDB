@@ -8,8 +8,10 @@ const REPOS = [
   { key: 'github', name: 'GitHub', url: 'https://github.com/a8233902/GewuDB', label: 'github.com/a8233902/GewuDB' }
 ] as const
 
+const WECHAT_GROUP = { name: '微信交流群', url: 'https://docs.qq.com/doc/DT3Vid3NxaWJDcVpL', label: '腾讯文档 · 入群二维码' } as const
+
 /**
- * 设置 → 关于我们：应用版本 / 运行环境 / 数据目录 / 一键复制支持信息 / 项目仓库。
+ * 设置 → 关于我们：应用版本 / 运行环境 / 数据目录 / 一键复制支持信息 / 支持服务（仓库与交流群）。
  */
 export function AboutPanel() {
   const { t } = useI18n()
@@ -78,7 +80,7 @@ export function AboutPanel() {
     </div>
 
     <div className="opt-card">
-      <div className="form-section-title" style={{ marginTop: 0 }}>{t('项目仓库')}</div>
+      <div className="form-section-title" style={{ marginTop: 0 }}>{t('支持服务')}</div>
       <div className="about-repos">
         {REPOS.map(r => (
           <button key={r.key} type="button" className="about-repo" title={r.url} onClick={() => open(r.url)}>
@@ -90,6 +92,14 @@ export function AboutPanel() {
             <Icon name="external" size={14} />
           </button>
         ))}
+        <button type="button" className="about-repo about-repo-wide about-repo-community" title={WECHAT_GROUP.url} onClick={() => open(WECHAT_GROUP.url)}>
+          <span className="about-repo-icon wechat"><Icon name="wechat" size={18} /></span>
+          <span className="about-repo-text">
+            <span className="about-repo-name">{t(WECHAT_GROUP.name)}</span>
+            <span className="about-repo-url">{t(WECHAT_GROUP.label)}</span>
+          </span>
+          <Icon name="external" size={14} />
+        </button>
       </div>
     </div>
 
