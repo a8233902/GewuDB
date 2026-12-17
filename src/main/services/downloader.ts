@@ -1,10 +1,13 @@
 import { app, webContents } from 'electron'
-import { createWriteStream, type WriteStream } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, type WriteStream } from 'node:fs'
 import { mkdir, rename, unlink, access } from 'node:fs/promises'
-import { basename, extname, join, resolve } from 'node:path'
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { once } from 'node:events'
 import { bi } from '../../shared/i18n'
 import type { UpdateDownloadState } from '../../shared/types'
+import { configDir } from './paths'
+import { log } from './log'
+import { compareVersion } from './updater'
 
 /**
  * 更新包后台下载（参考 dbx 的「后台下载 / 取消下载 / 进度条」交互）。
@@ -14,15 +17,27 @@ import type { UpdateDownloadState } from '../../shared/types'
  * - 进度通过 `update:download-progress` 推送给所有窗口，关掉弹窗也继续下载；
  * - 先写 `<目标>.part`，完成后 rename，半成品不会伪装成安装包；
  * - 文件名只取 basename 并清洗，目标固定在系统下载目录，避免路径穿越；
- * - 下载错误文案走 bi() 双语编码，渲染层用 m() 解码。
+ * - 下载错误文案走 bi() 双语编码，渲染层用 m() 解码；
+ * - 下载完成后把 { version, path, size } 落盘到 config/update-download.json：
+ *   重启后恢复为 done，弹窗直接给「重启并更新」，不再重复提示后台下载；
+ *   恢复时校验文件仍在且大小一致，版本已安装/过期则作废记录并清理旧安装包。
  */
 
 const PROGRESS_CHANNEL = 'update:download-progress'
 const TIMEOUT_MS = 10 * 60 * 1000
+const RECORD_FILE = 'update-download.json'
+
+interface PersistedDownload {
+  version: string
+  path: string
+  size: number
+  savedAt: number
+}
 
 let state: UpdateDownloadState = { status: 'idle' }
 let controller: AbortController | null = null
 let timeout: NodeJS.Timeout | null = null
+let restored = false
 
 function emit(): void {
   for (const wc of webContents.getAllWebContents()) {
@@ -36,8 +51,89 @@ function errorText(e: any): string {
   return bi('下载失败，请检查网络或稍后重试', 'Download failed. Check your connection and try again')
 }
 
-/** 当前下载状态（渲染层重新打开弹窗时恢复进度 / 完成态） */
+/** 已完成下载的落盘记录：与 config 同目录，跟随数据根目录/绿色模式 */
+function recordFile(): string {
+  return join(configDir(), RECORD_FILE)
+}
+
+function readRecord(): PersistedDownload | null {
+  try {
+    const f = recordFile()
+    if (!existsSync(f)) return null
+    const raw = JSON.parse(readFileSync(f, 'utf8')) as Partial<PersistedDownload>
+    const version = typeof raw?.version === 'string' ? raw.version.trim() : ''
+    const path = typeof raw?.path === 'string' ? raw.path.trim() : ''
+    const size = Number(raw?.size)
+    if (!version || !path || !Number.isFinite(size) || size <= 0) return null
+    return { version, path, size, savedAt: Number(raw?.savedAt) || 0 }
+  } catch { return null }
+}
+
+function writeRecord(rec: PersistedDownload): void {
+  try {
+    mkdirSync(configDir(), { recursive: true })
+    const f = recordFile()
+    const tmp = `${f}.tmp`
+    writeFileSync(tmp, JSON.stringify(rec, null, 2), 'utf8')
+    renameSync(tmp, f)
+  } catch (e) {
+    log.warn('update:download', `persist download record failed: ${e instanceof Error ? e.message : e}`)
+  }
+}
+
+function clearRecord(): void {
+  try { if (existsSync(recordFile())) unlinkSync(recordFile()) } catch { /* 清理失败不影响主流程 */ }
+}
+
+/** 只允许清理下载目录里的文件，且绝不删除当前正在运行的程序本体 */
+function removeInstallerQuietly(p: string): void {
+  try {
+    if (!p) return
+    const target = resolve(p)
+    const root = resolve(app.getPath('downloads'))
+    const rel = relative(root, target)
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return
+    if (target === resolve(process.execPath)) return
+    const portable = (process.env.PORTABLE_EXECUTABLE_FILE || '').trim()
+    if (portable && target === resolve(portable)) return
+    if (existsSync(target)) unlinkSync(target)
+  } catch { /* 文件被占用/无权限时忽略，留给用户自行清理 */ }
+}
+
+/**
+ * 启动后恢复上次「已下载完成」的更新包，让弹窗直接显示「重启并更新」而不是重新下载。
+ * 校验：记录合法、文件仍在且大小一致；若版本已装上/过期，作废记录并清理旧安装包。
+ * 惰性执行一次（首次查询状态或安装校验时触发）。
+ */
+function restoreDownloadState(): void {
+  if (restored) return
+  restored = true
+  if (state.status !== 'idle') return
+  const rec = readRecord()
+  if (!rec) return
+  if (compareVersion(rec.version, app.getVersion()) <= 0) {
+    clearRecord()
+    removeInstallerQuietly(rec.path)
+    log.info('update:download', `discard stale installer v${rec.version} (current v${app.getVersion()})`)
+    return
+  }
+  let size = -1
+  try {
+    const st = statSync(rec.path)
+    if (st.isFile()) size = st.size
+  } catch { /* 文件被删/被移走 */ }
+  if (size !== rec.size) {
+    clearRecord()
+    log.info('update:download', `discard missing or changed installer v${rec.version}: ${rec.path}`)
+    return
+  }
+  state = { status: 'done', version: rec.version, path: rec.path, loaded: size, total: size, percent: 100 }
+  log.info('update:download', `restored downloaded installer v${rec.version}: ${rec.path}`)
+}
+
+/** 当前下载状态（渲染层重新打开弹窗时恢复进度 / 完成态；重启后从落盘记录恢复） */
 export function downloadState(): UpdateDownloadState {
+  restoreDownloadState()
   return { ...state }
 }
 
@@ -49,6 +145,7 @@ export function cancelUpdateDownload(): void {
 
 /** 校验路径必须是本服务下载完成的文件，防止渲染层传任意路径给 shell */
 export function isDownloadedFile(p: string): boolean {
+  restoreDownloadState()
   if (!p || state.status !== 'done' || !state.path) return false
   return resolve(p) === resolve(state.path)
 }
@@ -119,7 +216,12 @@ export async function startUpdateDownload(url: string, version: string, fileName
     writer = null
     await rename(part, target)
 
+    const prev = readRecord()
     state = { status: 'done', version, path: target, loaded, total, percent: 100 }
+    // 落盘完成记录：重启后据此恢复「已下载待安装」，不再重复提示下载同一版本
+    writeRecord({ version, path: target, size: loaded, savedAt: Date.now() })
+    // 之前下过旧版本安装包（本次换了新版本）：顺手清理，避免下载目录堆积
+    if (prev && resolve(prev.path) !== resolve(target)) removeInstallerQuietly(prev.path)
     emit()
     return target
   } catch (e: any) {
@@ -150,3 +252,6 @@ export async function startUpdateDownload(url: string, version: string, fileName
     controller = null
   }
 }
+
+// 启动即恢复上次下载完成的更新包状态，并顺手清理已安装/过期版本的旧安装包记录
+restoreDownloadState()
