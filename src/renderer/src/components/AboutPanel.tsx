@@ -1,23 +1,20 @@
 import React, { useEffect, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
-import { useStore } from '../store/useStore'
-import type { SystemInfo, UpdateCheckResult } from '@shared/types'
+import type { SystemInfo } from '@shared/types'
 
-const PROJECT_URL = 'https://gitee.com/explore/dbmanager?order=starred'
-const ISSUES_URL = 'https://gitee.com/explore/dbmanager?order=starred'
+const REPOS = [
+  { key: 'gitee', name: 'Gitee', url: 'https://gitee.com/yanjie001/gewu-db', label: 'gitee.com/yanjie001/gewu-db' },
+  { key: 'github', name: 'GitHub', url: 'https://github.com/a8233902/GewuDB', label: 'github.com/a8233902/GewuDB' }
+] as const
 
 /**
- * 设置 → 关于我们：应用版本 / 运行环境 / 数据目录 / 一键复制支持信息 /
- * 项目链接 / 检查更新。更新地址已内置，无需用户配置。
+ * 设置 → 关于我们：应用版本 / 运行环境 / 数据目录 / 一键复制支持信息 / 项目仓库。
  */
 export function AboutPanel() {
-  const { t, m } = useI18n()
-  const { settings, setSettings, toast } = useStore()
+  const { t } = useI18n()
   const [info, setInfo] = useState<SystemInfo | null>(null)
   const [copied, setCopied] = useState(false)
-  const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
-  const [checking, setChecking] = useState(false)
 
   useEffect(() => {
     void window.api.app.systemInfo().then(setInfo).catch(() => setInfo(null))
@@ -37,19 +34,6 @@ export function AboutPanel() {
     try { await navigator.clipboard.writeText(supportText) } catch { return }
     setCopied(true)
     setTimeout(() => setCopied(false), 1800)
-  }
-
-  const checkNow = async () => {
-    setChecking(true)
-    try { setUpdate(await window.api.app.checkUpdate()) } catch { setUpdate(null) }
-    setChecking(false)
-  }
-
-  const toggleAuto = async () => {
-    const s = useStore.getState().settings
-    const next = { ...s, autoCheckUpdate: s.autoCheckUpdate === false } as any
-    setSettings(next)
-    await window.api.app.saveSettings(next)
   }
 
   const open = (url: string) => void window.api.app.openExternal(url)
@@ -94,41 +78,19 @@ export function AboutPanel() {
     </div>
 
     <div className="opt-card">
-      <div className="form-section-title" style={{ marginTop: 0 }}>{t('项目与文档')}</div>
-      <div className="about-links">
-        <button type="button" className="about-link" onClick={() => open(PROJECT_URL)}>
-          <Icon name="database" size={16} /> <span>{t('Gitee 项目主页')}</span><Icon name="chevron" size={13} />
-        </button>
-        <button type="button" className="about-link" onClick={() => open(ISSUES_URL)}>
-          <Icon name="warning" size={16} /> <span>{t('问题反馈 / Issues')}</span><Icon name="chevron" size={13} />
-        </button>
-        <button type="button" className="about-link" onClick={() => window.api.app.openStorageDir('config').then(() => toast(t('已打开配置目录'), 'ok')).catch(() => toast(t('打开失败'), 'err'))}>
-          <Icon name="folder" size={16} /> <span>{t('打开配置与数据目录')}</span><Icon name="chevron" size={13} />
-        </button>
+      <div className="form-section-title" style={{ marginTop: 0 }}>{t('项目仓库')}</div>
+      <div className="about-repos">
+        {REPOS.map(r => (
+          <button key={r.key} type="button" className="about-repo" title={r.url} onClick={() => open(r.url)}>
+            <span className={`about-repo-icon ${r.key}`}><Icon name={r.key} size={18} /></span>
+            <span className="about-repo-text">
+              <span className="about-repo-name">{r.name}</span>
+              <span className="about-repo-url">{r.label}</span>
+            </span>
+            <Icon name="external" size={14} />
+          </button>
+        ))}
       </div>
-      <div className="hint-line" style={{ marginTop: 8 }}>{t('使用说明随安装包提供，也可在设置 → 存储中查看数据目录。')}</div>
-    </div>
-
-    <div className="opt-card">
-      <div className="form-section-title" style={{ marginTop: 0 }}>{t('检查更新')}</div>
-      <div className="hint-line" style={{ margin: '0 0 8px' }}>{t('更新地址已内置（读取仓库 update/latest.json），无需配置。发现新版本时启动会自动提醒并显示更新内容。')}</div>
-      <div className="about-update-row">
-        <label className="checkbox" style={{ margin: 0 }}>
-          <input type="checkbox" checked={settings.autoCheckUpdate !== false} onChange={() => void toggleAuto()} />
-          {t('启动时自动检查更新')}
-        </label>
-        <button type="button" className="btn" style={{ marginLeft: 'auto' }} disabled={checking} onClick={() => void checkNow()}>
-          <Icon name="refresh" size={13} /> {checking ? t('检查中…') : t('立即检查')}
-        </button>
-      </div>
-      {update && <div className={`about-update-state ${update.available ? 'has' : ''}`} style={{ marginTop: 10 }}>
-        <Icon name={update.available ? 'cloudDownload' : update.error ? 'warning' : 'check'} size={14} />
-        <span>{m(update.error || (update.available
-          ? t('发现新版本 v{v}', { v: update.latest })
-          : update.ignored
-            ? t('已忽略新版本 v{v}', { v: update.latest })
-            : t('已是最新版本 v{v}', { v: update.latest || update.current })))}</span>
-      </div>}
     </div>
 
     <div className="about-footer">{t('GewuDB · 本地优先，数据不出机')}</div>

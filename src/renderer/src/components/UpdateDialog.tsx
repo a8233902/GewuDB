@@ -173,7 +173,6 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
               </button>
             )}
           </div>
-          {!downloaded && <div className="hint-line" style={{ marginTop: 8 }}>{t('下载完成后不会自动安装，点击「重启并更新」后才会安装并重启。')}</div>}
         </>}
       </div>
       <div className="modal-foot">
