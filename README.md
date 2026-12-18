@@ -93,7 +93,8 @@
 - 数据保存在 `%APPDATA%\GewuDB\gewudb\`（连接、设置、偏好、查询、备份、日志），可在「选项 → 存储」更改到任意目录
 - 旧绿色版用户直接运行安装包即可：安装包与旧绿色版 `data\` 同目录时会自动迁移数据到标准位置；否则按使用说明在「选项 → 存储」里改到旧 `data` 目录，或把旧 `data\` 内容复制到 `%APPDATA%\GewuDB\gewudb\`
 # 完整打包（推荐：先编译源码，再生成 NSIS 安装包）
-npm run typecheck && npm run build && npm run dist:win
+npm run build 
+npm run dist:win
 
 ### 方式 B：运行源码（开发模式）
 
