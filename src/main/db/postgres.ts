@@ -5,7 +5,7 @@ import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql,
 import { bi } from '../../shared/i18n'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
-  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem
+  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, TableProperties
 } from '../../shared/types'
 
 const SYSTEM_DBS = new Set(['postgres', 'template0', 'template1'])
@@ -230,6 +230,46 @@ export class PostgresAdapter extends BaseAdapter {
     })
     if (primaryKeys.length) defs.push(`PRIMARY KEY (${primaryKeys.map(q).join(', ')})`)
     return `CREATE TABLE ${q(database)}.${q(name)} (\n  ${defs.join(',\n  ')}\n);`
+  }
+
+  /** 表属性：pg_class 统计 + 触发器；database 参数在本适配器里是 schema 名 */
+  override async tableProperties(database: string, table: string): Promise<TableProperties> {
+    const base = await super.tableProperties(database, table)
+    const num = (v: any) => (v === null || v === undefined || v === '' ? undefined : Number(v))
+    try {
+      const r = await this.q<any>(
+        `SELECT c.reltuples::bigint AS rows_est,
+                pg_total_relation_size(c.oid) AS total_size,
+                pg_relation_size(c.oid) AS data_size,
+                pg_indexes_size(c.oid) AS index_size,
+                obj_description(c.oid) AS comment,
+                am.amname AS engine
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_am am ON am.oid = c.relam
+         WHERE n.nspname = $1 AND c.relname = $2`, [database, table])
+      const row: any = r.rows[0]
+      if (row) {
+        base.rowCount = num(row.rows_est) !== undefined && Number(row.rows_est) >= 0 ? Number(row.rows_est) : undefined
+        base.totalSize = num(row.total_size)
+        base.dataSize = num(row.data_size)
+        base.indexSize = num(row.index_size)
+        base.comment = row.comment || undefined
+        base.engine = row.engine || undefined
+      }
+    } catch (e) { log.warn('postgres', e); /* ignore */ }
+    try {
+      const r = await this.q<any>(
+        `SELECT t.tgname AS name, pg_get_triggerdef(t.oid) AS def
+         FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal
+         ORDER BY t.tgname`, [database, table])
+      base.triggers = r.rows.map((x: any) => ({ name: x.name, statement: x.def || '' }))
+      base.supported.triggers = true
+    } catch (e) { log.warn('postgres', e); /* ignore */ }
+    return base
   }
 
   async query(sqlText: string, database?: string): Promise<QueryResult> {

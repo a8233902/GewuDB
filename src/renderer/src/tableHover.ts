@@ -105,7 +105,7 @@ const DDL_KEYWORDS = new Set((
 ).toUpperCase().split(' '))
 const DDL_TOKEN = /(`[^`]*`|"[^"]*"|\[[^\]]*\]|'(?:[^']|'')*')|([A-Za-z_][\w$]*)/g
 
-const highlightDdl = (ddl: string): string => {
+export const highlightDdl = (ddl: string): string => {
   let out = ''
   let last = 0
   DDL_TOKEN.lastIndex = 0
@@ -124,7 +124,7 @@ const highlightDdl = (ddl: string): string => {
  * 在已着色的 DOM 上按文本节点包 <mark>，不破坏外层的着色 span。
  * 匹配域是 textContent（着色后换行仍是真实换行符），跨节点的命中按节点分段各自包一层。
  */
-const markMatches = (root: HTMLElement, needle: string): number => {
+export const markMatches = (root: HTMLElement, needle: string): number => {
   const nodes: { node: Text; start: number }[] = []
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   let offset = 0

@@ -3,7 +3,7 @@ import { log } from '../services/log'
 import { BaseAdapter, makeResult, sanitizeRows, columnsOf, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse, type MaintainResult } from './base'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
-  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo, ObjectDependency
+  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo, ObjectDependency, TableProperties
 } from '../../shared/types'
 import { bi } from '../../shared/i18n'
 
@@ -355,6 +355,58 @@ export class MysqlAdapter extends BaseAdapter {
       charset,
       collation
     }
+  }
+
+  /** 表属性：information_schema.TABLES 全字段 + TRIGGERS，字段/索引/外键/DDL 复用 tableMeta */
+  override async tableProperties(database: string, table: string): Promise<TableProperties> {
+    const base = await super.tableProperties(database, table)
+    const num = (v: any) => (v === null || v === undefined || v === '' ? undefined : Number(v))
+    const dt = (v: any) => {
+      if (!v) return undefined
+      const d = v instanceof Date ? v : new Date(v)
+      return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('sv-SE').replace('T', ' ')
+    }
+    try {
+      const [rows] = await this.exec(
+        `SELECT TABLE_COMMENT, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, ENGINE,
+                CREATE_TIME, UPDATE_TIME, TABLE_COLLATION, ROW_FORMAT,
+                AVG_ROW_LENGTH, MAX_DATA_LENGTH, AUTO_INCREMENT, DATA_FREE
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+        [database, table]
+      )
+      const r: any = (rows as any[])[0]
+      if (r) {
+        base.comment = r.TABLE_COMMENT || undefined
+        base.rowCount = num(r.TABLE_ROWS)
+        base.dataSize = num(r.DATA_LENGTH)
+        base.indexSize = num(r.INDEX_LENGTH)
+        base.totalSize = (base.dataSize ?? 0) + (base.indexSize ?? 0) || undefined
+        base.engine = r.ENGINE || undefined
+        base.createdAt = dt(r.CREATE_TIME)
+        base.updatedAt = dt(r.UPDATE_TIME)
+        base.collation = r.TABLE_COLLATION || base.collation
+        base.rowFormat = r.ROW_FORMAT || undefined
+        base.avgRowLength = num(r.AVG_ROW_LENGTH)
+        base.maxDataLength = num(r.MAX_DATA_LENGTH)
+        base.autoIncrement = num(r.AUTO_INCREMENT)
+        base.dataFree = num(r.DATA_FREE)
+      }
+    } catch (e) { log.warn('mysql', e); /* 权限不足时只显示基础信息 */ }
+    try {
+      const [rows] = await this.exec(
+        `SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT
+         FROM information_schema.TRIGGERS
+         WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ?
+         ORDER BY TRIGGER_NAME`,
+        [database, table]
+      )
+      base.triggers = (rows as any[]).map(r => ({
+        name: r.TRIGGER_NAME, timing: r.ACTION_TIMING, event: r.EVENT_MANIPULATION, statement: r.ACTION_STATEMENT || ''
+      }))
+      base.supported.triggers = true
+    } catch (e) { log.warn('mysql', e); /* ignore */ }
+    base.supported.foreignKeys = base.kind === 'table'
+    return base
   }
 
   async query(sql: string, database?: string): Promise<QueryResult> {

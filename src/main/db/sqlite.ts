@@ -6,7 +6,7 @@ import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql 
 import { bi } from '../../shared/i18n'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
-  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem
+  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, TableProperties
 } from '../../shared/types'
 
 let SQL: SqlJsStatic | null = null
@@ -162,6 +162,27 @@ export class SqliteAdapter extends BaseAdapter {
     let ddl = ''
     try { ddl = await this.objectDefinition('main', (kind as any)?.type === 'view' ? 'view' : 'table', table) } catch (e) { log.warn('sqlite', e); /* ignore */ }
     return { name: table, kind: (kind as any)?.type === 'view' ? 'view' : 'table', columns, primaryKeys: columns.filter(c => c.primaryKey).map(c => c.name), indexes, foreignKeys, ddl }
+  }
+
+  /** 表属性：行数 COUNT + dbstat 大小（可用时）+ sqlite_master 触发器 */
+  override async tableProperties(database: string, table: string): Promise<TableProperties> {
+    const base = await super.tableProperties(database, table)
+    try {
+      const r = this.exec(`SELECT COUNT(*) AS n FROM ${quoteIdent(table)}`)
+      base.rowCount = Number(r.rows[0]?.n) || 0
+    } catch (e) { log.warn('sqlite', e); /* ignore */ }
+    try {
+      const r = this.exec(`SELECT SUM(pgsize) AS s FROM dbstat WHERE name = ?`, [table])
+      const s = Number(r.rows[0]?.s)
+      if (Number.isFinite(s) && s > 0) { base.dataSize = s; base.totalSize = s }
+    } catch { /* dbstat 未编译时跳过大小 */ }
+    try {
+      const r = this.exec(
+        `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? ORDER BY name`, [table])
+      base.triggers = r.rows.map((x: any) => ({ name: x.name, statement: x.sql || '' }))
+      base.supported.triggers = true
+    } catch (e) { log.warn('sqlite', e); /* ignore */ }
+    return base
   }
 
   async query(sqlText: string, _database?: string): Promise<QueryResult> {

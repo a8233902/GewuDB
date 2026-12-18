@@ -5,7 +5,7 @@ import { bi } from '../../shared/i18n'
 import type {
   CheckConstraint,
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
-  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem
+  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, TableProperties
 } from '../../shared/types'
 
 const SYSTEM_DBS = new Set(['master', 'tempdb', 'model', 'msdb'])
@@ -376,6 +376,63 @@ export class MSSqlAdapter extends BaseAdapter {
     if (/decimal|numeric/i.test(t)) return `${t}(${c.NUM_PREC ?? 18},${c.NUM_SCALE ?? 0})`
     if (/^(datetime2|time|datetimeoffset)$/i.test(t) && c.NUM_SCALE != null) return `${t}(${c.NUM_SCALE})`
     return t
+  }
+
+  /** 表属性：sys.tables + 分区统计（大小/行数）+ sys.triggers */
+  override async tableProperties(database: string, table: string): Promise<TableProperties> {
+    const base = await super.tableProperties(database, table)
+    const [schema, name] = this.split(table)
+    const db = quoteIdent(database)
+    const num = (v: any) => (v === null || v === undefined || v === '' ? undefined : Number(v))
+    const dt = (v: any) => {
+      if (!v) return undefined
+      const d = v instanceof Date ? v : new Date(v)
+      return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('sv-SE').replace('T', ' ')
+    }
+    try {
+      const r = await this.req()
+        .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
+        .query<any>(`SELECT t.create_date, t.modify_date,
+                            CAST(ep.value AS nvarchar(4000)) AS comment,
+                            (SELECT SUM(p.rows) FROM ${db}.sys.partitions p
+                              WHERE p.object_id = t.object_id AND p.index_id IN (0,1)) AS row_count,
+                            (SELECT SUM(a.total_pages) * 8 * 1024 FROM ${db}.sys.partitions p
+                              JOIN ${db}.sys.allocation_units a ON a.container_id = p.partition_id
+                              WHERE p.object_id = t.object_id) AS total_size,
+                            (SELECT SUM(a.used_pages) * 8 * 1024 FROM ${db}.sys.partitions p
+                              JOIN ${db}.sys.allocation_units a ON a.container_id = p.partition_id
+                              WHERE p.object_id = t.object_id AND p.index_id IN (0,1)) AS data_size
+                     FROM ${db}.sys.tables t
+                     JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
+                     LEFT JOIN ${db}.sys.extended_properties ep
+                       ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
+                     WHERE s.name = @schema AND t.name = @table`)
+      const row: any = r.recordset[0]
+      if (row) {
+        base.createdAt = dt(row.create_date)
+        base.updatedAt = dt(row.modify_date)
+        base.comment = row.comment || undefined
+        base.rowCount = num(row.row_count)
+        base.totalSize = num(row.total_size)
+        base.dataSize = num(row.data_size)
+        if (base.totalSize !== undefined && base.dataSize !== undefined) {
+          base.indexSize = Math.max(0, base.totalSize - base.dataSize)
+        }
+      }
+    } catch (e) { log.warn('mssql', e); /* 视图或权限不足时只显示基础信息 */ }
+    try {
+      const r = await this.req()
+        .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
+        .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def
+                     FROM ${db}.sys.triggers tr
+                     JOIN ${db}.sys.tables t ON t.object_id = tr.parent_id
+                     JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
+                     WHERE s.name = @schema AND t.name = @table AND tr.is_ms_shipped = 0
+                     ORDER BY tr.name`)
+      base.triggers = r.recordset.map((x: any) => ({ name: x.name, statement: x.def || '' }))
+      base.supported.triggers = true
+    } catch (e) { log.warn('mssql', e); /* ignore */ }
+    return base
   }
 
   async query(sqlText: string, database?: string): Promise<QueryResult> {

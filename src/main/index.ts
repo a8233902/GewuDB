@@ -436,6 +436,7 @@ function registerIpc(): void {
   handle('meta:databases', async (_e, id: string) => (await ensureConnected(id)).listDatabases())
   handle('meta:objects', async (_e, id: string, database: string) => (await ensureConnected(id)).listObjects(database))
   handle('meta:tableMeta', async (_e, id: string, database: string, table: string) => (await ensureConnected(id)).tableMeta(database, table))
+  handle('meta:tableProperties', async (_e, id: string, database: string, table: string) => (await ensureConnected(id)).tableProperties(database, table))
   // 表名 → 库名（未绑定默认库时补全字段用，一条系统表查询替代扫描全部库）
   handle('meta:locateTable', async (_e, id: string, table: string) => (await ensureConnected(id)).locateTable(table))
   // 全库表名索引（编辑器补全的数据源，一次查询替代逐库拉对象）

@@ -4,6 +4,7 @@ import { useStore, tableKey } from '../store/useStore'
 import { useI18n, tPlain } from '../i18n'
 import { DataGrid } from './DataGrid'
 import { DocTreeView } from './DocTreeView'
+import { TablePropertiesPanel } from './TablePropertiesPanel'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import type { DataPageResult, TablePref, FilterCondition, FilterGroup, FilterOp, SortKey } from '@shared/types'
 import { adoptResult } from '../resultWire'
@@ -153,6 +154,19 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const sortBtnRef = useRef<HTMLButtonElement>(null)
   const sortPopRef = useRef<HTMLDivElement>(null)
   const [filterOpen, setFilterOpen] = useState(false)
+  /** 表属性右侧面板：点工具条「表属性」开关，点面板关闭收起（宽度单独记忆） */
+  const [propsOpen, setPropsOpen] = useState(false)
+  /** 关闭动画期间面板仍挂载（宽度收拢），动画结束再卸载，避免网格瞬间跳变 */
+  const [propsClosing, setPropsClosing] = useState(false)
+  const propsCloseTimer = useRef<number | null>(null)
+  const setPropsPanel = (open: boolean) => {
+    if (propsCloseTimer.current) { window.clearTimeout(propsCloseTimer.current); propsCloseTimer.current = null }
+    if (open) { setPropsClosing(false); setPropsOpen(true) }
+    else if (propsOpen) {
+      setPropsClosing(true)
+      propsCloseTimer.current = window.setTimeout(() => { setPropsOpen(false); setPropsClosing(false) }, 190)
+    }
+  }
   const [formDraft, setFormDraft] = useState<Record<string, string>>({})
   const { settings, tableMeta, toast } = useStore()
   const { t, m } = useI18n()
@@ -1024,6 +1038,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
   return (
     <div className="query-body tdata" ref={rootRef}>
+     <div className="tdata-main">
       {/* 工具栏：表数据窗口（文本▾ / 筛选 / 排序 / 导入 / 导出 / 数据生成） */}
       <div className="tdata-bar">
         <button className={`tb-btn ${filterOpen || applied.length ? 'on' : ''} ${filterOpen ? 'open' : ''}`} onClick={() => setFilterOpen(v => !v)} title={t('筛选')}>
@@ -1041,6 +1056,10 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         <div style={{ flex: 1 }} />
         {loading && <span className="spinner" />}
         <span className="tb-hint">{loading && !columns.length ? t('读取中…') : t('{n} 列', { n: columns.length })}</span>
+        <button className={`tb-btn ${propsOpen && !propsClosing ? 'active' : ''}`} aria-pressed={propsOpen && !propsClosing}
+          onClick={() => setPropsPanel(!(propsOpen && !propsClosing))} title={t('表属性')}>
+          <Icon name="info" size={13} /> {t('表属性')}
+        </button>
       </div>
 
       {/* 筛选面板（点击「筛选」展开，结构对齐：每行 勾选 / 字段 / 运算符 / 值 / and-or，
@@ -1315,6 +1334,9 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           <button className="btn ghost" disabled={!sorts.length} onClick={() => { setSorts([]); setPage(1) }}>{t('移除全部')}</button>
         </div>
       </div>}
+     </div>
+     {propsOpen && <TablePropertiesPanel connId={connId} database={database} table={table}
+       closing={propsClosing} onClose={() => setPropsPanel(false)} />}
     </div>
   )
 

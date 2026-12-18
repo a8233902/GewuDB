@@ -5,7 +5,7 @@ import { bi } from '../../shared/i18n'
 import { buildFilterTree, treeToMongo, splitFilterList } from '../../shared/filters'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
-  ColumnDef, TableDesignPlan, IndexMeta, DbUser, ServerStatusItem, FilterCondition
+  ColumnDef, TableDesignPlan, IndexMeta, DbUser, ServerStatusItem, FilterCondition, TableProperties
 } from '../../shared/types'
 
 const SYSTEM_DBS = new Set(['admin', 'local', 'config'])
@@ -124,6 +124,21 @@ export class MongoAdapter extends BaseAdapter {
       indexes = idx.map(i => ({ name: i.name || '', columns: Object.keys(i.key || {}), unique: !!i.unique, primary: i.name === '_id_' }))
     } catch (e) { log.warn('mongodb', e); /* 权限不足时忽略 */ }
     return { name: collection, kind: 'collection', columns, primaryKeys: ['_id'], rowCount: count, indexes, foreignKeys: [] }
+  }
+
+  /** 表属性：collStats 给行数/大小；无 DDL/外键/触发器概念，面板显示暂不支持 */
+  override async tableProperties(database: string, table: string): Promise<TableProperties> {
+    const base = await super.tableProperties(database, table)
+    try {
+      const s: any = await this.db(database).command({ collStats: table })
+      if (typeof s.count === 'number') base.rowCount = s.count
+      if (typeof s.size === 'number') base.dataSize = s.size
+      if (typeof s.totalIndexSize === 'number') base.indexSize = s.totalIndexSize
+      if (typeof s.storageSize === 'number') base.totalSize = s.storageSize + (s.totalIndexSize || 0)
+      if (typeof s.avgObjSize === 'number') base.avgRowLength = Math.round(s.avgObjSize)
+    } catch (e) { log.warn('mongodb', e); /* ignore */ }
+    base.supported = { ddl: false, indexes: true, foreignKeys: false, triggers: false }
+    return base
   }
 
   async query(sql: string, database?: string): Promise<QueryResult> {

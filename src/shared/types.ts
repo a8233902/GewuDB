@@ -117,6 +117,53 @@ export interface TableMeta {
   collation?: string
 }
 
+/** 触发器元数据（表属性面板） */
+export interface TableTriggerMeta {
+  name: string
+  /** BEFORE / AFTER / INSTEAD OF 等（数据库给什么显示什么） */
+  timing?: string
+  /** INSERT / UPDATE / DELETE */
+  event?: string
+  /** 触发器体 / 定义 SQL（可能为空） */
+  statement?: string
+}
+
+/**
+ * 表属性（右侧面板）：表信息 + DDL + 字段 + 索引 + 外键 + 触发器，一次取回。
+ * 各数据库能给多少给多少：拿不到的数值字段留空（面板不显示该行），
+ * 整个页签不支持时 supported 对应项为 false（面板显示「暂不支持」）。
+ */
+export interface TableProperties {
+  name: string
+  database: string
+  kind: 'table' | 'view' | 'collection'
+  comment?: string
+  ddl?: string
+  columns: ColumnMeta[]
+  indexes: IndexMeta[]
+  foreignKeys: ForeignKeyMeta[]
+  triggers: TableTriggerMeta[]
+  /** 估算行数 */
+  rowCount?: number
+  /** 总大小（字节，数据 + 索引） */
+  totalSize?: number
+  /** 数据长度（字节） */
+  dataSize?: number
+  /** 索引长度（字节） */
+  indexSize?: number
+  engine?: string
+  createdAt?: string
+  updatedAt?: string
+  collation?: string
+  charset?: string
+  rowFormat?: string
+  avgRowLength?: number
+  maxDataLength?: number
+  autoIncrement?: number
+  dataFree?: number
+  supported: { ddl: boolean; indexes: boolean; foreignKeys: boolean; triggers: boolean }
+}
+
 /** 表设计器中的字段定义 */
 export interface ColumnDef {
   name: string
@@ -955,6 +1002,8 @@ export interface IpcApi {
     databases(connId: string): Promise<string[]>
     objects(connId: string, database: string): Promise<DbObject[]>
     tableMeta(connId: string, database: string, table: string): Promise<TableMeta>
+    /** 表属性面板：表信息 / DDL / 字段 / 索引 / 外键 / 触发器一次取回 */
+    tableProperties(connId: string, database: string, table: string): Promise<TableProperties>
     /** 表名 → 所属库（未绑定默认库时，编辑器补字段靠它一次定位，不再扫全部库） */
     locateTable(connId: string, table: string): Promise<string>
     /** 全库表名索引（补全数据源；不支持的类型返回 null，调用方回落到逐库拉取） */

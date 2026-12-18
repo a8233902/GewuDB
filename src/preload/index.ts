@@ -19,6 +19,7 @@ const api: IpcApi = {
     databases: id => invoke('meta:databases', id),
     objects: (id, db) => invoke('meta:objects', id, db),
     tableMeta: (id, db, table) => invoke('meta:tableMeta', id, db, table),
+    tableProperties: (id, db, table) => invoke('meta:tableProperties', id, db, table),
     locateTable: (id, table) => invoke('meta:locateTable', id, table),
     tableIndex: id => invoke('meta:tableIndex', id)
   },

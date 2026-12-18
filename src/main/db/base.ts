@@ -1,6 +1,6 @@
 import type {
   ConnectionConfig, DbObject, TableMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
-  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo,
+  ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo, TableProperties,
   FilterCondition
 } from '../../shared/types'
 import { bi } from '../../shared/i18n'
@@ -154,6 +154,34 @@ export abstract class BaseAdapter {
    * 返回 null 表示该类型不支持，调用方回落到逐库拉取。
    */
   async tableIndex(): Promise<Array<{ database: string; name: string; kind: string; comment?: string }> | null> { return null }
+
+  /**
+   * 表属性（右侧面板）。默认实现只复用 tableMeta（字段/索引/外键/DDL），
+   * 表信息只有名称/库/注释/行数/排序规则；能查系统表的适配器各自覆盖补全。
+   */
+  async tableProperties(database: string, table: string): Promise<TableProperties> {
+    const meta = await this.tableMeta(database, table)
+    return {
+      name: meta.name || table,
+      database,
+      kind: meta.kind,
+      comment: meta.comment || undefined,
+      ddl: meta.ddl || undefined,
+      columns: meta.columns || [],
+      indexes: meta.indexes || [],
+      foreignKeys: meta.foreignKeys || [],
+      triggers: [],
+      rowCount: meta.rowCount,
+      collation: meta.collation || undefined,
+      charset: meta.charset || undefined,
+      supported: {
+        ddl: !!meta.ddl,
+        indexes: meta.kind !== 'collection' || (meta.indexes?.length ?? 0) > 0,
+        foreignKeys: meta.kind === 'table',
+        triggers: false
+      }
+    }
+  }
 
   /** 读取视图 / 存储过程 / 函数 / 触发器定义 */
   async objectDefinition(_database: string, _kind: string, _name: string): Promise<string> {

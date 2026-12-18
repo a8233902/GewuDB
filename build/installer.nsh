@@ -17,6 +17,10 @@
 ;    确认进程退出后才继续，避免卸载后软件仍在内存中运行、文件与数据删不干净。
 ;    electron-builder 默认的检测在 per-user 模式下按用户名过滤 tasklist，且交互式卸载要到
 ;    卸载执行阶段才检测；这里改用 nsProcess 按进程名检测，并在卸载一开始就执行。
+; 6. 「仅为我安装」时若用户把目录改到 Program Files 等受保护目录，进程未提权、无写权限，
+;    原来要到解压阶段才报 NSIS「不能打开要写入的文件」。这里在附加任务页离开时（交互式）
+;    和 customInit（静默）提前用探针文件检测 INSTDIR 可写性，不可写就友好拦截/明确失败；
+;    管理员进程（含「为所有用户安装」提权的内层实例、应用内更新提权启动）直接放行。
 
 !include "LogicLib.nsh"
 
@@ -59,6 +63,46 @@ Function GewuDBPickDefaultDir
     Pop $2
     Pop $1
     Exch $0
+FunctionEnd
+
+; 检测 $INSTDIR 是否可写，返回 "1"=可写 / "0"=不可写。
+; 管理员进程直接放行（含「为所有用户安装」提权的内层实例、应用内更新提权启动的安装包）。
+; 非管理员用探针文件实测：INSTDIR 已存在就在其中建探针；尚不存在则向上找最近的已存在
+; 祖先目录建探针（祖先可写时安装阶段建 INSTDIR 一般也能成功），探针用完即删。
+Function GewuDBInstDirWritable
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $2 "0"
+  ${if} ${UAC_IsAdmin}
+    StrCpy $2 "1"
+    Goto gw_writable_done
+  ${endIf}
+  StrCpy $0 $INSTDIR
+  gw_writable_loop:
+    ${if} ${FileExists} "$0\*.*"
+      ClearErrors
+      FileOpen $1 "$0\.gewudb-write-probe" w
+      ${ifNot} ${Errors}
+        FileWrite $1 "x"
+        FileClose $1
+        Delete "$0\.gewudb-write-probe"
+        StrCpy $2 "1"
+      ${endIf}
+      Goto gw_writable_done
+    ${endIf}
+    ${StdUtils.GetParentPath} $1 $0
+    ${if} $1 == ""
+    ${orIf} $1 == $0
+      Goto gw_writable_done
+    ${endIf}
+    StrCpy $0 $1
+    Goto gw_writable_loop
+  gw_writable_done:
+  StrCpy $0 $2
+  Pop $2
+  Pop $1
+  Exch $0
 FunctionEnd
 
 !endif
@@ -130,6 +174,27 @@ FunctionEnd
       ${endIf}
     ${endIf}
   ${endIf}
+
+  ; 静默安装提前拦截无写权限的安装目录（如 /S /D=C:\Program Files\GeWuDB 且未提权），
+  ; 避免解压到一半才失败、留半成品。已有 per-machine 安装时安装段会自动提权，不在这里拦；
+  ; 管理员进程（含应用内更新提权启动）由 GewuDBInstDirWritable 直接放行。
+  ; 交互式安装此时用户还没选目录，改在附加任务页离开时检测（见 GewuDBOptionsPageLeave）。
+  ${if} ${Silent}
+  ${andIfNot} ${UAC_IsAdmin}
+  ${andIf} $hasPerMachineInstallation != "1"
+    Call GewuDBInstDirWritable
+    Pop $R0
+    ${if} $R0 != "1"
+      DetailPrint "错误：安装目录 $INSTDIR 需要管理员权限，当前进程无写权限，安装已中止。请以管理员身份运行安装程序，或用 /D= 改选其他目录。"
+      MessageBox MB_OK|MB_ICONSTOP "安装目录需要管理员权限，当前进程无写权限，安装已中止：$\r$\n$INSTDIR$\r$\n$\r$\n请以管理员身份运行安装程序，或改选其他目录。" /SD IDOK
+      ${if} $gewudbTempReg == "1"
+        DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+        DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" GewuDBDefaultHint
+      ${endIf}
+      SetErrorLevel 5
+      Quit
+    ${endIf}
+  ${endIf}
 !macroend
 !macro customPageAfterChangeDir
   !insertmacro MUI_PAGE_INIT
@@ -166,6 +231,15 @@ FunctionEnd
       StrCpy $gewudbCreateDesktopShortcut "1"
     ${else}
       StrCpy $gewudbCreateDesktopShortcut "0"
+    ${endif}
+    ; 「仅为我安装」选了 Program Files 等受保护目录时进程未提权、无写权限，
+    ; 在这里友好拦截并停留在本页，让用户返回改目录，而不是解压时报 NSIS 原始错误。
+    ; 管理员进程（为所有用户安装的提权内层实例）直接放行。
+    Call GewuDBInstDirWritable
+    Pop $0
+    ${if} $0 != "1"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "所选安装目录需要管理员权限：$\r$\n$INSTDIR$\r$\n$\r$\n当前选择的是“仅为我安装”，无法写入该目录（如 Program Files）。请单击“上一步”改选其他目录；或取消安装后重新运行，并在安装模式页选择“为所有用户安装”。"
+      Abort
     ${endif}
   FunctionEnd
 !macroend
