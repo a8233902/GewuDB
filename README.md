@@ -2,7 +2,7 @@
 
 一款本地优先的跨平台桌面数据库管理工作台，支持 **MySQL / SQL Server / MongoDB / Redis**，并内置 **PostgreSQL / SQLite** 适配器。覆盖连接管理、SQL 查询、数据浏览编辑、导入导出、备份还原、结构 / 数据同步、数据生成、数据字典、服务器监控与软件更新等高频场景。
 
-界面按桌面端习惯设计：自绘标题栏与可拖拽侧栏、13 套配色主题、多档圆角 / 密度 / 字体、中英文即时切换；提供单文件绿色版、绿色目录版与 NSIS 安装包三种形态。
+界面按桌面端习惯设计：自绘标题栏与可拖拽侧栏、13 套配色主题、多档圆角 / 密度 / 字体、中英文即时切换；提供 NSIS 安装版（推荐，支持应用内静默升级）。
 
 > 全部业务数据保存在本机数据目录，不上传、不联网；仅「检查更新」会上网读取仓库内的版本清单（可在选项中关闭启动自动检查）。
 
@@ -77,7 +77,7 @@
 ### 检查更新与关于
 - 清单地址内置（Gitee 国内源 / GitHub 境外源，按网络可达性自动选择），启动约 3 秒后自动检查，有新版本时弹窗展示版本号与更新说明（同版本一次运行只提醒一次）
 - **后台下载**：流式下载安装包到系统「下载」目录并显示进度，可取消，关闭弹窗后继续；下载记录持久化（可断点续用已下载的包）
-- **重启并更新**：下载完成后由用户点击触发安装——单文件绿色版 / 绿色目录版通过外部 PowerShell 助手在应用退出后备份并替换 exe；NSIS 安装版静默安装。失败时可重试，不会静默丢失应用
+- **重启并更新**：下载完成后由用户点击触发安装——以 `/S --updated --force-run` 静默运行 NSIS 安装包，覆盖安装到原目录、保留用户数据，安装完成后自动重启应用；安装到 Program Files 等受保护目录时通过 UAC 提权。失败时可重试，不会静默丢失应用
 - **忽略此版本**、**重新检查**；开发模式或不可写目录会给出明确错误
 - **关于我们**：版本 / Electron / Node.js / Chromium / 操作系统 / 系统架构 / 数据目录，一键复制支持信息；「支持服务」提供 Gitee、GitHub 仓库入口与 **微信交流群**（腾讯文档入群二维码）入口
 
@@ -85,12 +85,15 @@
 
 ## 快速开始
 
-### 方式 A：绿色版（免安装）
+### 方式 A：NSIS 安装版（推荐）
 
-- 单文件便携版：`GewuDB-<版本>-portable.exe`，放进专用文件夹双击运行
-- 绿色目录版：解压 `GewuDB-<版本>-green-x64.zip`，运行 `GewuDB.exe`（保留 `gewudb.portable` 标记文件）
-
-数据写在程序所在目录旁：`data/`（连接、设置、偏好、查询、备份、日志）与 `userdata/`（Chromium 缓存与单实例锁）。整个文件夹可直接拷走；仅 `data/config/.key.os` 绑定本机凭据，跨机器后需重新填写连接密码。
+- 下载 `GewuDB-Setup-<版本>.exe` 双击安装：默认安装到非 C 盘（如 `D:\GewuDB`，自动选择首个可用的非系统固定磁盘；修改安装目录时若未包含 `GewuDB` 子目录会自动补上）。可选「仅为我安装」（免管理员权限）或「为所有用户安装」（需要 UAC）
+- 安装向导的「选择附加任务」页可勾选「创建桌面快捷方式」（默认勾选）；开始菜单快捷方式自动创建
+- 可在 Windows「设置 → 应用」中卸载；卸载首页的「删除应用数据」复选框默认勾选，取消勾选则保留用户数据
+- 数据保存在 `%APPDATA%\GewuDB\gewudb\`（连接、设置、偏好、查询、备份、日志），可在「选项 → 存储」更改到任意目录
+- 旧绿色版用户直接运行安装包即可：安装包与旧绿色版 `data\` 同目录时会自动迁移数据到标准位置；否则按使用说明在「选项 → 存储」里改到旧 `data` 目录，或把旧 `data\` 内容复制到 `%APPDATA%\GewuDB\gewudb\`
+# 完整打包（推荐：先编译源码，再生成 NSIS 安装包）
+npm run typecheck && npm run build && npm run dist:win
 
 ### 方式 B：运行源码（开发模式）
 
@@ -109,8 +112,7 @@ npm run dev
 npm run typecheck      # TypeScript 类型检查（web + node 两份配置）
 npm run build          # electron-vite 构建到 out/
 npm run dist:win       # Windows NSIS 安装包 → dist/GewuDB-Setup-<版本>.exe
-npm run dist:portable  # Windows 单文件便携版 → dist/GewuDB-<版本>-portable.exe
-npm run dist:dir       # Windows 免安装目录 → dist/win-unpacked/
+npm run dist:dir       # Windows 免安装目录（调试用）→ dist/win-unpacked/
 ```
 
 构建产物输出在 `dist/`，已被 `.gitignore` 忽略。发布新版时同步修改 `package.json` 的 `version` 与 `update/latest.json` 清单。
@@ -126,7 +128,7 @@ npm run dist:dir       # Windows 免安装目录 → dist/win-unpacked/
 | UI | React 18、Zustand、CodeMirror 6（SQL 编辑器） |
 | 数据库驱动 | mysql2、mssql、mongodb、redis、pg、sql.js（SQLite，WASM，无原生依赖） |
 | 网络 / 文件 | ssh2（SSH 隧道）、内置 HTTP CONNECT 隧道、xlsx、fast-xml-parser |
-| 打包 | electron-builder（NSIS / portable / dir） |
+| 打包 | electron-builder（NSIS 安装包 / dir） |
 
 ## 项目结构
 
@@ -145,7 +147,7 @@ db-studio/
       *.ts                 外观令牌、SQL 格式化、快捷键、i18n 等工具
     shared/                主 / 渲染进程共享类型、i18n 文案、生成器元数据
   update/latest.json       版本清单（检查更新读取）
-  build/                   图标、portable 标记、安装包资源
+  build/                   图标、NSIS 安装器自定义脚本 installer.nsh
   scripts/                 构建辅助脚本
   使用说明.md              完整中文使用手册（含部分英文 Quick Start）
   README.md
@@ -153,7 +155,7 @@ db-studio/
 
 ## 数据与隐私
 
-- 默认数据根目录：`%APPDATA%\GewuDB\gewudb\`（可在「选项 → 存储」更改，或随绿色版放在程序目录旁）
+- 默认数据根目录：`%APPDATA%\GewuDB\gewudb\`（可在「选项 → 存储」更改）
 - 目录约定：`config/`（连接、设置、偏好、历史、密钥、下载记录）、`queries/`、`logs/`、`backups/`、`sql/`、`temp/`
 - 连接密码经 AES-256-GCM 加密后落盘，密钥由操作系统凭据保护
 - 除检查更新外不发起任何网络请求；不使用统计 / 遥测

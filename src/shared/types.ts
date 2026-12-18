@@ -1170,8 +1170,8 @@ mapping: {
     cancelUpdateDownload(): Promise<void>
     /** 查询当前下载状态（重开弹窗时恢复进度 / 完成态） */
     updateDownloadState(): Promise<UpdateDownloadState>
-    /** 用户点击「重启并更新」后安装已下载的安装包；成功后应用退出，由助手进程替换并重启 */
-    installUpdate(path: string): Promise<void>
+    /** 用户点击「重启并更新」后安装已下载的安装包；成功后应用退出，由助手进程替换并重启。version 为清单声明的最新版本，用于校验安装包没拿错 */
+    installUpdate(path: string, version?: string): Promise<void>
     /** 应用与运行环境信息（关于我们页） */
     systemInfo(): Promise<SystemInfo>
     openExternal(url: string): Promise<void>

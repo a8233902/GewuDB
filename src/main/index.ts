@@ -58,6 +58,10 @@ protocol.registerSchemesAsPrivileged([{
   privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
 }])
 
+// 与 NSIS 安装包创建的快捷方式（AppUserModelID = build.appId）保持一致：
+// 任务栏固定、通知归属、单实例窗口都靠它认出同一个应用。
+app.setAppUserModelId('com.gewudb.app')
+
 /**
  * 关掉 Chromium 的 Win11 Fluent 滚动条（含覆盖式）。
  *
@@ -1252,9 +1256,9 @@ function registerIpc(): void {
   handle('update:cancelDownload', () => { cancelUpdateDownload() })
   handle('update:downloadState', () => downloadState())
   /** 用户点击「重启并更新」后安装：校验路径来自下载服务，随后应用退出、助手替换并重启 */
-  handle('update:install', async (_e, p: string) => {
+  handle('update:install', async (_e, p: string, version?: string) => {
     if (!isDownloadedFile(p)) throw new Error('无效的安装包路径')
-    await installUpdate(p)
+    await installUpdate(p, typeof version === 'string' ? version : undefined)
   })
   /** 关于我们：版本 + 运行环境信息 */
   handle('app:systemInfo', () => ({

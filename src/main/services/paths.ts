@@ -1,15 +1,14 @@
 import { app } from 'electron'
-import { accessSync, constants, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
-import { applyPortableUserData, portableDir } from './portable'
+import { accessSync, constants, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 /**
- * 绿色模式必须在**模块加载期**生效，而不是等 index.ts 里调用：
+ * 旧绿色版数据接管必须在**模块加载期**生效，而不是等 index.ts 里调用：
  * store.ts 顶层就把 `cfgFile('connections.json')` 之类的绝对路径存进了常量，
  * 那些常量在 import 阶段求值，早于 index.ts 的任何语句。
- * paths 是所有存储路径的唯一入口，在这里把 userData 定下来最保险（setPath 幂等）。
+ * paths 是所有存储路径的唯一入口，在这里把旧数据搬好最保险。
  */
-applyPortableUserData()
+adoptLegacyGreenData()
 
 /**
  * 统一存储位置（用户可指定）。
@@ -51,10 +50,62 @@ function pointerFile(): string {
 }
 
 function defaultRoot(): string {
-  // 绿色模式：默认根目录就在程序目录的 data/ 下，整个文件夹拷走即带走全部连接、查询与偏好
-  const portable = portableDir()
-  if (portable) return join(portable, 'data')
   return join(app.getPath('userData'), 'gewudb')
+}
+
+/**
+ * 旧绿色版（免安装版）数据的一次性接管（仅打包后的 NSIS 安装版首次启动时生效）：
+ * 旧绿色版把数据写在程序目录旁的 `data\`，自定义数据目录指针写在 `userdata\gewudb-paths.json`。
+ * 如果 NSIS 安装目录正好是旧绿色版目录（或安装包就放在旧绿色版目录里，见 build/installer.nsh），
+ * 而标准数据目录 `%APPDATA%\GewuDB\gewudb` 里还没有连接配置，就把旧数据搬到标准位置：
+ * 老用户装完新版直接能看到原来的连接、查询与备份；同时把数据搬离安装目录，后续覆盖升级不会误删。
+ * 已有数据目录指针（用户主动设置过存储位置）或已有连接配置时不动任何东西。
+ * 失败只记控制台，绝不打断启动。
+ */
+function adoptLegacyGreenData(): void {
+  if (!app.isPackaged) return
+  try {
+    const userData = app.getPath('userData')
+    const pointer = join(userData, 'gewudb-paths.json')
+    if (existsSync(pointer)) return
+    const exeDir = dirname(process.execPath)
+
+    // 旧绿色版的自定义数据目录指针：<程序目录>\userdata\gewudb-paths.json
+    const legacyPointer = join(exeDir, 'userdata', 'gewudb-paths.json')
+    if (existsSync(legacyPointer)) {
+      try {
+        const raw = JSON.parse(readFileSync(legacyPointer, 'utf8')) as { root?: string }
+        const root = typeof raw?.root === 'string' ? raw.root.trim() : ''
+        if (root && isAbsolute(root) && usable(root)) {
+          mkdirSync(userData, { recursive: true })
+          writeFileSync(pointer, JSON.stringify({ root: resolve(root) }, null, 2), 'utf8')
+          return
+        }
+      } catch { /* 指针损坏：继续尝试接管 data 目录 */ }
+    }
+
+    const legacyData = join(exeDir, 'data')
+    if (!existsSync(join(legacyData, 'config'))) return
+    const target = join(userData, 'gewudb')
+    if (existsSync(join(target, 'config', 'connections.json'))) return
+    mkdirSync(userData, { recursive: true })
+
+    // 标准目录还不存在或为空：优先直接改名（同盘瞬时完成，并把数据搬离安装目录）
+    let moved = false
+    try {
+      if (!existsSync(target)) {
+        renameSync(legacyData, target)
+        moved = true
+      } else if (readdirSync(target).length === 0) {
+        rmdirSync(target)
+        renameSync(legacyData, target)
+        moved = true
+      }
+    } catch { /* 跨盘 / 被占用：退回复制合并 */ }
+    if (!moved) cpSync(legacyData, target, { recursive: true, force: false, errorOnExist: false })
+  } catch (e) {
+    console.error('[storage] adopt legacy portable data failed', e)
+  }
 }
 
 function readPointer(): string | null {

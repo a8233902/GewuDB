@@ -1,6 +1,0 @@
-GewuDB portable (green) package marker.
-
-Keep this file next to GewuDB.exe.
-While it exists, GewuDB stores connections, settings, logs and backups in a
-"data" folder beside the executable instead of %APPDATA%, so you can copy or
-move the whole folder to another machine or USB drive and keep everything.

@@ -51,7 +51,7 @@ function errorText(e: any): string {
   return bi('下载失败，请检查网络或稍后重试', 'Download failed. Check your connection and try again')
 }
 
-/** 已完成下载的落盘记录：与 config 同目录，跟随数据根目录/绿色模式 */
+/** 已完成下载的落盘记录：与 config 同目录，跟随数据根目录 */
 function recordFile(): string {
   return join(configDir(), RECORD_FILE)
 }
@@ -94,8 +94,6 @@ function removeInstallerQuietly(p: string): void {
     const rel = relative(root, target)
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) return
     if (target === resolve(process.execPath)) return
-    const portable = (process.env.PORTABLE_EXECUTABLE_FILE || '').trim()
-    if (portable && target === resolve(portable)) return
     if (existsSync(target)) unlinkSync(target)
   } catch { /* 文件被占用/无权限时忽略，留给用户自行清理 */ }
 }

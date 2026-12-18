@@ -1,7 +1,7 @@
 {
   "name": "gewudb",
   "productName": "GewuDB",
-  "version": "1.0.3",
+  "version": "1.0.0",
   "description": "跨平台多数据库管理工作台 - MySQL / SQL Server / MongoDB / Redis",
   "main": "./out/main/index.js",
   "author": "GewuDB",
@@ -12,7 +12,6 @@
     "build": "electron-vite build",
     "preview": "electron-vite preview",
     "dist:win": "electron-builder --win nsis --x64",
-    "dist:portable": "electron-builder --win portable --x64 -c.win.artifactName=GewuDB-${version}-portable.${ext}",
     "dist:dir": "electron-builder --win --dir"
   },
   "dependencies": {
@@ -64,10 +63,6 @@
     ],
     "extraFiles": [
       {
-        "from": "build/gewudb.portable",
-        "to": "gewudb.portable"
-      },
-      {
         "from": "使用说明.md",
         "to": "使用说明.md"
       }
@@ -80,21 +75,20 @@
           "arch": [
             "x64"
           ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
         }
       ],
       "artifactName": "GewuDB-Setup-${version}.${ext}"
     },
     "nsis": {
       "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "shortcutName": "GewuDB",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false
     },
     "asar": true,
     "npmRebuild": false

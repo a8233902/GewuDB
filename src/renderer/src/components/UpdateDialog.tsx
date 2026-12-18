@@ -9,7 +9,7 @@ import type { UpdateCheckResult, UpdateDownloadState } from '@shared/types'
  * - 打开即检查；启动静默检查发现新版本时会传入 initial 直接展示
  * - 有新版本：版本对比 + 更新说明 + 「后台下载 / 忽略此版本」
  * - 后台下载：主进程下载到系统下载目录，进度条 + 取消；关掉弹窗继续下载，重开恢复状态
- * - 下载完成：提示「重启并更新」，用户点击后才安装并重启（portable 自替换 / 安装包静默安装）
+ * - 下载完成：提示「重启并更新」，用户点击后才安装并重启（NSIS 安装包静默安装并自动重启）
  * - 已忽略：说明忽略的是哪个版本，并给出「恢复提示」，不再假装「已是最新版本」
  * - 已是最新 / 检查失败：各自给出明确说明，不静默
  */
@@ -92,12 +92,12 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
     })
   }
 
-  /** 用户确认后安装：主进程随后退出，助手替换 exe 并重启；失败则回到 done 允许重试 */
+  /** 用户确认后安装：主进程启动 NSIS 安装包静默覆盖安装并自动重启；失败则回到 done 允许重试 */
   const startInstall = () => {
     if (!dl.path) return
     setInstallError('')
     setDl(prev => ({ ...prev, status: 'installing' }))
-    void window.api.app.installUpdate(dl.path).catch((e: any) => {
+    void window.api.app.installUpdate(dl.path, state?.latest || dl.version).catch((e: any) => {
       setInstallError(m(e?.message || String(e)))
       setDl(prev => ({ ...prev, status: 'done' }))
     })
