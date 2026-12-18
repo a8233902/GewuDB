@@ -80,7 +80,7 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
     if (!state?.fileUrl) return
     setInstallError('')
     setDl({ status: 'downloading', version: state.latest, loaded: 0, total: 0, percent: null })
-    void window.api.app.downloadUpdate(state.fileUrl, state.latest, state.fileName).then(path => {
+    void window.api.app.downloadUpdate(state.fileUrl, state.latest, state.fileName, state.sha256).then(path => {
       setDl(prev => prev.status === 'downloading'
         ? { status: 'done', version: state.latest, path, loaded: prev.loaded ?? 0, total: prev.total ?? 0, percent: 100 }
         : prev)
@@ -97,7 +97,7 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
     if (!dl.path) return
     setInstallError('')
     setDl(prev => ({ ...prev, status: 'installing' }))
-    void window.api.app.installUpdate(dl.path, state?.latest || dl.version).catch((e: any) => {
+    void window.api.app.installUpdate(dl.path, state?.latest || dl.version, state?.sha256).catch((e: any) => {
       setInstallError(m(e?.message || String(e)))
       setDl(prev => ({ ...prev, status: 'done' }))
     })

@@ -14,6 +14,8 @@ import type { UpdateCheckResult } from '../../shared/types'
  *     "fileCn": "https://gitee.com/…/releases/download/xxx/app.exe",    // 可选；国内源安装包直链（后台下载用）
  *     "fileGlobal": "https://github.com/…/releases/download/xxx/app.exe", // 可选；境外源安装包直链
  *     "fileName": "app.exe",       // 可选；保存到下载目录时的文件名
+ *     "sha256": "abc123…",         // 强烈建议；安装包 SHA-256（64 位十六进制），下载完成与安装前校验，
+ *                                  // 不一致拒绝安装。两源安装包不一致时用 sha256Cn / sha256Global 分别填
  *     "publishedAt": "2026-12-15"  // 可选；别名 published_at / date
  *   }
  * 下载地址按本次命中的清单源优先取 urlCn / urlGlobal，取不到再回退 url 及其别名。
@@ -134,6 +136,12 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
     // 安装包直链（后台下载用）：fileCn / fileGlobal 按源选，file 为通用兜底
     const fileUrl = pick(d, cnSource ? ['fileCn', 'file', 'download_url'] : ['fileGlobal', 'file', 'download_url'])
     const fileName = pick(d, ['fileName', 'filename', 'assetName'])
+    // 安装包 SHA-256：按源优先取 sha256Cn / sha256Global，再回退通用 sha256；格式不对视为清单不合规，
+    // 不能悄悄当成「没配校验」放行——那等于发版时写错一位就失去完整性保护且无人察觉
+    const sha256 = pick(d, cnSource ? ['sha256Cn', 'sha256'] : ['sha256Global', 'sha256']).trim().toLowerCase()
+    if (sha256 && !/^[a-f0-9]{64}$/.test(sha256)) {
+      throw new ManifestError(bi('更新清单里的 sha256 格式不正确（应为 64 位十六进制）', 'Manifest sha256 is malformed (expected 64 hex chars)'))
+    }
     const notes = pick(d, ['notes', 'releaseNotes', 'changelog', 'body', 'description'])
     const publishedAt = pick(d, ['publishedAt', 'published_at', 'date'])
 
@@ -148,6 +156,7 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
       downloadUrl: downloadUrl || undefined,
       fileUrl: fileUrl || undefined,
       fileName: fileName || undefined,
+      sha256: sha256 || undefined,
       publishedAt: publishedAt || undefined,
       configured: true
     }
