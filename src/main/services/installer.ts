@@ -1,7 +1,6 @@
 import { app } from 'electron'
 import { spawn } from 'node:child_process'
-import { createReadStream, existsSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { open as fsOpen, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { bi } from '../../shared/i18n'
@@ -141,17 +140,6 @@ function shortVersion(v: string): string {
 }
 
 /** 系统 UAC 取消/拒绝的报错文案（中文系统为 GBK 解码后的“取消”，英文系统为 canceled/cancelled） */
-/** 流式计算文件 SHA-256（安装包约 100MB，不能整读进内存） */
-function sha256OfFile(path: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash('sha256')
-    const stream = createReadStream(path)
-    stream.on('data', chunk => hash.update(chunk as Buffer))
-    stream.on('error', reject)
-    stream.on('end', () => resolve(hash.digest('hex')))
-  })
-}
-
 const ELEVATION_DENIED_RE = /取消|canceled|cancelled/i
 
 /** NSIS 静默升级参数：静默安装 + 标记为升级（跳过向导/不删数据/自动结束旧进程）+ 安装完成后自动重启应用 */
@@ -161,7 +149,7 @@ const NSIS_UPDATE_ARGS = '/S --updated --force-run'
  * 安装更新包并让应用退出，由 NSIS 安装器完成覆盖安装与重启。
  * 成功时本函数返回后主进程很快 app.exit(0)；失败则抛错（应用继续运行）。
  */
-export async function installUpdate(path: string, expectedVersion?: string, expectedSha256?: string): Promise<void> {
+export async function installUpdate(path: string, expectedVersion?: string): Promise<void> {
   if (process.platform !== 'win32') {
     throw new Error(bi('应用内更新目前仅支持 Windows', 'In-app update is only supported on Windows'))
   }
@@ -170,17 +158,6 @@ export async function installUpdate(path: string, expectedVersion?: string, expe
   }
 
   await assertInstaller(path)
-
-  // 安装前再验一次 SHA-256：下载完成到点击安装之间文件可能被替换（或重启恢复的是旧记录），
-  // 只在下载时验不够。清单没配 sha256 时跳过（兼容旧清单），配了就必须一致才执行。
-  const expectedHash = (expectedSha256 || '').trim().toLowerCase()
-  if (expectedHash) {
-    const actualHash = await sha256OfFile(path)
-    if (actualHash !== expectedHash) {
-      log.error('update:install', `sha256 mismatch: actual=${actualHash} expected=${expectedHash} path=${path}`)
-      throw new Error(bi('安装包完整性校验失败（SHA-256 不一致），更新已中止。请重新下载或手动下载安装。', 'Installer integrity check failed (SHA-256 mismatch); update aborted. Please download again.'))
-    }
-  }
 
   // 清单版本必须与安装包自身的 FileVersion 对得上：发布时先写了清单、安装包却还是旧版本时，
   // 装完重启仍是旧版、再次检查又提示可更新 → 死循环。这里直接拦下并说明原因。

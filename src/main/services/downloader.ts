@@ -3,7 +3,6 @@ import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, sta
 import { mkdir, rename, unlink, access } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { once } from 'node:events'
-import { createHash } from 'node:crypto'
 import { bi } from '../../shared/i18n'
 import type { UpdateDownloadState } from '../../shared/types'
 import { configDir } from './paths'
@@ -32,8 +31,6 @@ interface PersistedDownload {
   version: string
   path: string
   size: number
-  /** 清单声明的安装包 SHA-256；重启恢复后安装前仍按它校验 */
-  sha256?: string
   savedAt: number
 }
 
@@ -68,8 +65,7 @@ function readRecord(): PersistedDownload | null {
     const path = typeof raw?.path === 'string' ? raw.path.trim() : ''
     const size = Number(raw?.size)
     if (!version || !path || !Number.isFinite(size) || size <= 0) return null
-    const sha256 = typeof raw?.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(raw.sha256) ? raw.sha256.toLowerCase() : undefined
-    return { version, path, size, sha256, savedAt: Number(raw?.savedAt) || 0 }
+    return { version, path, size, savedAt: Number(raw?.savedAt) || 0 }
   } catch { return null }
 }
 
@@ -129,7 +125,7 @@ function restoreDownloadState(): void {
     log.info('update:download', `discard missing or changed installer v${rec.version}: ${rec.path}`)
     return
   }
-  state = { status: 'done', version: rec.version, path: rec.path, loaded: size, total: size, percent: 100, sha256: rec.sha256 }
+  state = { status: 'done', version: rec.version, path: rec.path, loaded: size, total: size, percent: 100 }
   log.info('update:download', `restored downloaded installer v${rec.version}: ${rec.path}`)
 }
 
@@ -156,7 +152,7 @@ export function isDownloadedFile(p: string): boolean {
  * 下载安装包，完成后返回本地路径；进度经事件推送。
  * 取消时抛出 name='CanceledError' 的错误，渲染层据此静默回到初始态。
  */
-async function downloadOnce(url: string, version: string, fileName?: string, expectedSha256?: string): Promise<string> {
+async function downloadOnce(url: string, version: string, fileName?: string): Promise<string> {
   if (state.status === 'downloading') {
     throw new Error(bi('已有下载任务在进行中', 'A download is already in progress'))
   }
@@ -203,13 +199,10 @@ async function downloadOnce(url: string, version: string, fileName?: string, exp
     state.total = total
     writer = createWriteStream(part)
     const reader = res.body.getReader()
-    // 边下载边算 SHA-256，完成后与清单声明比对；不一致说明包被篡改/传输出错，删掉半成品拒绝安装
-    const hash = createHash('sha256')
     let loaded = 0
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      hash.update(value)
       if (!writer.write(value)) await once(writer, 'drain')
       loaded += value.byteLength
       state.loaded = loaded
@@ -219,21 +212,12 @@ async function downloadOnce(url: string, version: string, fileName?: string, exp
     writer.end()
     await once(writer, 'finish')
     writer = null
-    const expected = (expectedSha256 || '').trim().toLowerCase()
-    if (expected) {
-      const actual = hash.digest('hex')
-      if (actual !== expected) {
-        log.error('update:download', `sha256 mismatch: actual=${actual} expected=${expected} url=${targetUrl.href}`)
-        throw new Error(bi('安装包完整性校验失败（SHA-256 不一致），已停止更新。请稍后重试或到官网手动下载。', 'Installer integrity check failed (SHA-256 mismatch); update aborted. Retry later or download manually.'))
-      }
-      log.info('update:download', `sha256 verified: ${actual}`)
-    }
     await rename(part, target)
 
     const prev = readRecord()
-    state = { status: 'done', version, path: target, loaded, total, percent: 100, sha256: expected || undefined }
+    state = { status: 'done', version, path: target, loaded, total, percent: 100 }
     // 落盘完成记录：重启后据此恢复「已下载待安装」，不再重复提示下载同一版本
-    writeRecord({ version, path: target, size: loaded, sha256: expected || undefined, savedAt: Date.now() })
+    writeRecord({ version, path: target, size: loaded, savedAt: Date.now() })
     // 之前下过旧版本安装包（本次换了新版本）：顺手清理，避免下载目录堆积
     if (prev && resolve(prev.path) !== resolve(target)) removeInstallerQuietly(prev.path)
     emit()
@@ -268,19 +252,18 @@ async function downloadOnce(url: string, version: string, fileName?: string, exp
 }
 
 /**
- * 下载安装包（带备源容错）：主源失败自动换备源重试一次，备源按它自己的 SHA-256 校验；
+ * 下载安装包（带备源容错）：主源失败自动换备源重试一次；
  * 用户主动取消不换源。两个源都失败时抛备源的错误（主源错误记日志）。
  */
 export async function startUpdateDownload(
-  url: string, version: string, fileName?: string, expectedSha256?: string,
-  altUrl?: string, altSha256?: string
+  url: string, version: string, fileName?: string, altUrl?: string
 ): Promise<string> {
   try {
-    return await downloadOnce(url, version, fileName, expectedSha256)
+    return await downloadOnce(url, version, fileName)
   } catch (e: any) {
     if (!altUrl || altUrl === url || e?.name === 'CanceledError') throw e
     log.warn('update:download', `primary source failed (${e?.message || e}), retrying with fallback source`)
-    return downloadOnce(altUrl, version, fileName, altSha256)
+    return downloadOnce(altUrl, version, fileName)
   }
 }
 

@@ -1249,17 +1249,17 @@ function registerIpc(): void {
     return r
   })
   /** 后台下载更新包：进度经 update:download-progress 广播，关掉弹窗也继续；完成返回本地路径 */
-  handle('update:download', async (_e, url: string, version: string, fileName?: string, sha256?: string, altUrl?: string, altSha256?: string) => {
-    const p = await startUpdateDownload(url, version, fileName, typeof sha256 === 'string' ? sha256 : undefined, typeof altUrl === 'string' ? altUrl : undefined, typeof altSha256 === 'string' ? altSha256 : undefined)
+  handle('update:download', async (_e, url: string, version: string, fileName?: string, altUrl?: string) => {
+    const p = await startUpdateDownload(url, version, fileName, typeof altUrl === 'string' ? altUrl : undefined)
     log.info('update:download', `done path=${p}`)
     return p
   })
   handle('update:cancelDownload', () => { cancelUpdateDownload() })
   handle('update:downloadState', () => downloadState())
   /** 用户点击「重启并更新」后安装：校验路径来自下载服务，随后应用退出、助手替换并重启 */
-  handle('update:install', async (_e, p: string, version?: string, sha256?: string) => {
+  handle('update:install', async (_e, p: string, version?: string) => {
     if (!isDownloadedFile(p)) throw new Error('无效的安装包路径')
-    await installUpdate(p, typeof version === 'string' ? version : undefined, typeof sha256 === 'string' ? sha256 : undefined)
+    await installUpdate(p, typeof version === 'string' ? version : undefined)
   })
   /** 关于我们：版本 + 运行环境信息 */
   handle('app:systemInfo', () => ({
