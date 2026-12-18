@@ -8,4 +8,18 @@
   "fileGlobal": "https://github.com/a8233902/GewuDB/releases/download/GeWuDB-V1.0.0_beat/GewuDB-1.0.2-portable.exe",
   "fileName": "GewuDB-1.0.2-portable.exe",
   "publishedAt": "2026-12-18"
-}]
+},
+  {
+    "version": "1.0.1",
+    "notes": "- 安装包改为 NSIS 安装版：安装后直接运行，启动速度明显提升\n- 应用内「重启并更新」改为静默覆盖安装并自动重启\n- 旧绿色版用户安装新版时自动迁移数据（连接、查询、设置与备份）",
+    "url": "https://gitee.com/yanjie001/gewu-db/releases/tag/GeWuDB-V1.0.0_beat",
+    "urlCn": "https://gitee.com/yanjie001/gewu-db/releases/tag/GeWuDB-V1.0.0_beat",
+    "urlGlobal": "https://github.com/a8233902/GewuDB/releases/tag/GeWuDB-V1.0.0_beat",
+    "fileCn": "https://gitee.com/yanjie001/gewu-db/releases/download/GeWuDB-V1.0.0_beat/GewuDB-Setup-1.0.1.exe",
+    "fileGlobal": "https://github.com/a8233902/GewuDB/releases/download/GeWuDB-V1.0.0_beat/GewuDB-Setup-1.0.1.exe",
+    "fileName": "GewuDB-Setup-1.0.1.exe",
+    "sha256": "10da473e60126dfd5b59d43bd896e05c90853d77e3d3bb5fbef8ea3765e2cdc6",
+    "publishedAt": "2026-12-18"
+  }
+
+]

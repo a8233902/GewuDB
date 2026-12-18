@@ -26,7 +26,7 @@ import type { UpdateCheckResult } from '../../shared/types'
  * 内置更新清单地址（写死）：同一份 update/latest.json 两处镜像，按 IP 归属地选源。
  * 国内 IP 走 Gitee（GitHub 在国内不稳），其余走 GitHub —— 发版时两边都要更新，否则两边用户看到的版本会不一致。
  * 两个源前面都有 CDN 缓存（raw 5 分钟 / Gitee 更短），发版后短时间内仍可能拿到上一版；
- * 请求失败时如实报「检查失败」，不拿过期版本号冒充最新。
+ * 主源请求失败时自动切备源，两个都失败才如实报「检查失败」，不拿过期版本号冒充最新。
  */
 export const MANIFEST_URLS = {
   cn: 'https://gitee.com/yanjie001/gewu-db/raw/master/update/latest.json',
@@ -166,15 +166,17 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
 }
 
 /**
- * 按 IP 归属地选源请求更新清单并比对本机版本；归属地判定不了时两个源依次尝试，先成功的为准。
+ * 按 IP 归属地定主源请求更新清单并比对本机版本；主源失败（超时 / HTTP 错误 / 清单不合规）
+ * 自动切到另一个源重试，两个都失败才报「检查失败」。归属地判定不了时 Gitee 优先。
+ * 下载直链与 sha256 按实际命中的源选取（见 fetchManifest），切源后下载也随之切源。
  * 注意：任何失败都返回「带 error 的结果」而不是抛错 —— 更新检查是附带功能，
  * 不该让标题栏按钮因为网络抖动就崩掉；调用方据此显示错误提示。
  */
 export async function checkUpdate(current: string, ignored?: string): Promise<UpdateCheckResult> {
   const cn = await isChinaIp()
-  const urls = cn === null
-    ? [MANIFEST_URLS.cn, MANIFEST_URLS.global]
-    : [cn ? MANIFEST_URLS.cn : MANIFEST_URLS.global]
+  const urls = cn === false
+    ? [MANIFEST_URLS.global, MANIFEST_URLS.cn]
+    : [MANIFEST_URLS.cn, MANIFEST_URLS.global]
   let lastErr = ''
   for (const url of urls) {
     try {
