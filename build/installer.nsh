@@ -13,6 +13,10 @@
 ;    把自定义目录指针复制到 %APPDATA%\GewuDB\gewudb-paths.json；已有数据时绝不覆盖。
 ;    安装包在别处（如「下载」目录）而旧绿色版数据在别的文件夹时无法自动发现，
 ;    需要按使用说明手动把旧 data 目录内容复制到标准数据目录，或在「选项 → 存储」里改过去。
+; 5. 安装/卸载前若 GewuDB 正在运行，先提示并关闭它（先正常关闭，关不掉再强制结束进程树），
+;    确认进程退出后才继续，避免卸载后软件仍在内存中运行、文件与数据删不干净。
+;    electron-builder 默认的检测在 per-user 模式下按用户名过滤 tasklist，且交互式卸载要到
+;    卸载执行阶段才检测；这里改用 nsProcess 按进程名检测，并在卸载一开始就执行。
 
 !include "LogicLib.nsh"
 
@@ -205,9 +209,50 @@ FunctionEnd
   StrCpy $gewudbTempReg "0"
 !macroend
 
+; 替换 electron-builder 默认的「应用运行中」检测（安装与卸载都会调用）。
+; 默认实现 per-user 模式下用 tasklist 按用户名过滤，可能漏检；这里用 nsProcess
+; 按进程名检测（不分用户），先 taskkill 正常关闭（给应用保存数据的机会），
+; 约 3 秒仍未退出则强制结束进程树，确认退出后才返回；实在关不掉时让用户重试或取消。
+; 覆盖升级（--updated）时不弹窗，直接关闭。
+!macro customCheckAppRunning
+  ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
+  ${if} $R0 == 0
+    ${ifNot} ${isUpdated}
+      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "检测到 GewuDB 正在运行。$\r$\n$\r$\n单击“确定”将先关闭 GewuDB，然后继续；单击“取消”将退出。" /SD IDOK IDOK +2
+      Quit
+    ${endIf}
+    DetailPrint `Closing running "${PRODUCT_NAME}"...`
+    nsExec::Exec 'taskkill /im "${APP_EXECUTABLE_FILENAME}" /t'
+    Pop $0
+    Sleep 1000
+    StrCpy $R1 0
+    ${Do}
+      ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
+      ${if} $R0 != 0
+        ${ExitDo}
+      ${endIf}
+      IntOp $R1 $R1 + 1
+      ${if} $R1 == 3
+        nsExec::Exec 'taskkill /f /im "${APP_EXECUTABLE_FILENAME}" /t'
+        Pop $0
+      ${endIf}
+      ${if} $R1 > 10
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法关闭 GewuDB，它可能正以管理员权限运行。$\r$\n$\r$\n请手动关闭 GewuDB 后单击“重试”，或单击“取消”退出。" /SD IDCANCEL IDRETRY +2
+        Quit
+        StrCpy $R1 0
+      ${endIf}
+      Sleep 1000
+    ${Loop}
+  ${endIf}
+!macroend
+
 !macro customUnInit
   ; 卸载数据复选框默认勾选；静默卸载无界面时也沿用默认值
   StrCpy $gewudbDeleteUserData "1"
+  ; 交互式卸载默认要到执行阶段才检测运行中的 GewuDB，这里提前到卸载一开始：
+  ; 若 GewuDB 在运行，先提示并关闭（见 customCheckAppRunning），用户取消则直接退出、
+  ; 不动任何文件。静默卸载已在 un.onInit 检测过，这里重复检测无副作用。
+  Call un.checkAppRunning
 !macroend
 
 ; 替换卸载欢迎页：显示「删除应用数据」复选框（默认勾选）
