@@ -65,6 +65,31 @@ Function GewuDBPickDefaultDir
     Exch $0
 FunctionEnd
 
+!endif
+
+; 用户取消安装时清理临时写入的默认目录注册表值（全新安装才会写入）
+; 放在 customHeader 里展开：此时 multiUser.nsh 与 UAC.nsh 已包含，宏/定义均可用
+!macro customHeader
+  !ifndef BUILD_UNINSTALLER
+  Function GewuDBCleanupOnAbort
+    ${if} $gewudbTempReg == "1"
+      DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+      DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" GewuDBDefaultHint
+    ${endIf}
+    ; 选择「为所有用户安装」后提权的内层实例：清理写入 HKLM 的临时默认目录
+    ${if} ${UAC_IsInnerInstance}
+    ${andIf} ${UAC_IsAdmin}
+      ReadRegStr $R0 HKCU "${INSTALL_REGISTRY_KEY}" GewuDBDefaultHint
+      ${if} $R0 == "1"
+        DeleteRegValue HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
+        DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+        DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" GewuDBDefaultHint
+      ${endIf}
+    ${endIf}
+  FunctionEnd
+; 检测 $INSTDIR 是否可写：必须放在 customHeader 里展开——installer.nsh 顶层被
+; electron-builder 包含在 multiUser.nsh/UAC.nsh 之前，此时 ${UAC_IsAdmin} 等宏未定义，
+; 写在顶层会报 macro "_If" requires 4 parameter(s)。
 ; 检测 $INSTDIR 是否可写，返回 "1"=可写 / "0"=不可写。
 ; 管理员进程直接放行（含「为所有用户安装」提权的内层实例、应用内更新提权启动的安装包）。
 ; 非管理员用探针文件实测：INSTDIR 已存在就在其中建探针；尚不存在则向上找最近的已存在
@@ -104,29 +129,6 @@ Function GewuDBInstDirWritable
   Pop $1
   Exch $0
 FunctionEnd
-
-!endif
-
-; 用户取消安装时清理临时写入的默认目录注册表值（全新安装才会写入）
-; 放在 customHeader 里展开：此时 multiUser.nsh 与 UAC.nsh 已包含，宏/定义均可用
-!macro customHeader
-  !ifndef BUILD_UNINSTALLER
-  Function GewuDBCleanupOnAbort
-    ${if} $gewudbTempReg == "1"
-      DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
-      DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" GewuDBDefaultHint
-    ${endIf}
-    ; 选择「为所有用户安装」后提权的内层实例：清理写入 HKLM 的临时默认目录
-    ${if} ${UAC_IsInnerInstance}
-    ${andIf} ${UAC_IsAdmin}
-      ReadRegStr $R0 HKCU "${INSTALL_REGISTRY_KEY}" GewuDBDefaultHint
-      ${if} $R0 == "1"
-        DeleteRegValue HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
-        DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
-        DeleteRegValue HKCU "${INSTALL_REGISTRY_KEY}" GewuDBDefaultHint
-      ${endIf}
-    ${endIf}
-  FunctionEnd
   !endif
 !macroend
 
