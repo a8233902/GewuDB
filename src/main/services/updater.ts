@@ -135,11 +135,16 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
     )
     // 安装包直链（后台下载用）：fileCn / fileGlobal 按源选，file 为通用兜底
     const fileUrl = pick(d, cnSource ? ['fileCn', 'file', 'download_url'] : ['fileGlobal', 'file', 'download_url'])
+    // 备源直链：主源下载失败（断连 / HTTP 错误 / 校验不一致）时自动换另一源重试；
+    // 与主源相同（清单只配了通用 file）时不算备源，避免原地重试同一地址
+    const fileUrlAltRaw = pick(d, cnSource ? ['fileGlobal'] : ['fileCn'])
+    const fileUrlAlt = fileUrlAltRaw && fileUrlAltRaw !== fileUrl ? fileUrlAltRaw : ''
     const fileName = pick(d, ['fileName', 'filename', 'assetName'])
     // 安装包 SHA-256：按源优先取 sha256Cn / sha256Global，再回退通用 sha256；格式不对视为清单不合规，
     // 不能悄悄当成「没配校验」放行——那等于发版时写错一位就失去完整性保护且无人察觉
     const sha256 = pick(d, cnSource ? ['sha256Cn', 'sha256'] : ['sha256Global', 'sha256']).trim().toLowerCase()
-    if (sha256 && !/^[a-f0-9]{64}$/.test(sha256)) {
+    const sha256Alt = pick(d, cnSource ? ['sha256Global', 'sha256'] : ['sha256Cn', 'sha256']).trim().toLowerCase()
+    if ((sha256 && !/^[a-f0-9]{64}$/.test(sha256)) || (sha256Alt && !/^[a-f0-9]{64}$/.test(sha256Alt))) {
       throw new ManifestError(bi('更新清单里的 sha256 格式不正确（应为 64 位十六进制）', 'Manifest sha256 is malformed (expected 64 hex chars)'))
     }
     const notes = pick(d, ['notes', 'releaseNotes', 'changelog', 'body', 'description'])
@@ -157,6 +162,8 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
       fileUrl: fileUrl || undefined,
       fileName: fileName || undefined,
       sha256: sha256 || undefined,
+      fileUrlAlt: fileUrlAlt || undefined,
+      sha256Alt: fileUrlAlt ? (sha256Alt || undefined) : undefined,
       publishedAt: publishedAt || undefined,
       configured: true
     }

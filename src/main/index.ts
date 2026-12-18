@@ -1248,8 +1248,8 @@ function registerIpc(): void {
     return r
   })
   /** 后台下载更新包：进度经 update:download-progress 广播，关掉弹窗也继续；完成返回本地路径 */
-  handle('update:download', async (_e, url: string, version: string, fileName?: string, sha256?: string) => {
-    const p = await startUpdateDownload(url, version, fileName, typeof sha256 === 'string' ? sha256 : undefined)
+  handle('update:download', async (_e, url: string, version: string, fileName?: string, sha256?: string, altUrl?: string, altSha256?: string) => {
+    const p = await startUpdateDownload(url, version, fileName, typeof sha256 === 'string' ? sha256 : undefined, typeof altUrl === 'string' ? altUrl : undefined, typeof altSha256 === 'string' ? altSha256 : undefined)
     log.info('update:download', `done path=${p}`)
     return p
   })

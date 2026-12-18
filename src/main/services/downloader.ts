@@ -129,7 +129,7 @@ function restoreDownloadState(): void {
     log.info('update:download', `discard missing or changed installer v${rec.version}: ${rec.path}`)
     return
   }
-  state = { status: 'done', version: rec.version, path: rec.path, loaded: size, total: size, percent: 100 }
+  state = { status: 'done', version: rec.version, path: rec.path, loaded: size, total: size, percent: 100, sha256: rec.sha256 }
   log.info('update:download', `restored downloaded installer v${rec.version}: ${rec.path}`)
 }
 
@@ -156,7 +156,7 @@ export function isDownloadedFile(p: string): boolean {
  * 下载安装包，完成后返回本地路径；进度经事件推送。
  * 取消时抛出 name='CanceledError' 的错误，渲染层据此静默回到初始态。
  */
-export async function startUpdateDownload(url: string, version: string, fileName?: string, expectedSha256?: string): Promise<string> {
+async function downloadOnce(url: string, version: string, fileName?: string, expectedSha256?: string): Promise<string> {
   if (state.status === 'downloading') {
     throw new Error(bi('已有下载任务在进行中', 'A download is already in progress'))
   }
@@ -231,7 +231,7 @@ export async function startUpdateDownload(url: string, version: string, fileName
     await rename(part, target)
 
     const prev = readRecord()
-    state = { status: 'done', version, path: target, loaded, total, percent: 100 }
+    state = { status: 'done', version, path: target, loaded, total, percent: 100, sha256: expected || undefined }
     // 落盘完成记录：重启后据此恢复「已下载待安装」，不再重复提示下载同一版本
     writeRecord({ version, path: target, size: loaded, sha256: expected || undefined, savedAt: Date.now() })
     // 之前下过旧版本安装包（本次换了新版本）：顺手清理，避免下载目录堆积
@@ -264,6 +264,23 @@ export async function startUpdateDownload(url: string, version: string, fileName
     if (timeout) clearTimeout(timeout)
     timeout = null
     controller = null
+  }
+}
+
+/**
+ * 下载安装包（带备源容错）：主源失败自动换备源重试一次，备源按它自己的 SHA-256 校验；
+ * 用户主动取消不换源。两个源都失败时抛备源的错误（主源错误记日志）。
+ */
+export async function startUpdateDownload(
+  url: string, version: string, fileName?: string, expectedSha256?: string,
+  altUrl?: string, altSha256?: string
+): Promise<string> {
+  try {
+    return await downloadOnce(url, version, fileName, expectedSha256)
+  } catch (e: any) {
+    if (!altUrl || altUrl === url || e?.name === 'CanceledError') throw e
+    log.warn('update:download', `primary source failed (${e?.message || e}), retrying with fallback source`)
+    return downloadOnce(altUrl, version, fileName, altSha256)
   }
 }
 

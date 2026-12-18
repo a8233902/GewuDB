@@ -895,6 +895,10 @@ export interface UpdateCheckResult {
   fileName?: string
   /** 安装包 SHA-256（清单 sha256 / sha256Cn / sha256Global 字段，按源选）；下载完成与安装前都要校验 */
   sha256?: string
+  /** 备源安装包直链（另一源的 fileCn / fileGlobal）；主源下载失败时自动换此源重试 */
+  fileUrlAlt?: string
+  /** 备源安装包 SHA-256；换源下载时按它校验，安装前校验也以实际下载源为准 */
+  sha256Alt?: string
   /** 发布日期（接口 publishedAt 字段，原样透传） */
   publishedAt?: string
   /** 是否已配置接口地址（地址已内置，恒为 true；保留字段兼容） */
@@ -916,6 +920,8 @@ export interface UpdateDownloadState {
   percent?: number | null
   /** 双语编码的错误文案，渲染层用 m() 解码 */
   error?: string
+  /** 实际下载源对应的 SHA-256（换源下载时与清单主源哈希可能不同）；安装前按它校验 */
+  sha256?: string
 }
 
 /** 「关于我们」页需要的环境信息 */
@@ -1167,7 +1173,7 @@ mapping: {
     /** 请求内置更新清单并比对版本 */
     checkUpdate(): Promise<UpdateCheckResult>
     /** 后台下载安装包；进度经 onUpdateDownloadProgress 推送，完成 resolve 本地路径 */
-    downloadUpdate(url: string, version: string, fileName?: string, sha256?: string): Promise<string>
+    downloadUpdate(url: string, version: string, fileName?: string, sha256?: string, altUrl?: string, altSha256?: string): Promise<string>
     /** 取消正在进行的更新包下载 */
     cancelUpdateDownload(): Promise<void>
     /** 查询当前下载状态（重开弹窗时恢复进度 / 完成态） */
