@@ -7,6 +7,8 @@ import { useEscClose } from '../utils/useEscClose'
 import type { BackupFile, JobProgress, RestoreInspection, RestoreOptions } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 import { restoreConfirmText } from '@shared/restore-confirm'
+import { EmptyState } from './EmptyState'
+import { AsyncButton } from './AsyncButton'
 
 type Tab = 'general' | 'objects' | 'advanced' | 'log'
 type ObjKind = 'table' | 'view' | 'function' | 'event'
@@ -14,8 +16,8 @@ type ObjKind = 'table' | 'view' | 'function' | 'event'
 /** 还原向导「对象选择」的四类对象 */
 const OBJ_TYPES: Array<{ kind: ObjKind; label: string; icon: string; color: string }> = [
   { kind: 'table', label: '表', icon: 'table', color: 'var(--cyan)' },
-  { kind: 'view', label: '视图', icon: 'view', color: 'var(--accent)' },
-  { kind: 'function', label: '函数', icon: 'function', color: '#e05252' },
+  { kind: 'view', label: '视图', icon: 'view', color: 'var(--accent-ink)' },
+  { kind: 'function', label: '函数', icon: 'function', color: 'var(--red)' },
   { kind: 'event', label: '事件', icon: 'clock', color: 'var(--green)' }
 ]
 
@@ -40,7 +42,7 @@ const fmtTime = (ms?: number) => {
 export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: {
   initialConn?: string; initialDb?: string; initialFile?: string; onClose: () => void
 }) {
-  const { t } = useI18n()
+  const { t, friendly, logLine } = useI18n()
   const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
   const [tab, setTab] = useState<Tab>('general')
   const [connId, setConnId] = useState(initialConn || '')
@@ -272,7 +274,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
     setNow(Date.now())
     setProgress({
       jobId: '', kind: 'restore', phase: t('还原中'), current: 0, total: objTotal, message: '',
-      logs: ['[Msg] Decompressing backup file...'], rows: 0, startedAt: Date.now()
+      logs: [t('[还原] 正在解压备份文件…')], rows: 0, startedAt: Date.now()
     })
     try {
       const r = await window.api.restore.start({ connId, db: database, filePath, options: options() })
@@ -292,13 +294,14 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
 
   const doStop = async () => {
     if (!jobId) return
-    if (!(await confirmOk({ tone: 'warning', message: (t('你确定要停止吗？')) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定停止还原吗？已还原的数据不会回滚。')) }))) return
     setStopped(true)
     await window.api.restore.cancel(jobId)
   }
 
-  const logs = progress?.logs || []
-  const err = progress?.done && progress.error ? progress.error : ''
+  const logs = (progress?.logs || []).map(logLine)
+  const err = progress?.done && progress.error ? friendly(progress.error).summary : ''
+  const errDetail = progress?.done && progress.error && friendly(progress.error).known ? friendly(progress.error).detail : ''
   const isNb3 = !!info?.file
   const tabs: Array<[Tab, string]> = [['general', t('常规')], ['objects', t('对象选择')], ['advanced', t('高级')], ['log', t('信息日志')]]
   const title = (running || progress?.done) ? `${pct}% - ${t('还原备份')}` : t('还原备份')
@@ -307,7 +310,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget && !running) onClose() }}>
       <div className="modal nbd">
         <div className="modal-head nbd-head">
-          <Icon name="refresh" size={16} color="var(--accent)" />
+          <Icon name="refresh" size={16} color="var(--accent-ink)" />
           <span className="nbd-title">{title}</span>
           <div className="spacer" />
           <button className="btn ghost icon" onClick={onClose} disabled={running} title={t('关闭')}><Icon name="close" /></button>
@@ -352,14 +355,20 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
                 </div>
                 <div className="nbd-file-list">
                   {bkBusy && <div className="nbd-sub-empty">{t('加载中…')}</div>}
-                  {!bkBusy && backups.length === 0 && <div className="nbd-sub-empty">{database ? t('该数据库还没有备份') : t('请先选择连接和数据库')}</div>}
+                  {!bkBusy && backups.length === 0 && (
+                    <EmptyState compact icon="backup"
+                      title={database ? t('暂无备份') : t('请先选择连接和数据库')}
+                      hint={database ? t('该数据库还没有备份，可浏览其它备份文件还原') : t('选择后这里会列出该库的备份')}
+                      actionLabel={database ? t('浏览其它备份文件…') : undefined}
+                      onAction={database ? () => void pickFile() : undefined} />
+                  )}
                   {backups.map(b => <div key={b.name}
                     className={`nbd-file-item ${filePath === b.path ? 'active' : ''}`}
                     onClick={() => { setFilePath(b.path); void inspect(b.path) }}
                     title={b.path}>
-                    <Icon name="backup" size={12} color={filePath === b.path ? 'var(--accent)' : 'var(--fg-3)'} />
+                    <Icon name="backup" size={12} color={filePath === b.path ? 'var(--accent-ink)' : 'var(--fg-3)'} />
                     <span className="nbd-fi-main">
-                      <span className="nbd-fi-name">{b.name}</span>
+                      <span className="nbd-fi-name" title={b.path}>{b.name}</span>
                       <span className="nbd-fi-meta">{fmtSize(b.size)} · {fmtDate(b.mtime)}</span>
                     </span>
                   </div>)}
@@ -385,7 +394,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
             <div className="nbd-note-row">
               <span className="nbd-note">{t('注意：要还原备份，你必须具有 Create、Drop 和 Insert 的权限。')}</span>
             </div>
-            {inspectErr && <div className="nbd-err">{inspectErr}</div>}
+            {inspectErr && <div className="nbd-err">{friendly(inspectErr).summary}{friendly(inspectErr).known && <div className="msg-detail" title={friendly(inspectErr).detail}>{friendly(inspectErr).detail}</div>}</div>}
             {isMongo && <div className="nbd-hint">{t('MongoDB 备份为 JSON Lines 格式，可直接还原到同名集合。')}</div>}
           </>}
 
@@ -449,7 +458,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
             <div className="nbd-kv"><span className="k">{t('已处理记录')}</span><span className="v">{rowsDone ? rowsDone.toLocaleString() : '-'}</span></div>
             <div className="nbd-kv"><span className="k">{t('时间')}</span><span className="v">{elapsed()}</span></div>
             <pre className="nbd-log tall" ref={logRef}>{logs.join('\n')}</pre>
-            {err && <div className="nbd-err">{err}</div>}
+            {err && <div className="nbd-err">{err}{errDetail && errDetail !== err && <div className="msg-detail" title={errDetail}>{errDetail}</div>}</div>}
             <div className="nbd-progress"><div className="nbd-progress-fill" style={{ width: `${pct}%`, background: err ? '#a33' : undefined }} /></div>
           </>}
         </div>
@@ -458,9 +467,9 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
           <div style={{ flex: 1 }} />
           {running ? <>
             <button className="nbd-btn wide" onClick={() => void doPause()}>{paused ? t('继续') : t('暂停')}</button>
-            <button className="nbd-btn wide" onClick={() => void doStop()} disabled={stopped}>{t('停止')}</button>
+            <AsyncButton className="nbd-btn wide" busy={stopped} busyLabel={t('停止中')} onClick={() => doStop()}>{t('停止')}</AsyncButton>
           </> : <>
-            <button className="nbd-btn wide primary" onClick={beforeStart} disabled={!info}>{t('还原')}</button>
+            <AsyncButton className="nbd-btn wide primary" busyLabel={t('启动中…')} disabled={!info} onClick={() => beforeStart()}>{t('还原')}</AsyncButton>
             <button className="nbd-btn wide" onClick={onClose}>{t('关闭')}</button>
           </>}
         </div>

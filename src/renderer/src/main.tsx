@@ -3,8 +3,10 @@ import { createRoot } from 'react-dom/client'
 import { Icon } from './components/Icon'
 import { MenuBar, type MenuDef } from './components/MenuBar'
 import { Sidebar } from './components/Sidebar'
+import { ConnectionConfigMenu } from './components/ConnectionConfigMenu'
 import { TableDataView } from './components/TableDataView'
-import { UtilityPanel, type PanelKind } from './components/UtilityPanel'
+import { UtilityPanel, InfoPane, type PanelKind } from './components/UtilityPanel'
+import { shouldAutoCollapseInfo } from '@shared/uxLayout'
 import type { WizardKind } from './components/JobWizard'
 import { ErrorBoundary } from './components/ErrorBoundary'
 /* 对话框/向导类组件按需加载：它们只在用户主动打开时才需要，
@@ -22,8 +24,7 @@ const ModalLazy = ({ children }: { children: React.ReactNode }) => <React.Suspen
 import { ContextMenu } from './components/ContextMenu'
 import { InputDialog } from './components/InputDialog'
 import { SaveQueryDialog } from './components/SaveQueryDialog'
-import { ConfirmHost, confirmAction } from './components/ConfirmDialog'
-import { ToastHost } from './components/ToastHost'
+import { ConfirmHost, confirmAction, confirmOk } from './components/ConfirmDialog'
 import { BackupPanel } from './components/BackupPanel'
 import { ObjectListPanel } from './components/ObjectListPanel'
 import { WelcomeScreen } from './components/WelcomeScreen'
@@ -63,16 +64,40 @@ function TabDormant({ title, onActivate }: { title: string; onActivate: () => vo
 }
 
 /**
- * 复制成功浮层：网格复制后底部居中弹出勾选卡片「已添加到剪贴板」。
- * 独立订阅 copyToast，避免 App 因这次短暂浮层跟着整树重渲染。
+ * 后台任务胶囊（UX-19）：向导/转储后台运行后常驻状态栏，
+ * 显示标题+百分比/完成/失败，点击重开进度窗；状态栏隐藏时浮在左下角。
  */
-function CopyToastHost() {
-  const copyToast = useStore(s => s.copyToast)
-  if (!copyToast) return null
-  return <div key={copyToast.id} className="copy-toast" role="status" aria-live="polite">
-    <Icon name="check" size={52} color="#e3e3e3" strokeWidth={1.9} />
-    <span>{copyToast.text}</span>
-  </div>
+function JobCapsules({ floating }: { floating?: boolean }) {
+  const { t, m } = useI18n()
+  const jobs = useStore(s => s.backgroundJobs)
+  const requestJobReopen = useStore(s => s.requestJobReopen)
+  const dismiss = useStore(s => s.dismissBackgroundJob)
+  if (!jobs.length) return null
+  return (
+    <span className={`job-capsules ${floating ? 'floating' : ''}`}>
+      {jobs.map(j => {
+        const p = j.progress
+        const pct = p?.total ? Math.min(100, Math.round((p.current / p.total) * 100)) : 0
+        const state = p?.error ? t('失败') : p?.done ? t('完成') : `${pct}%`
+        return (
+          <span key={j.jobId} className={`job-capsule ${p?.error ? 'err' : p?.done ? 'done' : ''}`}>
+            <button type="button" className="job-capsule-main"
+              title={`${j.title} · ${p ? m(p.phase) : ''} · ${t('点击查看进度')}`}
+              onClick={() => requestJobReopen(j.jobId)}>
+              {!p?.done && <span className="spinner" aria-hidden />}
+              {p?.done && <Icon name={p.error ? 'warning' : 'check'} size={12} />}
+              <span className="job-capsule-title" title={j.title}>{j.title}</span>
+              <span className="job-capsule-state">{state}</span>
+            </button>
+            {p?.done && (
+              <button type="button" className="job-capsule-x" title={t('关闭')} aria-label={t('关闭')}
+                onClick={() => dismiss(j.jobId)}><Icon name="close" size={11} /></button>
+            )}
+          </span>
+        )
+      })}
+    </span>
+  )
 }
 
 /** 状态栏空切片共享常量：selector 返回新 {} 会让 useShallow 每次都判定变化 */
@@ -91,6 +116,27 @@ export default function App() {
   const updateNotifiedRef = useRef<Set<string>>(new Set())
   /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新 */
   useEffect(() => window.api.onTreeInvalidated(() => useStore.getState().refreshTree()), [])
+  // 后台任务进度统一进 store，状态栏胶囊实时更新（UX-19）
+  useEffect(() => window.api.onJobProgress(p => useStore.getState().updateBackgroundJobProgress(p)), [])
+  const jobReopen = useStore(s => s.jobReopen)
+  // UX-31：info-pane 可折叠；窗口 <1200 自动收起（不改记忆开关，变宽自动恢复）
+  const infoOpen = useStore(s => s.infoOpen)
+  const [winW, setWinW] = useState(() => window.innerWidth)
+  useEffect(() => {
+    const onResize = () => setWinW(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const infoShown = infoOpen && !shouldAutoCollapseInfo(winW)
+  useEffect(() => {
+    if (!jobReopen) return
+    const job = useStore.getState().backgroundJobs.find(j => j.jobId === jobReopen.jobId)
+    if (job?.source === 'wizard' && job.wizardKind) {
+      useStore.getState().clearJobReopen()
+      setWizard({ kind: job.wizardKind as WizardKind, jobId: job.jobId })
+    }
+    // dump 由 Sidebar 监听 jobReopen 自行重开
+  }, [jobReopen])
   /**
    * LRU keep-alive（性能组 10）：只挂载最近访问的 N 个重型标签，其余用轻量占位。
    * 默认 20 → 9：每个挂载标签都是一整套编辑器+网格 DOM，全局状态/主题/语言
@@ -141,7 +187,7 @@ export default function App() {
     document.addEventListener('mousemove', move)
     document.addEventListener('mouseup', up)
   }
-  const [wizard, setWizard] = useState<{ kind: WizardKind; init?: { conn?: string; db?: string; table?: string } } | null>(null)
+  const [wizard, setWizard] = useState<{ kind: WizardKind; init?: { conn?: string; db?: string; table?: string }; jobId?: string } | null>(null)
   const [structSync, setStructSync] = useState<{ conn?: string; db?: string } | null>(null)
   const [dataGen, setDataGen] = useState<{ conn?: string; db?: string; table?: string } | null>(null)
   const [restore, setRestore] = useState<{ conn?: string; db?: string; file?: string } | null>(null)
@@ -263,7 +309,7 @@ export default function App() {
   /** 当前活跃连接（优先已连接的） */
   const activeConn = () => (connections.find(c => c.id === tabs.find(x => x.id === activeTab)?.connId) || connections.find(c => connectedIds.includes(c.id)) || connections[0])?.id
 
-  /** 用模板打开查询编辑器（菜单「新建视图 / 新建函数 / 命令列界面」共用） */
+  /** 用模板打开查询编辑器（菜单「新建视图 / 新建函数 / 命令行界面」共用） */
   const toolbarTemplate = (kind: 'view' | 'function' | 'other') => {
     const cid = activeConn()
     const db = tabs.find(x => x.id === activeTab)?.database || ''
@@ -272,7 +318,7 @@ export default function App() {
       : kind === 'function'
         ? "-- 函数/存储过程模板（按数据库方言调整）\nCREATE FUNCTION func_name(p_id BIGINT)\nRETURNS VARCHAR(50)\nBEGIN\n  DECLARE v_name VARCHAR(50);\n  SELECT name INTO v_name FROM table_name WHERE id = p_id;\n  RETURN v_name;\nEND;"
         : '-- 其它对象：序列 / 事件 / 触发器 / 表空间 等，请在此编写 DDL\n-- 例如：\n-- CREATE SEQUENCE seq_name START WITH 1 INCREMENT BY 1;'
-    addTab({ id: 'q-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5), kind: 'query', title: kind === 'view' ? t('新建视图') : kind === 'function' ? t('新建函数') : t('命令列界面'), connId: cid || '', database: db, sql: tpl })
+    addTab({ id: 'q-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5), kind: 'query', title: kind === 'view' ? t('新建视图') : kind === 'function' ? t('新建函数') : t('命令行界面'), connId: cid || '', database: db, sql: tpl })
   }
 
   /** 统一入口：把向导类型路由到对应的对话框 */
@@ -524,7 +570,7 @@ export default function App() {
         { id: 'file.saveAsExternal', label: t('另存为外部文件…'), disabled: !activeTabObj },
         { kind: 'sep' },
         {
-          id: 'file.exportResult', label: t('导出结果'), disabled: !gridReady, children: [
+          id: 'file.exportResult', label: t('导出结果'), hint: t('当前结果集导出到文件'), disabled: !gridReady, children: [
             { id: 'file.exportResult.xlsx', label: t('Excel 工作簿…') },
             { id: 'file.exportResult.csv', label: t('CSV 文件…') },
             { id: 'file.exportResult.json', label: t('JSON 文件…') },
@@ -589,7 +635,7 @@ export default function App() {
           ]
         },
         { kind: 'sep' },
-        { id: 'view.profile', label: t('显示剖析和状态'), checked: statusBarOpen },
+        { id: 'view.profile', label: t('显示状态栏'), checked: statusBarOpen },
         { id: 'view.wrap', label: t('自动换行'), checked: wordWrap },
         { kind: 'sep' },
         {
@@ -604,7 +650,7 @@ export default function App() {
     },
     {
       id: 'query', label: t('查询'), mnemonic: 'Q', items: [
-        { id: 'query.run', label: t('运行'), shortcut: 'Ctrl+R', disabled: activeTabObj?.kind !== 'query' },
+        { id: 'query.run', label: t('执行'), shortcut: 'Ctrl+R', disabled: activeTabObj?.kind !== 'query' },
         { id: 'query.runAll', label: t('执行全部'), shortcut: 'Ctrl+Shift+Enter', disabled: activeTabObj?.kind !== 'query' },
         { id: 'query.stop', label: t('停止'), shortcut: 'Ctrl+T', disabled: activeTabObj?.kind !== 'query' },
         { id: 'query.explain', label: t('解释'), disabled: activeTabObj?.kind !== 'query' },
@@ -643,14 +689,14 @@ export default function App() {
     },
     {
       id: 'fav', label: t('收藏夹'), mnemonic: 'A', items: [
-        { id: 'fav.add', label: t('添加到收藏夹') },
+        { id: 'fav.add', label: t('添加到收藏夹…') },
         { kind: 'sep' },
         // 收藏夹按序号排列，默认 Ctrl+1..9 打开对应收藏（可在选项→快捷键改绑，菜单显示跟随绑定）
         ...(favorites.length
           ? favorites.slice(0, 9).map((f, i) => ({ id: 'fav.open.' + f.at, label: `${i + 1}. ${f.name}`, shortcut: resolveShortcuts(settings.shortcuts)[`favorite${i + 1}`] || undefined }))
           : [1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => ({ id: `fav.empty.${n}`, label: `${n}. ` + t('（空）'), disabled: true }))),
         { kind: 'sep' },
-        { id: 'fav.clear', label: t('清除收藏夹'), disabled: !favorites.length }
+        { id: 'fav.clear', label: t('清除收藏夹…'), disabled: !favorites.length }
       ]
     },
     {
@@ -660,20 +706,20 @@ export default function App() {
         { id: 'tools.sync', label: t('数据同步…') },
         { id: 'tools.structsync', label: t('结构同步…') },
         { kind: 'sep' },
-        { id: 'tools.console', label: t('命令列界面…'), shortcut: 'F6' },
+        { id: 'tools.console', label: t('命令行界面…'), shortcut: 'F6' },
         {
           id: 'tools.monitorMenu', label: t('服务器监控'), children: [
-            { id: 'tools.monitor', label: t('服务器状态') },
-            { id: 'tools.users', label: t('用户与角色') }
+            { id: 'tools.monitor', label: t('服务器状态…') },
+            { id: 'tools.users', label: t('用户与角色…') }
           ]
         },
         { id: 'tools.findInDb', label: t('在数据库或模式中查找…'), disabled: !gridReady },
         { id: 'tools.history', label: t('历史日志…'), shortcut: 'Ctrl+L' },
         { kind: 'sep' },
-        { id: 'tools.backup', label: t('备份数据库') },
-        { id: 'tools.restore', label: t('还原备份') },
-        { id: 'tools.import', label: t('导入向导') },
-        { id: 'tools.export', label: t('导出向导') },
+        { id: 'tools.backup', label: t('备份数据库…'), hint: t('生成可还原的备份文件') },
+        { id: 'tools.restore', label: t('还原备份…'), hint: t('从备份文件还原到数据库') },
+        { id: 'tools.import', label: t('导入向导…'), hint: t('文件导入到表') },
+        { id: 'tools.export', label: t('导出向导…'), hint: t('整表或多表导出到文件') },
         { kind: 'sep' },
         { id: 'tools.options', label: t('选项…'), shortcut: 'Ctrl+,' }
       ]
@@ -688,11 +734,11 @@ export default function App() {
     },
     {
       id: 'help', label: t('帮助'), mnemonic: 'H', items: [
-        { id: 'help.docs', label: t('使用文档') },
-        { id: 'help.shortcuts', label: t('键盘快捷键') },
-        { id: 'help.update', label: t('检查更新') },
+        { id: 'help.docs', label: t('使用文档…') },
+        { id: 'help.shortcuts', label: t('键盘快捷键…') },
+        { id: 'help.update', label: t('检查更新…') },
         { kind: 'sep' },
-        { id: 'help.about', label: t('关于 GewuDB') }
+        { id: 'help.about', label: t('关于 GewuDB…') }
       ]
     }
   ]
@@ -904,7 +950,7 @@ export default function App() {
         })
         break
       }
-      case 'fav.clear': useStore.getState().clearFavorites(); toast(t('已清除收藏夹'), 'ok'); break
+      case 'fav.clear': void confirmOk({ tone: 'warning', message: t('确定清除收藏夹吗？收藏的查询将被永久删除。') }).then(ok => { if (ok) { useStore.getState().clearFavorites(); toast(t('已清除收藏夹'), 'ok', { important: true }) } }); break
       // ——— 工具 ———
       case 'file.import': case 'tools.import': setWizard({ kind: 'import' }); break
       case 'file.export': case 'tools.export': setWizard({ kind: 'export' }); break
@@ -1117,7 +1163,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* 顶部栏：左侧 新建连接 / 新建查询 / 窗口置顶，右侧 设置（含外观） */}
+      {/* 顶部栏：左侧 连接配置（新建连接合并在菜单内）/ 新建查询 / 窗口置顶，右侧 设置（含外观） */}
       <div className="titlebar"
         onContextMenu={e => { e.preventDefault(); setMenuPop({ x: e.clientX, y: e.clientY }) }}
         onDoubleClick={e => {
@@ -1126,10 +1172,8 @@ export default function App() {
         }}>
         {!sidebarOpen && <button type="button" className="tb-btn icon" title={t('展开侧边栏')} aria-label={t('展开侧边栏')}
           onClick={() => setSidebar(true)}><Icon name="chevronsRight" size={15} /></button>}
-        <button type="button" className="tb-btn" title={`${t('新建连接')} (Ctrl+Shift+N)`} onClick={newConnection}>
-          <Icon name="database" size={14} /><span>{t('新建连接')}</span>
-        </button>
-        <button type="button" className="tb-btn" title={`${t('新建查询')} (Ctrl+N)`} onClick={newQuery}>
+        <ConnectionConfigMenu onNewConnection={newConnection} />
+        <button type="button" className="tb-btn" title={t('新建查询（Ctrl+N）')} onClick={newQuery}>
           <Icon name="filePlus" size={14} /><span>{t('新建查询')}</span>
         </button>
         <span className="tb-sep" />
@@ -1148,11 +1192,11 @@ export default function App() {
           {updateAvailable && <span>{t('更新')}</span>}
         </button>
         {/* 历史：顶部「历史」按钮，打开历史日志工作区 */}
-        <button type="button" className="tb-btn" title={`${t('历史')} (Ctrl+L)`} aria-label={t('历史')}
+        <button type="button" className="tb-btn" title={t('历史（Ctrl+L）')} aria-label={t('历史')}
           onClick={openHistoryTab}><Icon name="history" size={15} /><span>{t('历史')}</span></button>
-        {/* 设置：齿轮 + 文字（外观等全部配置在「选项 → 常规」里） */}
-        <button type="button" className="tb-btn" title={`${t('设置')} (Ctrl+,)`} aria-label={t('设置')}
-          onClick={() => setPanel('settings')}><Icon name="settings" size={15} /><span>{t('设置')}</span></button>
+        {/* 选项：齿轮 + 文字（外观等全部配置在「选项 → 常规」里） */}
+        <button type="button" className="tb-btn" title={t('选项（Ctrl+,）')} aria-label={t('选项')}
+          onClick={() => setPanel('settings')}><Icon name="settings" size={15} /><span>{t('选项')}</span></button>
       </div>
 
       {/* 标题栏右键 / Alt+助记符 弹出的完整菜单（已去掉常驻工具栏） */}
@@ -1163,7 +1207,21 @@ export default function App() {
       <div className="main" style={{ '--sb-w': `${sbWidth}px` } as React.CSSProperties}>
         {sidebarOpen && <>
           <Sidebar onWizard={openWizard} onMonitor={(conn, tab) => setMonitor({ conn, tab })}  onOpenBackup={openBackupTab} onNewBackup={(conn, db) => setBackupNew({ conn, db })} onRestoreFile={(conn, db, file) => setRestore({ conn, db, file })} onBeforeDisconnect={closeConnTabsSafe} />
-          <div className="sb-resizer" title={t('拖动以调整宽度')} onMouseDown={startSidebarResize}
+          <div className="sb-resizer" title={t('拖动以调整宽度（方向键调整，双击复位）')} onMouseDown={startSidebarResize}
+            role="separator" aria-orientation="vertical" aria-label={t('调整侧栏宽度')}
+            aria-valuemin={180} aria-valuemax={560} aria-valuenow={Math.round(sbWidth)} tabIndex={0}
+            onKeyDown={e => {
+              const step = e.shiftKey ? 32 : 8
+              let w: number | null = null
+              if (e.key === 'ArrowLeft') w = sbWidth - step
+              else if (e.key === 'ArrowRight') w = sbWidth + step
+              else if (e.key === 'Home') w = 180
+              else if (e.key === 'End') w = 560
+              if (w === null) return
+              e.preventDefault()
+              w = Math.max(180, Math.min(560, Math.round(w)))
+              setSbWidth(w); localStorage.setItem('gewudb.sidebarWidth', String(w))
+            }}
             onDoubleClick={() => { setSbWidth(268); localStorage.setItem('gewudb.sidebarWidth', '268') }} />
         </>}
         <div className="workarea">
@@ -1245,7 +1303,8 @@ export default function App() {
             {statusInfo.mode === 'query' && activeTabObj?.kind === 'query' ? <>
               {/* 查询标签：整条状态栏 —— 左「执行的 SQL」，右「只读 / 运行时间 / 第 N 条记录 / 分页 / 导航」 */}
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
-              {notice && <span className={`sb-msg ${notice.kind}`} title={notice.text}>{notice.text}</span>}
+              {notice && <span className={`sb-msg ${notice.kind}`} title={notice.detail ? `${notice.text}\n${notice.detail}` : notice.text}>{notice.text}</span>}
+              <JobCapsules />
               {statusInfo.running && <span className="sb-live"><span className="spinner" /> {t('执行中')}</span>}
               <div className="spacer" />
               {statusInfo.running && statusInfo.rowCount != null && <span>{t('已取回 {n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
@@ -1256,7 +1315,7 @@ export default function App() {
               {statusInfo.durationMs != null && <span className="sb-time">{t('运行时间:')} {sbSec(statusInfo.durationMs)}</span>}
               {statusInfo.recordPos && <span className="sb-pos">{statusInfo.recordPos}</span>}
               {statusInfo.pageSize != null && <>
-                <label className="sb-size" title={t('每页记录数')}>
+                <label className="sb-size" title={t('每页行数')}>
                   {t('分页')}
                   <select value={statusInfo.pageSize} disabled={!!statusInfo.pageBusy}
                     onChange={e => queryNav({ op: 'size', size: Number(e.target.value) })}>
@@ -1276,14 +1335,16 @@ export default function App() {
               <span className={connectedIds.length ? 'ok' : ''}>● {t('{n} 个连接在线', { n: connectedIds.length })}</span>
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               <div className="spacer" />
-              {(notice?.text || statusInfo.message) && <span className={`sb-msg ${notice?.kind || ''}`}>{notice?.text || statusInfo.message}</span>}
+              {(notice?.text || statusInfo.message) && <span className={`sb-msg ${notice?.kind || ''}`} title={notice?.detail ? `${notice.text}\n${notice.detail}` : (notice?.text || statusInfo.message)}>{notice?.text || statusInfo.message}</span>}
+              <JobCapsules />
               {statusInfo.durationMs != null && <span>{t('运行时间:')} {statusInfo.durationMs} ms</span>}
               {statusInfo.rowCount != null && <span>{t('{n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
               {statusInfo.recordPos && <span>{statusInfo.recordPos}</span>}
             </>}
           </div>}
         </div>
-        {/* 右侧「对象信息」窗格已移除（查询/表数据区改为通栏，宽度更充裕） */}
+        {/* UX-31：右侧「对象信息」默认收起保通栏，点「属性」展开；窄窗自动收起 */}
+        {infoShown && <InfoPane />}
       </div>
 
       {designerNew && <ErrorBoundary label={t('表设计器')} onReset={() => setDesignerNew(null)}>
@@ -1334,14 +1395,13 @@ export default function App() {
         <ModalLazy><DataGeneratorDialog initialConn={dataGen.conn} initialDb={dataGen.db} initialTable={dataGen.table} onClose={() => setDataGen(null)} /></ModalLazy>
       </ErrorBoundary>}
       {wizard && <ErrorBoundary label={t('数据传输')} onReset={() => setWizard(null)}>
-        <ModalLazy><JobWizard kind={wizard.kind} initialConn={wizard.init?.conn} initialDb={wizard.init?.db} initialTable={wizard.init?.table} onClose={() => setWizard(null)} /></ModalLazy>
+        <ModalLazy><JobWizard kind={wizard.kind} initialConn={wizard.init?.conn} initialDb={wizard.init?.db} initialTable={wizard.init?.table} initialJobId={wizard.jobId} onClose={() => setWizard(null)} /></ModalLazy>
       </ErrorBoundary>}
       <UtilityPanel kind={panel} onClose={() => setPanel(null)} />
       {updateDialogOpen && <UpdateDialog initial={updateInitial} onClose={() => { setUpdateDialogOpen(false); setUpdateInitial(null) }} />}
       {/* 全局确认框宿主（替代 window.confirm，样式跟随主题） */}
       <ConfirmHost />
-      <CopyToastHost />
-      <ToastHost />
+      {!statusBarOpen && <JobCapsules floating />}
     </div>
   )
 }

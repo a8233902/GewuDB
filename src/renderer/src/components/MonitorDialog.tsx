@@ -6,6 +6,8 @@ import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
 import type { DbUser, ServerStatusItem } from '@shared/types'
 import { copyToClipboard } from '../utils/clipboard'
+import { EmptyState } from './EmptyState'
+import { AsyncButton } from './AsyncButton'
 
 /** 服务器监控 + 用户与角色（只读视图，含权限脚本预览） */
 export function MonitorDialog({ initialConn, initialTab, onClose }: {
@@ -71,7 +73,7 @@ export function MonitorDialog({ initialConn, initialTab, onClose }: {
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className="modal wide">
         <div className="modal-head">
-          <Icon name="server" size={17} color="var(--accent)" />
+          <Icon name="server" size={17} color="var(--accent-ink)" />
           {tab === 'status' ? t('服务器监控') : t('用户与角色')}
           <div className="spacer" />
           <button className="btn ghost" onClick={() => void load()} disabled={loading}>{loading ? <span className="spinner" /> : <Icon name="refresh" size={13} />} {t('刷新')}</button>
@@ -113,7 +115,12 @@ export function MonitorDialog({ initialConn, initialTab, onClose }: {
               </div>
             </div>
             <div className="sync-list" style={{ maxHeight: '46vh' }}>
-              {filteredUsers.length === 0 && !loading && <div style={{ padding: 18, textAlign: 'center', color: 'var(--fg-3)' }}>{t('没有用户数据（可能权限不足）')}</div>}
+              {filteredUsers.length === 0 && !loading && (
+                <EmptyState compact icon="usergroup" title={t('暂无用户数据')}
+                  hint={filter ? t('没有匹配的用户，换个关键词或清除搜索') : t('可能权限不足，当前账号看不到用户列表')}
+                  actionLabel={filter ? t('清除筛选') : t('刷新')}
+                  onAction={filter ? () => setFilter('') : () => void load()} />
+              )}
               {filteredUsers.map((u, i) => <div className="sync-row-head" key={`${u.name}-${i}`}>
                 <Icon name={u.isRole ? 'shield' : 'server'} size={13} color={u.superuser ? 'var(--amber)' : 'var(--fg-3)'} />
                 <span className="name">{u.name}{u.host ? `@${u.host}` : ''}</span>
@@ -135,7 +142,7 @@ export function MonitorDialog({ initialConn, initialTab, onClose }: {
 
       {grantPreview && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setGrantPreview(null) }}>
         <div className="modal">
-          <div className="modal-head"><Icon name="shield" size={16} color="var(--accent)" /> {t('权限：{name}', { name: grantPreview.user.name })}<div className="spacer" /><button className="btn ghost icon" onClick={() => setGrantPreview(null)}><Icon name="close" /></button></div>
+          <div className="modal-head"><Icon name="shield" size={16} color="var(--accent-ink)" /> {t('权限：{name}', { name: grantPreview.user.name })}<div className="spacer" /><button className="btn ghost icon" onClick={() => setGrantPreview(null)}><Icon name="close" /></button></div>
           <div className="modal-body">
             <pre className="code-preview" style={{ maxHeight: '46vh' }}>{grantPreview.sql}</pre>
             <div className="hint-line">{t('以上脚本不会自动执行，请确认后手动执行。')}</div>

@@ -9,6 +9,8 @@ import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { InputDialog } from './InputDialog'
 import { TextViewDialog } from './TextViewDialog'
 import { copyToClipboard } from '../utils/clipboard'
+import { EmptyState } from './EmptyState'
+import { AsyncButton } from './AsyncButton'
 import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/perf'
 
 /**
@@ -22,12 +24,12 @@ type Cat = 'table' | 'view' | 'collection' | 'function' | 'procedure' | 'trigger
 
 const CAT_META: Record<string, { label: string; icon: string; color: string; noun: string }> = {
   table: { label: '表', icon: 'table', color: 'var(--cyan)', noun: '表' },
-  view: { label: '视图', icon: 'view', color: 'var(--accent)', noun: '视图' },
-  collection: { label: '集合', icon: 'mongodb', color: 'var(--green)', noun: '集合' },
+  view: { label: '视图', icon: 'view', color: 'var(--accent-ink)', noun: '视图' },
+  collection: { label: '集合', icon: 'collection', color: 'var(--green)', noun: '集合' },
   key: { label: '键', icon: 'key', color: 'var(--fg-2)', noun: '键' },
-  function: { label: '函数', icon: 'function', color: '#e05252', noun: '函数' },
-  procedure: { label: '存储过程', icon: 'function', color: '#c9863c', noun: '存储过程' },
-  trigger: { label: '触发器', icon: 'trigger', color: '#c9863c', noun: '触发器' },
+  function: { label: '函数', icon: 'function', color: 'var(--red)', noun: '函数' },
+  procedure: { label: '存储过程', icon: 'function', color: 'var(--amber)', noun: '存储过程' },
+  trigger: { label: '触发器', icon: 'trigger', color: 'var(--amber)', noun: '触发器' },
   event: { label: '事件', icon: 'clock', color: 'var(--green)', noun: '事件' }
 }
 
@@ -174,18 +176,35 @@ export function ObjectListPanel({ connId, database, category }: {
     window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table: target.name } }))
   }
 
+  /** UX-29 高频动作露出：导出走向导（侧栏统一承载），属性打开右侧对象信息窗格 */
+  const exportPicked = () => {
+    if (!picked) return
+    window.dispatchEvent(new CustomEvent('gewudb:export-table', { detail: { connId, db: database, table: picked.name } }))
+  }
+  const showProps = async () => {
+    if (!picked) return
+    const id = `${connId}::${database}::${picked.name}`
+    if (!useStore.getState().tableMeta[id]) {
+      try { useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(connId, database, picked.name)) }
+      catch (e: any) { toast(String(e?.message || e), 'err'); return }
+    }
+    useStore.getState().setInfo(true, { connId, database, table: picked.name })
+    useStore.getState().setInfoOpen(true)
+    if (window.innerWidth < 1200) toast(t('窗口较窄，对象信息已自动收起，拉宽窗口后显示'), 'info')
+  }
+
   const drop = async (target: DbObject | null = picked) => {
     if (!target) return
-    if (!(await confirmOk({ tone: 'warning', message: t('确定删除 {name} 吗？此操作不可撤销。', { name: target.name }) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: t('确定删除「{name}」吗？此操作不可撤销。', { name: target.name }) }))) return
     const r = await window.api.object.dropObject(connId, database, target.kind, target.name)
-    if (r.ok) { toast(t('已删除'), 'ok'); setObjectSel(null); await load() }
+    if (r.ok) { toast(t('已删除'), 'ok', { important: true }); setObjectSel(null); await load() }
     else toast(r.message, 'err')
   }
 
   const truncate = async (target: DbObject) => {
-    if (!(await confirmOk({ tone: 'warning', message: t('确认清空表 {name} 的全部记录？', { name: target.name }) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: t('确定清空表「{name}」的全部记录吗？此操作不可撤销。', { name: target.name }) }))) return
     const r = await window.api.object.truncateObject(connId, database, target.kind, target.name)
-    if (r.ok) { toast(t('已清空数据'), 'ok'); await load() } else toast(r.message, 'err')
+    if (r.ok) { toast(t('已清空数据'), 'ok', { important: true }); await load() } else toast(r.message, 'err')
   }
 
   const rename = async (target: DbObject, next: string) => {
@@ -202,7 +221,7 @@ export function ObjectListPanel({ connId, database, category }: {
   const maintain = async (target: DbObject, op: MaintainOp) => {
     const label = op === 'check' ? t('检查表') : op === 'optimize' ? t('优化表') : op === 'analyze' ? t('分析表') : t('修复表')
     if ((op === 'optimize' || op === 'repair')
-      && !(await confirmOk({ tone: 'warning', message: t('确定要对表 {name} 执行「{op}」吗？该操作可能锁表，请避开业务高峰。', { name: target.name, op: label }) }))) return
+      && !(await confirmOk({ tone: 'warning', message: t('确定对表「{name}」执行「{op}」吗？该操作可能锁表，请避开业务高峰。', { name: target.name, op: label }) }))) return
     setBusy(true)
     try {
       const r = await window.api.object.maintainTable(connId, database, target.name, op)
@@ -241,10 +260,10 @@ export function ObjectListPanel({ connId, database, category }: {
   if (!connId || !database) {
     return <div className="objlist">
       <div className="objlist-bar">
-        <button className="tb-btn" disabled><Icon name="play" size={13} /> {t('打开')}</button>
-        <button className="tb-btn" disabled><Icon name="edit" size={13} /> {t('设计表')}</button>
-        <button className="tb-btn" disabled><Icon name="plus" size={13} /> {t('新建表')}</button>
-        <button className="tb-btn" disabled><Icon name="trash" size={13} /> {t('删除')}</button>
+        <button className="tb-btn" disabled title={t('先在左侧展开连接与数据库并选择分类')}><Icon name="play" size={13} /> {t('打开')}</button>
+        <button className="tb-btn" disabled title={t('先在左侧展开连接与数据库并选择分类')}><Icon name="edit" size={13} /> {t('设计表')}</button>
+        <button className="tb-btn" disabled title={t('先在左侧展开连接与数据库并选择分类')}><Icon name="plus" size={13} /> {t('新建表')}</button>
+        <button className="tb-btn" disabled title={t('先在左侧展开连接与数据库并选择分类')}><Icon name="trash" size={13} /> {t('删除')}</button>
         <div style={{ flex: 1 }} />
       </div>
       <div className="objlist-empty objlist-blank">
@@ -258,12 +277,14 @@ export function ObjectListPanel({ connId, database, category }: {
 
   return <div className="objlist">
     <div className="objlist-bar">
-      <button className="tb-btn" disabled={!picked} onClick={() => picked && void openObject(picked)}><Icon name="play" size={13} /> {t('打开')}</button>
-      {!isKey && <button className="tb-btn" onClick={() => design()} disabled={!picked} title={t('打开选中对象的设计器')}><Icon name="edit" size={13} /> {isRoutine ? t('编辑') : t('设计') + nounOf(1)}</button>}
+      <button className="tb-btn" disabled={!picked} title={picked ? t('打开选中对象') : t('先选中一个对象')} onClick={() => picked && void openObject(picked)}><Icon name="play" size={13} /> {t('打开')}</button>
+      {!isKey && <button className="tb-btn" onClick={() => design()} disabled={!picked} title={picked ? t('打开选中对象的设计器') : t('先选中一个对象')}><Icon name="edit" size={13} /> {isRoutine ? t('编辑') : t('设计') + nounOf(1)}</button>}
+      {!isRoutine && !isKey && <button className="tb-btn" onClick={exportPicked} disabled={!picked} title={picked ? t('导出选中对象') : t('先选中一个对象')}><Icon name="download" size={13} /> {t('导出')}</button>}
+      {!isRoutine && <button className="tb-btn" onClick={() => void showProps()} disabled={!picked} title={picked ? t('查看选中对象的属性') : t('先选中一个对象')}><Icon name="info" size={13} /> {t('属性')}</button>}
       {!isKey && <button className="tb-btn" onClick={() => window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table: '', category } }))}>
         <Icon name="plus" size={13} /> {t('新建{name}', { name: nounOf(1) })}
       </button>}
-      <button className="tb-btn" disabled={!picked} onClick={() => void drop()}><Icon name="trash" size={13} /> {t('删除')}</button>
+      <AsyncButton className="tb-btn" icon="trash" iconSize={13} disabled={!picked} busyLabel={t('删除中…')} onClick={() => drop()}>{t('删除')}</AsyncButton>
       <div style={{ flex: 1 }} />
       {busy && <span className="spinner" />}
       <div className="objlist-search">
@@ -283,20 +304,28 @@ export function ObjectListPanel({ connId, database, category }: {
       {objs === null && (slow
         ? <div className="objlist-empty objlist-loading"><span className="spinner" /><span>{t('加载中…')}</span></div>
         : <div className="objlist-empty" />)}
-      {objs !== null && list.length === 0 && <div className="objlist-empty">{q ? t('没有匹配的对象') : t('（没有{name}）', { name: nounOf(0) })}</div>}
+      {objs !== null && list.length === 0 && (
+        <EmptyState icon={meta.icon}
+          title={q ? t('没有匹配的对象') : t('暂无{name}', { name: nounOf(0) })}
+          hint={q ? t('换个关键词，或清除搜索查看全部{name}', { name: nounOf(0) }) : t('该数据库还没有{name}，可新建一个', { name: nounOf(1) })}
+          actionLabel={q ? t('清除筛选') : (!isRoutine && !isKey ? t('新建{name}', { name: nounOf(1) }) : t('刷新'))}
+          onAction={q ? () => setQInput('') : (!isRoutine && !isKey
+            ? () => window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table: '', category } }))
+            : () => void load())} />
+      )}
       {shownList.map(o => <div key={`${o.kind}::${o.name}`}
         className={`objlist-row ${sel === o.name ? 'selected' : ''}`}
         onClick={() => setObjectSel({ connId, db: database, category, name: o.name })}
         onContextMenu={e => { e.preventDefault(); setObjectSel({ connId, db: database, category, name: o.name }); setCtx({ x: e.clientX, y: e.clientY, obj: o }) }}
         onDoubleClick={() => void openObject(o)}
-        title={`${o.name}${o.meta?.comment ? ' · ' + o.meta.comment : ''}`}>
-        <span className="ol-name"><Icon name={meta.icon} size={13} color={meta.color} /> {o.name}</span>
+        title={`${o.name}${o.meta?.comment ? ' · ' + o.meta.comment : ''}\n${t('单击选中 · 双击打开 · 右键更多操作')}`}>
+        <span className="ol-name" title={o.name}><Icon name={meta.icon} size={13} color={meta.color} /> {o.name}</span>
         <span className="ol-size">{isRoutine || isKey ? '—' : fmtSize(o)}</span>
         {/* Redis 键没有注释，类型（string/hash/…）放在注释位，避免丢信息 */}
-        <span className="ol-comment">{o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}</span>
+        <span className="ol-comment" title={o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}>{o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}</span>
         <span className="ol-mtime">{fmtMtime(o)}</span>
       </div>)}
-      {shownCount < list.length && <div className="objlist-row" style={{ color: 'var(--accent)', fontSize: 11, cursor: 'pointer' }}
+      {shownCount < list.length && <div className="objlist-row" style={{ color: 'var(--accent-ink)', fontSize: 11, cursor: 'pointer' }}
         onClick={() => setExtra(v => v + TREE_CAT_STEP)}>
         {t('显示更多（还有 {n} 项）', { n: (list.length - shownCount).toLocaleString() })}
       </div>}

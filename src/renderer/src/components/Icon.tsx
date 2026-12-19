@@ -14,6 +14,8 @@ const paths: Record<string, React.ReactNode> = {
   server: <><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></>,
   plus: <path d="M12 5v14M5 12h14"/>,
   plusCircle: <><circle cx="12" cy="12" r="9"/><path d="M12 8.5v7M8.5 12h7"/></>,
+  // 连接（插头）：欢迎页连接行尾用，区别于 plusCircle 的「新建」
+  plug: <><path d="M9 2v6M15 2v6"/><path d="M5 8h14v3a7 7 0 0 1-14 0V8z"/><path d="M12 18v4"/></>,
   minusCircle: <><circle cx="12" cy="12" r="9"/><path d="M8.5 12h7"/></>,
   extract: <><path d="M4 17c1-7 5.5-10 13-10"/><path d="M13 3.5l4 3.5-4 3.5"/></>,
   search: <><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></>,
@@ -68,9 +70,6 @@ const paths: Record<string, React.ReactNode> = {
   clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
   usergroup: <><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0112 0v2"/><path d="M16 5a3 3 0 010 6M17 14a5 5 0 014 5v1"/></>,
   group: <><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></>,
-  // 数据库圆柱：打开=绿色实心，关闭=银灰实心
-  dbOpen: <><path d="M4.5 6v11.5c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2V6" fill="#2fb862" stroke="#218c4c" strokeWidth=".5"/><ellipse cx="12" cy="6" rx="7.5" ry="3" fill="#43cf74" stroke="#218c4c" strokeWidth=".5"/><path d="M4.5 10c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2" fill="none" stroke="#8aecc0" strokeWidth=".7" opacity=".55"/><ellipse cx="12" cy="6" rx="5" ry="1.8" fill="#6ee098" stroke="none" opacity=".5"/></>,
-  dbClosed: <><path d="M4.5 6v11.5c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2V6" fill="#8d98a3" stroke="#6f7a85" strokeWidth=".5"/><ellipse cx="12" cy="6" rx="7.5" ry="3" fill="#a7b1bb" stroke="#6f7a85" strokeWidth=".5"/><path d="M4.5 10c0 1.8 3.4 3.2 7.5 3.2s7.5-1.4 7.5-3.2" fill="none" stroke="#d3dae1" strokeWidth=".7" opacity=".55"/><ellipse cx="12" cy="6" rx="5" ry="1.8" fill="#c4ccd4" stroke="none" opacity=".45"/></>,
   // 线条叶子（MongoDB，与其余线条图标同风格）
   leafLine: <><path d="M12 2.5c3.1 3.1 4.8 6.2 4.8 9.7 0 3.9-1.9 6.8-4.8 9.3-2.9-2.5-4.8-5.4-4.8-9.3 0-3.5 1.7-6.6 4.8-9.7z"/><path d="M12 5v16"/></>,
   // 连接方块内的白色图标（带深色细节，直接上色，不用 filter 抹平）
@@ -88,12 +87,7 @@ const paths: Record<string, React.ReactNode> = {
   square: <rect x="5" y="5" width="14" height="14" rx="1.5"/>,
   restore: <><rect x="3.5" y="8" width="11" height="11" rx="1.5"/><path d="M8 8V6.5A1.5 1.5 0 0 1 9.5 5h9A1.5 1.5 0 0 1 20 6.5v9a1.5 1.5 0 0 1-1.5 1.5H17"/></>,
   filePlus: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 12v5M9.5 14.5h5"/></>,
-  keyboard: <><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></>,
-  // 数据库专用彩色图标（fill 用 currentColor / 固定色，由 wrapper 控制）
-  mysql: <><path d="M3 16c3-1 5-4 8-6 2-1.4 4-2 6-2l3-3-1 4 2 2-3 1c-1 3-4 5-7 5-3 0-5-1-8-1z" fill="#00758f" stroke="none"/><circle cx="16.5" cy="9" r="1" fill="#fff" stroke="none"/><path d="M4 17c2 1 4 1.5 6 1.5" stroke="#f29111" strokeWidth="1.6" fill="none"/></>,
-  mssql: <><ellipse cx="12" cy="5" rx="8" ry="3" fill="#ba2d24" stroke="none"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5" fill="#ba2d24" stroke="none"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" fill="#a12720" stroke="none"/></>,
-  mongodb: <><path d="M12 2c3 3 5 6 5 10 0 4-2 7-5 10-3-3-5-6-5-10 0-4 2-7 5-10z" fill="#4db33d" stroke="none"/><path d="M12 4v16" stroke="#2f7d26" strokeWidth="1.2"/></>,
-  postgres: <><ellipse cx="12" cy="5" rx="8" ry="3" fill="#336791" stroke="none"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5" fill="#336791" stroke="none"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" fill="#2b577a" stroke="none"/></>
+  keyboard: <><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></>
 }
 
 /**

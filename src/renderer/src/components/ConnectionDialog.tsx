@@ -4,6 +4,9 @@ import type { ConnectionConfig, DbType } from '@shared/types'
 import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
+import { AsyncButton } from './AsyncButton'
+import { TEST_CONNECTION_TIMEOUT_MS } from '@shared/friendlyError'
+import { validateConnection, connFieldTab, type ConnField } from '@shared/uxLayout'
 
 const defaultPort: Record<DbType, number> = { mysql: 3306, mariadb: 3306, mssql: 1433, mongodb: 27017, postgres: 5432, sqlite: 0, redis: 6379 }
 const defaultUser: Partial<Record<DbType, string>> = { mysql: 'root', mariadb: 'root', mssql: 'sa', postgres: 'postgres', redis: '' }
@@ -43,7 +46,7 @@ function pickType(c: ConnectionConfig, type: DbType): Partial<ConnectionConfig> 
   }
 }
 
-export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: ConnectionConfig; onClose: () => void; onSaved: () => void }) {
+export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: ConnectionConfig; onClose: () => void; /** UX-34：回传已保存连接与是否新建，侧栏据此自动连接并定位 */ onSaved: (saved: ConnectionConfig, isNew: boolean) => void }) {
   const [cfg, setCfg] = useState<ConnectionConfig>(edit ? { ...edit, ssh: edit.ssh ? { ...edit.ssh } : undefined, ssl: edit.ssl ? { ...edit.ssl } : undefined } : empty())
   // 先选类型（左侧分类 + 右侧卡片），再填参数；编辑已有连接直接进入参数页
   const [step, setStep] = useState<'select' | 'form'>(edit ? 'form' : 'select')
@@ -52,39 +55,83 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
   )
   const [tab, setTab] = useState<'general' | 'ssh' | 'ssl' | 'http'>('general')
   const [testing, setTesting] = useState(false)
-  const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string; detail?: string } | null>(null)
+  const [testId, setTestId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   // 已存密码解不开时（凭据密钥更换/丢失）提示重新输入，用户改动密码后提示消失
   const [secretLost, setSecretLost] = useState(!!edit?.credentialLost)
   const toast = useStore(s => s.toast)
-  const { t, m } = useI18n()
+  const { t, m, friendly } = useI18n()
   useEscClose(onClose)
 
-  const patch = (p: Partial<ConnectionConfig>) => setCfg(c => ({ ...c, ...p }))
+  // UX-35：字段级校验错误（标红 + 定位聚焦），改动对应字段即清除
+  const [errors, setErrors] = useState<Partial<Record<ConnField, string>>>({})
+  const patch = (p: Partial<ConnectionConfig>) => {
+    setCfg(c => ({ ...c, ...p }))
+    setErrors(prev => {
+      if (!Object.keys(prev).length) return prev
+      const next = { ...prev }
+      for (const k of Object.keys(p)) {
+        if (k === 'ssh') { delete next.sshHost; delete next.sshUser }
+        else if (k === 'http') delete next.httpUrl
+        else delete next[k as ConnField]
+      }
+      return next
+    })
+  }
+  const fieldCls = (f: ConnField) => `input${errors[f] ? ' invalid' : ''}`
+  const fieldErr = (f: ConnField) => errors[f] ? <span className="field-err" role="alert">{t(errors[f]!)}</span> : null
+  /** 校验并定位到第一个出错字段（切页签 + 聚焦 + 标红）；测试连接不要求先填名称 */
+  const validateAndLocate = (forTest = false): boolean => {
+    const errs = validateConnection(cfg)
+    if (forTest) delete errs.name
+    setErrors(errs)
+    const first = (Object.keys(errs) as ConnField[])[0]
+    if (!first) return true
+    setTab(connFieldTab(first))
+    toast(t(errs[first]!), 'err')
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLInputElement>(`[data-conn-field="${first}"]`)
+      el?.focus(); el?.select?.()
+    }, 0)
+    return false
+  }
   const isMongo = cfg.type === 'mongodb'
   const isRedis = cfg.type === 'redis'
   const isSqlite = cfg.type === 'sqlite'
 
   const doTest = async () => {
-    setTesting(true); setTestMsg(null)
-    // 渲染进程兜底：主进程已有 3 秒硬超时，这里再保险一层，确保按钮不会一直转圈
-    const guard = new Promise<{ ok: boolean; message: string; version?: string }>(resolve => {
-      setTimeout(() => resolve({ ok: false, message: t('连接超时（3 秒）：服务器无响应或地址/端口不可达') }), 3000)
+    if (testing) return
+    if (!validateAndLocate(true)) return
+    const id = `test-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    setTestId(id); setTesting(true); setTestMsg(null)
+    // UX-37：主进程 10 秒超时 + 可取消；渲染层只做同期限兜底防转圈，
+    // 失败一句结论区分超时/拒绝/认证，驱动原文放 detail 小字保留。
+    const guard = new Promise<{ ok: boolean; message: string; version?: string; detail?: string }>(resolve => {
+      setTimeout(() => resolve({ ok: false, message: t('连接超时（10 秒）：服务器无响应，请检查地址/端口、防火墙与白名单') }), TEST_CONNECTION_TIMEOUT_MS + 500)
     })
     try {
-      const r = await Promise.race([window.api.connections.test(cfg), guard])
-      setTestMsg({ ok: r.ok, text: m(r.message) + (r.version ? ` (${r.version})` : '') })
-    } catch (e: any) { setTestMsg({ ok: false, text: m(e?.message || String(e)) }) }
-    finally { setTesting(false) }
+      const r = await Promise.race([window.api.connections.test(cfg, id), guard])
+      setTestMsg({ ok: r.ok, text: m(r.message) + (r.version ? ` (${r.version})` : ''), detail: r.detail && r.detail !== m(r.message) ? r.detail : undefined })
+    } catch (e: any) {
+      const f = friendly(e?.message || String(e))
+      setTestMsg({ ok: false, text: f.summary, detail: f.known ? f.detail : undefined })
+    } finally { setTesting(false); setTestId(null) }
+  }
+
+  const cancelTest = async () => {
+    if (!testId) return
+    await window.api.connections.testCancel(testId).catch(() => false)
   }
 
   const doSave = async () => {
-    if (!cfg.name.trim()) { toast(t('请填写连接名称'), 'err'); return }
+    if (!validateAndLocate()) return
     setSaving(true)
     try {
+      const isNew = !cfg.id
       const saved = { ...cfg, id: cfg.id || `conn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, createdAt: cfg.createdAt || Date.now() }
       await window.api.connections.save(saved)
-      onSaved(); onClose()
+      onSaved(saved, isNew); onClose()
       toast(edit ? t('连接已更新') : t('连接已保存'), 'ok')
     } catch (e: any) { toast(m(e?.message) || t('保存失败'), 'err') }
     finally { setSaving(false) }
@@ -96,7 +143,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
         <div className="modal-head">
           {step === 'form' && !edit
             ? <button className="btn ghost icon" title={t('上一步')} aria-label={t('上一步')} onClick={() => setStep('select')}><Icon name="chevronLeft" /></button>
-            : <Icon name="database" size={17} color="var(--accent)" />}
+            : <Icon name="database" size={17} color="var(--accent-ink)" />}
           {edit ? t('编辑连接') : step === 'select' ? t('新建连接') : `${t('新建连接')} · ${dbLabel[cfg.type] || cfg.type}`}
           <div className="spacer" />
           <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
@@ -104,7 +151,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
 
         {step === 'select' ? <>
           <div className="modal-body conn-picker">
-            <div className="conn-picker-sub">{t('选择数据库类型')}</div>
+            <div className="conn-picker-sub">{t('选择数据库类型')} <span style={{ color: 'var(--fg-3)', fontWeight: 400 }}>{t('（单击卡片直接进入下一步表单）')}</span></div>
             <div className="conn-picker-body">
               <nav className="conn-cats" aria-label={t('数据库类型')}>
                 {CATEGORIES.map(c => (
@@ -126,8 +173,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
                   <button key={x.type} type="button"
                     className={`conn-card ${cfg.type === x.type ? 'active' : ''}`}
                     aria-pressed={cfg.type === x.type}
-                    onClick={() => setCfg(c => ({ ...c, ...pickType(c, x.type) }))}
-                    onDoubleClick={() => { setCfg(c => ({ ...c, ...pickType(c, x.type) })); setStep('form') }}>
+                    onClick={() => { setCfg(c => ({ ...c, ...pickType(c, x.type) })); setStep('form') }}>
                     <span className="conn-card-icon"><DbBrandIcon type={x.type} size={30} /></span>
                     <span className="conn-card-label">{x.label}</span>
                   </button>
@@ -161,14 +207,14 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
 
             {tab === 'general' && <>
               <div className="row">
-                <div className="field"><label>{t('连接名称 *')}</label><input className="input" value={cfg.name} placeholder={t('例如：开发环境-MySQL')} onChange={e => patch({ name: e.target.value })} /></div>
+                <div className="field"><label>{t('连接名称 *')}</label><input className={fieldCls('name')} data-conn-field="name" aria-invalid={!!errors.name} value={cfg.name} placeholder={t('例如：开发环境-MySQL')} onChange={e => patch({ name: e.target.value })} />{fieldErr('name')}</div>
                 <div className="field"><label>{t('分组')}</label><input className="input" value={cfg.group} placeholder={t('例如：生产环境')} onChange={e => patch({ group: e.target.value })} /></div>
               </div>
 
               {isSqlite ? <>
                 <div className="field"><label>{t('SQLite 数据库文件 *')}</label>
                   <div style={{ display: 'flex', gap: 8 }}>
-                    <input className="input" style={{ flex: 1 }} value={cfg.database} placeholder={t('例如：D:\\data\\demo.db（不存在会自动创建）')} onChange={e => patch({ database: e.target.value })} />
+                    <input className={fieldCls('database')} data-conn-field="database" aria-invalid={!!errors.database} style={{ flex: 1 }} value={cfg.database} placeholder={t('例如：D:\\data\\demo.db（不存在会自动创建）')} onChange={e => patch({ database: e.target.value })} />
                     <button className="btn" onClick={async () => {
                       const p = await window.api.file.savePath('demo.db', [{ name: 'SQLite', extensions: ['db', 'sqlite', 'sqlite3'] }])
                       if (p) patch({ database: p })
@@ -178,15 +224,16 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
                       if (p) patch({ database: p })
                     }}>{t('打开…')}</button>
                   </div>
+                  {fieldErr('database')}
                   <span className="hint">{t('SQLite 为单文件数据库，无需主机与端口；文件不存在时自动新建。')}</span>
                 </div>
               </> : <>
                 <div className="row">
-                  <div className="field" style={{ flex: 2 }}><label>{t('主机 / 地址')}</label><input className="input" value={cfg.host} placeholder={isMongo ? t('支持 mongodb:// 连接串') : '127.0.0.1'} onChange={e => patch({ host: e.target.value })} /></div>
-                  <div className="field" style={{ flex: .6 }}><label>{t('端口')}</label><input className="input" type="number" value={cfg.port} onChange={e => patch({ port: Number(e.target.value) })} /></div>
+                  <div className="field" style={{ flex: 2 }}><label>{t('主机 / 地址 *')}</label><input className={fieldCls('host')} data-conn-field="host" aria-invalid={!!errors.host} value={cfg.host} placeholder={isMongo ? t('支持 mongodb:// 连接串') : '127.0.0.1'} onChange={e => patch({ host: e.target.value })} />{fieldErr('host')}</div>
+                  <div className="field" style={{ flex: .6 }}><label>{t('端口 *')}</label><input className={fieldCls('port')} data-conn-field="port" aria-invalid={!!errors.port} type="number" value={cfg.port} onChange={e => patch({ port: Number(e.target.value) })} />{fieldErr('port')}</div>
                 </div>
                 <div className="row">
-                  <div className="field"><label>{isMongo || isRedis ? t('用户名（可选）') : t('用户名')}</label><input className="input" value={cfg.user} onChange={e => patch({ user: e.target.value })} /></div>
+                  <div className="field"><label>{isMongo || isRedis ? t('用户名（可选）') : t('用户名 *')}</label><input className={fieldCls('user')} data-conn-field="user" aria-invalid={!!errors.user} value={cfg.user} onChange={e => patch({ user: e.target.value })} />{fieldErr('user')}</div>
                   <div className="field"><label>{t('密码')}</label><input className="input" type="password" value={cfg.password} onChange={e => { patch({ password: e.target.value }); setSecretLost(false) }} />
                     {secretLost && <span className="hint" style={{ color: 'var(--danger)' }}>{t('已保存的密码无法解密（本机凭据密钥已更换或丢失），请重新输入密码后保存。')}</span>}
                   </div>
@@ -213,11 +260,11 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
             {tab === 'ssh' && <>
               <label className="checkbox" style={{ marginBottom: 14 }}><input type="checkbox" checked={!!cfg.ssh?.enabled} onChange={e => patch({ ssh: { ...(cfg.ssh || { host: '', port: 22, user: '', password: '' }), enabled: e.target.checked } })} /> {t('通过 SSH 隧道连接')}</label>
               <div className="row">
-                <div className="field" style={{ flex: 2 }}><label>{t('SSH 主机')}</label><input className="input" disabled={!cfg.ssh?.enabled} value={cfg.ssh?.host || ''} onChange={e => patch({ ssh: { ...cfg.ssh!, host: e.target.value } })} /></div>
+                <div className="field" style={{ flex: 2 }}><label>{cfg.ssh?.enabled ? t('SSH 主机 *') : t('SSH 主机')}</label><input className={fieldCls('sshHost')} data-conn-field="sshHost" aria-invalid={!!errors.sshHost} disabled={!cfg.ssh?.enabled} value={cfg.ssh?.host || ''} onChange={e => patch({ ssh: { ...cfg.ssh!, host: e.target.value } })} />{fieldErr('sshHost')}</div>
                 <div className="field" style={{ flex: .6 }}><label>{t('端口')}</label><input className="input" type="number" disabled={!cfg.ssh?.enabled} value={cfg.ssh?.port || 22} onChange={e => patch({ ssh: { ...cfg.ssh!, port: Number(e.target.value) } })} /></div>
               </div>
               <div className="row">
-                <div className="field"><label>{t('SSH 用户')}</label><input className="input" disabled={!cfg.ssh?.enabled} value={cfg.ssh?.user || ''} onChange={e => patch({ ssh: { ...cfg.ssh!, user: e.target.value } })} /></div>
+                <div className="field"><label>{cfg.ssh?.enabled ? t('SSH 用户 *') : t('SSH 用户')}</label><input className={fieldCls('sshUser')} data-conn-field="sshUser" aria-invalid={!!errors.sshUser} disabled={!cfg.ssh?.enabled} value={cfg.ssh?.user || ''} onChange={e => patch({ ssh: { ...cfg.ssh!, user: e.target.value } })} />{fieldErr('sshUser')}</div>
                 <div className="field"><label>{t('密码')}</label><input className="input" type="password" disabled={!cfg.ssh?.enabled} value={cfg.ssh?.password || ''} onChange={e => patch({ ssh: { ...cfg.ssh!, password: e.target.value } })} /></div>
               </div>
               <div className="msg warn">{t('启用后连接将经 SSH 主机转发到数据库（本机随机端口本地转发）；与 HTTP 隧道同时开启时优先走 SSH。')}</div>
@@ -245,7 +292,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
             {tab === 'http' && <>
               <label className="checkbox" style={{ marginBottom: 14 }}><input type="checkbox" checked={!!cfg.http?.enabled} onChange={e => patch({ http: { ...(cfg.http || { url: '' }), enabled: e.target.checked } })} /> {t('通过 HTTP 隧道连接（代理只放行 80/443 时使用）')}</label>
               <div className="field"><label>{t('代理地址 *')}</label>
-                <input className="input" disabled={!cfg.http?.enabled} value={cfg.http?.url || ''} placeholder="http://proxy.company.com:8080" onChange={e => patch({ http: { ...cfg.http!, url: e.target.value } })} />
+                <input className={fieldCls('httpUrl')} data-conn-field="httpUrl" aria-invalid={!!errors.httpUrl} disabled={!cfg.http?.enabled} value={cfg.http?.url || ''} placeholder="http://proxy.company.com:8080" onChange={e => patch({ http: { ...cfg.http!, url: e.target.value } })} />{fieldErr('httpUrl')}
                 <span className="hint">{t('支持 http:// 与 https:// 代理；连接时对本机开随机端口，经代理 CONNECT 到数据库。')}</span>
               </div>
               <div className="row">
@@ -255,13 +302,17 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
               <div className="msg warn">{t('HTTP 隧道与 SSH 隧道互斥设置：同时开启时优先走 SSH。')}</div>
             </>}
 
-            {testMsg && <div className={`msg ${testMsg.ok ? 'ok' : 'err'}`}>{testMsg.ok ? '✓ ' : '✗ '}{testMsg.text}</div>}
+            {testMsg && <div className={`msg ${testMsg.ok ? 'ok' : 'err'}`}>{testMsg.ok ? '✓ ' : '✗ '}{testMsg.text}
+              {testMsg.detail && <div className="msg-detail" title={testMsg.detail}>{testMsg.detail}</div>}
+            </div>}
           </div>
           <div className="modal-foot">
             <span className="spacer" />
-            <button className="btn" onClick={doTest} disabled={testing}>{testing ? <><span className="spinner" /> {t('测试中')}</> : <><Icon name="check" /> {t('测试连接')}</>}</button>
+            {testing
+              ? <button className="btn" onClick={() => void cancelTest()} title={t('取消测试连接')}><span className="spinner" /> {t('测试中')} · {t('取消')}</button>
+              : <AsyncButton icon="check" onClick={doTest} busyLabel={t('测试中')}>{t('测试连接')}</AsyncButton>}
             <button className="btn" onClick={onClose}>{t('取消')}</button>
-            <button className="btn primary" onClick={doSave} disabled={saving}><Icon name="save" /> {t('保存')}</button>
+            <AsyncButton className="btn primary" icon="save" busy={saving} busyLabel={t('保存中…')} onClick={doSave}>{t('保存')}</AsyncButton>
           </div>
         </>}
       </div>

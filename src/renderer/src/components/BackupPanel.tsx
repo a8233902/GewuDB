@@ -8,6 +8,8 @@ import type { BackupFile } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 import { getBackupClipboard, setBackupClipboard, onBackupClipboardChange } from '../backupClipboard'
 import { TextViewDialog } from './TextViewDialog'
+import { EmptyState } from './EmptyState'
+import { AsyncButton } from './AsyncButton'
 
 /**
  * 备份工作区：点击左侧树「备份」分类或双击备份条目打开。
@@ -22,7 +24,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
   fileToken?: number
   onNewBackup: () => void
   onRestore: (filePath: string) => void
-  /** 「还原备份从…」：不预选文件，直接开还原向导 */
+  /** 「从文件还原备份…」：不预选文件，直接开还原向导 */
   onRestoreDialog?: () => void
 }) {
   const { t } = useI18n()
@@ -93,10 +95,10 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
 
   const doDelete = async () => {
     if (!sel) return
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除备份', { name: sel.name })) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定删除备份「{name}」吗？此操作不可撤销。', { name: sel.name })) }))) return
     try {
       await window.api.backup.delete(connId, db, sel.name)
-      toast(t('已删除备份'), 'ok')
+      toast(t('已删除备份'), 'ok', { important: true })
     } catch (e: any) { toast(t('删除失败：{msg}', { msg: String(e?.message || e) }), 'err') }
     await load()
   }
@@ -200,8 +202,8 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
 
   // ——— 右键菜单 ———
   const rowMenu = (): ContextMenuItem[] => [
-    { id: 'restore', label: t('还原备份'), icon: 'sync', onClick: doRestore },
-    { id: 'new', label: t('新建备份'), icon: 'backup', onClick: onNewBackup },
+    { id: 'restore', label: t('还原备份'), icon: 'history', onClick: doRestore },
+    { id: 'new', label: t('新建备份…'), hint: t('生成可还原的备份文件'), icon: 'backup', onClick: onNewBackup },
     { id: 'del', label: t('删除备份'), icon: 'trash', onClick: () => void doDelete() },
     { kind: 'sep' },
     { id: 'extract', label: t('提取 SQL'), icon: 'code', onClick: () => void doExtract() },
@@ -224,10 +226,10 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
   ]
 
   const blankMenu = (): ContextMenuItem[] => [
-    { id: 'new', label: t('新建备份'), icon: 'backup', onClick: onNewBackup },
+    { id: 'new', label: t('新建备份…'), hint: t('生成可还原的备份文件'), icon: 'backup', onClick: onNewBackup },
     { kind: 'sep' },
-    { id: 'restoreFrom', label: t('还原备份从…'), icon: 'sync', onClick: () => onRestoreDialog?.() },
-    { id: 'extractFrom', label: t('提取 SQL 从…'), icon: 'code', onClick: () => void doExtractAny() },
+    { id: 'restoreFrom', label: t('从文件还原备份…'), hint: t('从备份文件还原到数据库'), icon: 'history', onClick: () => onRestoreDialog?.() },
+    { id: 'extractFrom', label: t('从备份文件提取 SQL…'), hint: t('生成 SQL 脚本'), icon: 'code', onClick: () => void doExtractAny() },
     { kind: 'sep' },
     { id: 'group', label: t('新建组'), icon: 'folder', onClick: () => toast(t('已新建对象组（仅当前会话）'), 'ok') },
     { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: !clip, onClick: () => void doPaste() },
@@ -241,17 +243,13 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
     {/* 扁平 icon+文字，无边框；右侧只有一个放大镜 */}
     <div className="backup-toolbar bk-nav">
       <button className="bk-tool" onClick={doRestore} disabled={!sel} title={t('还原备份')}>
-        <Icon name="sync" size={15} color={sel ? 'var(--accent)' : 'currentColor'} /> {t('还原备份')}
+        <Icon name="history" size={15} color={sel ? 'var(--accent-ink)' : 'currentColor'} /> {t('还原备份')}
       </button>
       <button className="bk-tool" onClick={onNewBackup} title={t('新建备份')}>
         <Icon name="plusCircle" size={15} color="var(--green)" /> {t('新建备份')}
       </button>
-      <button className="bk-tool" onClick={() => void doDelete()} disabled={!sel} title={t('删除备份')}>
-        <Icon name="minusCircle" size={15} color={sel ? 'var(--red)' : 'currentColor'} /> {t('删除备份')}
-      </button>
-      <button className="bk-tool" onClick={() => void doExtract()} disabled={!sel || busy} title={t('把备份里的 SQL 导成 .sql 文件')}>
-        <Icon name="extract" size={15} color={sel ? 'var(--accent)' : 'currentColor'} /> {t('提取 SQL')}
-      </button>
+      <AsyncButton className="bk-tool" icon="minusCircle" iconSize={15} iconColor={sel ? 'var(--red)' : undefined} disabled={!sel} busyLabel={t('删除中…')} onClick={() => doDelete()} title={t('删除备份')}>{t('删除备份')}</AsyncButton>
+      <AsyncButton className="bk-tool" icon="extract" iconSize={15} iconColor={sel ? 'var(--accent-ink)' : undefined} disabled={!sel} busy={busy} busyLabel={t('提取中…')} onClick={() => doExtract()} title={t('把备份里的 SQL 导成 .sql 文件')}>{t('提取 SQL')}</AsyncButton>
       <div style={{ flex: 1 }} />
       <button className={`bk-tool icon ${filterOpen ? 'on' : ''}`} onClick={() => setFilterOpen(v => !v)} title={t('筛选备份')}>
         <Icon name="search" size={15} />
@@ -277,18 +275,23 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
           </div>
           <div className="backup-table-body"
             onContextMenu={e => { if ((e.target as HTMLElement).closest('.backup-row')) return; e.preventDefault(); setCtx({ x: e.clientX, y: e.clientY, target: 'blank' }) }}>
-            {items.length === 0 && <div className="backup-empty">
-              <Icon name="backup" size={38} color="var(--fg-3)" />
-              <button className="btn primary" style={{ marginTop: 12 }} onClick={onNewBackup}><Icon name="plus" size={14} /> {t('新建备份')}</button>
-            </div>}
-            {items.length > 0 && shown.length === 0 && <div className="bk-no-match">{t('没有匹配的备份')}</div>}
+            {items.length === 0 && (
+              <EmptyState icon="backup" title={t('暂无备份')}
+                hint={t('该数据库还没有备份，可新建一个备份以便还原')}
+                actionLabel={t('新建备份')} onAction={onNewBackup} />
+            )}
+            {items.length > 0 && shown.length === 0 && (
+              <EmptyState compact icon="search" title={t('没有匹配的备份')}
+                hint={t('换个关键词，或清除筛选查看全部备份')}
+                actionLabel={t('清除筛选')} onAction={() => { setFilter(''); setFilterOpen(false) }} />
+            )}
             {shown.map(f => <div key={f.name} className={`backup-row bk4 ${selected === f.name ? 'selected' : ''}`}
               onClick={() => setSelected(f.name)}
               onDoubleClick={doRestore}
               onContextMenu={e => { e.preventDefault(); e.stopPropagation(); setSelected(f.name); setCtx({ x: e.clientX, y: e.clientY, target: 'row' }) }}
               title={f.path}>
-              <span className="backup-name">
-                <Icon name="backup" size={14} color={f.ext === 'nb3' ? 'var(--accent)' : 'var(--fg-3)'} />
+              <span className="backup-name" title={f.path}>
+                <Icon name="backup" size={14} color={f.ext === 'nb3' ? 'var(--accent-ink)' : 'var(--fg-3)'} />
                 {renaming?.name === f.name
                   ? <input className="bk-rename" autoFocus value={renaming.value}
                     onChange={e => setRenaming({ name: f.name, value: e.target.value })}
@@ -311,7 +314,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
       <div className="backup-info">
         {sel ? <>
           <div className="bk-info-head">
-            <Icon name="backup" size={26} color="var(--accent)" />
+            <Icon name="backup" size={26} color="var(--accent-ink)" />
             <div className="bk-info-title">
               <div className="bk-info-name">{baseName(sel.name)}</div>
               <div className="bk-info-kind">{t('备份')}</div>
@@ -328,7 +331,8 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
           <div className="bk-info-kv"><span className="k">{t('对象')}</span><span className="v">{sel.objectCount != null ? sel.objectCount : '—'}</span></div>
           <div className="bk-info-kv"><span className="k">{t('已处理记录')}</span><span className="v">{(sel.rows || 0).toLocaleString()}</span></div>
           <div className="bk-info-kv"><span className="k">{t('注释')}</span><span className="v">{sel.comment || '--'}</span></div>
-        </> : <div className="bk-info-empty">{t('未选择备份')}</div>}
+        </> : <EmptyState compact icon="backup" title={t('未选择备份')}
+            hint={t('在左侧选择一个备份，这里会显示文件与对象信息')} />}
       </div>
     </div>
 

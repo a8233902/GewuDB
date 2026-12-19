@@ -35,11 +35,11 @@ export function InputDialog({ title, message, defaultValue = '', placeholder, on
       <div className="modal input-modal" onKeyDown={e => {
         if (e.key === 'Enter') { e.preventDefault(); confirm() }
       }}>
-        <div className="modal-head"><Icon name="edit" size={17} color="var(--accent)" /> {title}
+        <div className="modal-head"><Icon name="edit" size={17} color="var(--accent-ink)" /> {title}
           <div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
-          {message && <div style={{ fontSize: 12, color: 'var(--fg-2)', marginBottom: 8 }}>{message}</div>}
+          {message && <div style={{ fontSize: 12.5, color: 'var(--fg-2)', marginBottom: 8 }}>{message}</div>}
           <input ref={inputRef} className="input" value={value} placeholder={placeholder}
             onChange={e => setValue(e.target.value)} />
         </div>

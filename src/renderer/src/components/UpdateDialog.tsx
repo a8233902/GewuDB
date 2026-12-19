@@ -117,13 +117,13 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
   const isIgnored = !!state?.ignored && !hasUpdate
   return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal update-modal">
-      <div className="modal-head"><Icon name="cloudDownload" size={17} color="var(--accent)" /> {t('检查更新')}
+      <div className="modal-head"><Icon name="cloudDownload" size={17} color="var(--accent-ink)" /> {t('检查更新')}
         <div className="spacer" />
         <button type="button" className="btn ghost icon" title={t('关闭')} aria-label={t('关闭')} onClick={onClose}><Icon name="close" size={16} /></button>
       </div>
       <div className="modal-body update-body">
         <div className="update-hero">
-          <div className="update-hero-icon"><Icon name={hasUpdate ? 'cloudDownload' : 'check'} size={30} strokeWidth={1.6} color={hasUpdate ? 'var(--accent)' : 'var(--green)'} /></div>
+          <div className="update-hero-icon"><Icon name={hasUpdate ? 'cloudDownload' : 'check'} size={30} strokeWidth={1.6} color={hasUpdate ? 'var(--accent-ink)' : 'var(--green)'} /></div>
           <div className="update-hero-text">
             <div className="update-hero-title">{loading ? t('正在检查更新…') : hasUpdate ? t('发现新版本') : state?.error ? t('检查失败') : isIgnored ? t('已忽略此版本') : t('已是最新版本')}</div>
             <div className="update-hero-sub">{t('当前版本')} <code>v{state?.current || '1.0.0'}</code>{state?.latest ? <> · {t('最新版本')} <code>v{state.latest}</code></> : null}</div>

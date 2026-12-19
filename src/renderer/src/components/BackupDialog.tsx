@@ -6,14 +6,15 @@ import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import type { BackupOptions, DbObject, JobProgress } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
+import { AsyncButton } from './AsyncButton'
 
 type Tab = 'general' | 'objects' | 'advanced' | 'log'
 
 /** 可备份对象类型 */
 const OBJ_TYPES = [
   { kind: 'table', labelKey: '表', icon: 'table', color: 'var(--cyan)' },
-  { kind: 'view', labelKey: '视图', icon: 'view', color: 'var(--accent)' },
-  { kind: 'function', labelKey: '函数', icon: 'function', color: '#e05252' },
+  { kind: 'view', labelKey: '视图', icon: 'view', color: 'var(--accent-ink)' },
+  { kind: 'function', labelKey: '函数', icon: 'function', color: 'var(--red)' },
   { kind: 'event', labelKey: '事件', icon: 'clock', color: 'var(--green)' },
 ] as const
 
@@ -61,7 +62,7 @@ function SaveSplit({ disabled, onSave, onClear, savedLabel }: {
 export function BackupDialog({ connId, db, onClose, onDone }: {
   connId: string; db: string; onClose: () => void; onDone: () => void
 }) {
-  const { t } = useI18n()
+  const { t, m, friendly, logLine } = useI18n()
   const { connections, toast, settings } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast, settings: s.settings })))
   const conn = connections.find(c => c.id === connId)
   const [tab, setTab] = useState<Tab>('general')
@@ -257,13 +258,13 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
       setStopped(false)
       setPaused(false)
       doneRef.current = false
-      setProgress({ jobId: '', kind: 'backup', phase: t('物理备份（原生工具）'), current: 0, total: 1, message: '', logs: [`[BAK] Physical backup ${db} start`], rows: 0, startedAt: Date.now() })
+      setProgress({ jobId: '', kind: 'backup', phase: t('物理备份（原生工具）'), current: 0, total: 1, message: '', logs: [t('[备份] 开始物理备份 {db}', { db })], rows: 0, startedAt: Date.now() })
       setNow(Date.now())
       try {
         const r = await window.api.backup.physical({ connId, db, serverPath: conn?.type === 'mssql' ? serverPath.trim() || undefined : undefined })
         setRunning(false)
-        setProgress(p => p ? { ...p, done: true, current: r.ok ? 1 : 0, error: r.ok ? undefined : r.message, message: r.message, logs: [...(p.logs || []), `[BAK] ${r.message}`, ...(r.filePath ? [`[BAK] ${r.filePath}`] : [])] } : p)
-        if (r.ok) { toast(t('物理备份完成'), 'ok'); onDone() } else toast(t('物理备份失败'), 'err')
+        setProgress(p => p ? { ...p, done: true, current: r.ok ? 1 : 0, error: r.ok ? undefined : r.message, message: r.message, logs: [...(p.logs || []), `[${t('备份')}] ${m(r.message)}`, ...(r.filePath ? [`[${t('备份')}] ${r.filePath}`] : [])] } : p)
+        if (r.ok) { toast(t('物理备份完成'), 'ok', { important: true }); onDone() } else toast(t('物理备份失败'), 'err')
       } catch (e: any) {
         setRunning(false)
         setProgress(p => p ? { ...p, done: true, error: String(e?.message || e) } : p)
@@ -276,7 +277,7 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
     setStopped(false)
     setPaused(false)
     doneRef.current = false
-    setProgress({ jobId: '', kind: 'backup', phase: t('备份中'), current: 0, total: objTotal, message: '', logs: [`[BAK] Backup schema ${db} start`], rows: 0, startedAt: Date.now() })
+    setProgress({ jobId: '', kind: 'backup', phase: t('备份中'), current: 0, total: objTotal, message: '', logs: [t('[备份] 开始备份数据库 {db}', { db })], rows: 0, startedAt: Date.now() })
     setNow(Date.now())
     const opts: BackupOptions = {
       connId, db, comment,
@@ -313,13 +314,14 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
 
   const doStop = async () => {
     if (!jobId) return
-    if (!(await confirmOk({ tone: 'warning', message: (t('你确定要停止吗？')) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定停止备份吗？未完成的备份文件不会保留。')) }))) return
     setStopped(true)
     await window.api.backup.cancel(jobId)
   }
 
-  const logs = progress?.logs || []
-  const err = progress?.done && progress.error ? progress.error : ''
+  const logs = (progress?.logs || []).map(logLine)
+  const err = progress?.done && progress.error ? friendly(progress.error).summary : ''
+  const errDetail = progress?.done && progress.error && friendly(progress.error).known ? friendly(progress.error).detail : ''
 
   const tabs: Array<[Tab, string]> = [['general', t('常规')], ['objects', t('对象选择')], ['advanced', t('高级')], ['log', t('信息日志')]]
 
@@ -327,7 +329,7 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget && !running) onClose() }}>
       <div className="modal nbd">
         <div className="modal-head nbd-head">
-          <Icon name="backup" size={16} color="var(--accent)" />
+          <Icon name="backup" size={16} color="var(--accent-ink)" />
           <span className="nbd-title">{(running || progress?.done) ? `${running ? pct : (err ? pct : 100)}% - ` : ''}{t('新建备份')}</span>
           <div className="spacer" />
           <button className="btn ghost icon" onClick={onClose} disabled={running} title={t('关闭')}><Icon name="close" /></button>
@@ -435,7 +437,7 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
             <div className="nbd-kv"><span className="k">{t('已处理记录')}</span><span className="v">{progress?.rows != null ? progress.rows.toLocaleString() : '-'}</span></div>
             <div className="nbd-kv"><span className="k">{t('时间')}</span><span className="v">{elapsed()}</span></div>
             <pre className="nbd-log" ref={logRef}>{logs.join('\n')}</pre>
-            {err && <div className="nbd-err">{err}</div>}
+            {err && <div className="nbd-err">{err}{errDetail && errDetail !== err && <div className="msg-detail" title={errDetail}>{errDetail}</div>}</div>}
             <div className="nbd-progress"><div className="nbd-progress-fill" style={{ width: `${pct}%` }} /></div>
           </>}
         </div>
@@ -445,9 +447,9 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
           <div style={{ flex: 1 }} />
           {running ? <>
             <button className="nbd-btn wide" disabled={!jobId} title={!jobId ? t('物理备份不支持暂停/停止，请等待完成') : undefined} onClick={() => void doPause()}>{paused ? t('继续') : t('暂停')}</button>
-            <button className="nbd-btn wide" onClick={() => void doStop()} disabled={stopped || !jobId}>{t('停止')}</button>
+            <AsyncButton className="nbd-btn wide" busy={stopped} busyLabel={t('停止中')} disabled={!jobId} onClick={() => doStop()}>{t('停止')}</AsyncButton>
           </> : <>
-            <button className="nbd-btn wide primary" onClick={() => void startBackup()}>{t('备份')}</button>
+            <AsyncButton className="nbd-btn wide primary" busyLabel={t('启动中…')} onClick={() => startBackup()}>{t('备份')}</AsyncButton>
             <button className="nbd-btn wide" onClick={onClose}>{t('关闭')}</button>
           </>}
         </div>

@@ -1,6 +1,8 @@
 ﻿import { create } from 'zustand'
 import { tr, normLang } from '@shared/i18n'
-import type { ConnectionConfig, DbObject, TableMeta, AppSettings, QueryResult } from '@shared/types'
+import type { ConnectionConfig, DbObject, TableMeta, AppSettings, QueryResult, JobProgress } from '@shared/types'
+import { friendlyToastText } from '@shared/friendlyError'
+import { clampInfoWidth, INFO_PANE_DEFAULT } from '@shared/uxLayout'
 
 export type Tab = {
   id: string
@@ -22,6 +24,15 @@ export type Tab = {
   savedSql?: string
   /** LRU keep-alive 卸载前的查询结果快照（仅小结果集缓存，避免大结果集内存翻倍） */
   cachedResult?: QueryResult
+}
+
+/** 后台任务（UX-19）：向导/转储关窗后在状态栏留胶囊，点击重开进度窗 */
+export type BackgroundJob = {
+  jobId: string
+  title: string
+  source: 'dump' | 'wizard'
+  wizardKind?: string
+  progress: JobProgress | null
 }
 
 type StatusInfo = {
@@ -71,7 +82,11 @@ type State = {
   /** 设置已从主进程载入（区分启动载入与之后在选项里改设置） */
   settingsLoaded: boolean
   markSettingsLoaded: () => void
+  /** UX-31：右侧「对象信息」可折叠（默认收起保通栏，点「属性」才开）+ 拖宽记忆 */
   infoOpen: boolean
+  infoWidth: number
+  setInfoOpen: (open: boolean) => void
+  setInfoWidth: (w: number) => void
   infoTarget: { connId: string; database: string; table: string } | null
   /** 会话级界面状态（不写入设置文件） */
   sidebarOpen: boolean
@@ -103,14 +118,16 @@ type State = {
   pendingInsert: { tabId: string; text: string; token: number } | null
   requestInsert: (text: string, tabId?: string) => void
   clearPendingInsert: () => void
-  /** toast 的文本落点：状态栏一行 + 右下角独立浮层堆叠 */
-  notice: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } | null
-  /** 右下角 toast 浮层队列（最多 3 条；错误停留 12s，成功 3s，可手动关闭/复制） */
-  toasts: Array<{ text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number }>
-  dismissToast: (id: number) => void
-  /** 复制成功浮层：与状态栏 notice 并存，自动淡出 */
-  copyToast: { id: number; text: string } | null
-  flashCopyToast: (text: string) => void
+  /** toast 的唯一文本落点：状态栏一行（所有类别，不弹右下角浮层） */
+  notice: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number; detail?: string } | null
+  /** 后台任务胶囊（UX-19） */
+  backgroundJobs: BackgroundJob[]
+  upsertBackgroundJob: (j: BackgroundJob) => void
+  updateBackgroundJobProgress: (p: JobProgress) => void
+  dismissBackgroundJob: (jobId: string) => void
+  jobReopen: { jobId: string; token: number } | null
+  requestJobReopen: (jobId: string) => void
+  clearJobReopen: () => void
   // actions
   setConnections: (c: ConnectionConfig[]) => void
   setConnectedIds: (ids: string[]) => void
@@ -148,7 +165,7 @@ type State = {
   refreshTree: () => void
   setConnectionDialog: (v: State['connectionDialog']) => void
   closeAllTabs: () => void
-  toast: (text: string, kind?: 'ok' | 'err' | 'info') => void
+  toast: (text: string, kind?: 'ok' | 'err' | 'info', opts?: { detail?: string; important?: boolean }) => void
 }
 
 export const useStore = create<State>((set) => ({
@@ -170,14 +187,15 @@ export const useStore = create<State>((set) => ({
     // 「选项 → 编辑器」默认值
     editorLineNumbers: true, editorBracketMatch: true,
     editorSyntaxHighlight: true, editorSyntaxMaxMB: 10, editorWordWrap: true, editorTabSize: 2,
-    editorFontFamily: '"Consolas"', editorFontSize: 13
+    editorFontFamily: '"Consolas"', editorFontSize: 13.5
   },
   statusInfo: {},
   statusByTab: {},
   pendingInsert: null,
   formatCmd: null,
   favorites: [],
-  infoOpen: true,
+  infoOpen: (() => { try { return localStorage.getItem('gewudb.infoOpen') === '1' } catch { return false } })(),
+  infoWidth: (() => { try { return clampInfoWidth(Number(localStorage.getItem('gewudb.infoWidth')) || INFO_PANE_DEFAULT) } catch { return INFO_PANE_DEFAULT } })(),
   infoTarget: null,
   sidebarOpen: true,
   toolbarOpen: true,
@@ -187,15 +205,21 @@ export const useStore = create<State>((set) => ({
   treeRefreshToken: 0,
   connectionDialog: null,
   notice: null,
-  toasts: [],
-  dismissToast: id => set(s => ({ toasts: s.toasts.filter(x => x.id !== id) })),
-  copyToast: null,
-  flashCopyToast: (text) => {
-    const id = Date.now() + Math.random()
-    set({ copyToast: { id, text } })
-    // 与 CSS 动画 copy-toast-life 的时长一致：动画结束即卸载节点，下一次复制重新触发
-    setTimeout(() => set(s => (s.copyToast?.id === id ? { copyToast: null } : {})), 1900)
-  },
+  backgroundJobs: [],
+  upsertBackgroundJob: j => set(s => ({
+    backgroundJobs: s.backgroundJobs.some(x => x.jobId === j.jobId)
+      ? s.backgroundJobs.map(x => x.jobId === j.jobId ? { ...x, ...j, progress: j.progress ?? x.progress } : x)
+      : [...s.backgroundJobs, j]
+  })),
+  updateBackgroundJobProgress: p => set(s => (
+    s.backgroundJobs.some(x => x.jobId === p.jobId)
+      ? { backgroundJobs: s.backgroundJobs.map(x => x.jobId === p.jobId ? { ...x, progress: p } : x) }
+      : {}
+  )),
+  dismissBackgroundJob: jobId => set(s => ({ backgroundJobs: s.backgroundJobs.filter(x => x.jobId !== jobId) })),
+  jobReopen: null,
+  requestJobReopen: jobId => set({ jobReopen: { jobId, token: Date.now() + Math.random() } }),
+  clearJobReopen: () => set({ jobReopen: null }),
   setConnections: connections => set({ connections }),
   setConnectedIds: connectedIds => set({ connectedIds }),
   toggleExpanded: k => set(s => {
@@ -283,8 +307,11 @@ export const useStore = create<State>((set) => ({
   settingsLoaded: false,
   markSettingsLoaded: () => set(s => (s.settingsLoaded ? s : { settingsLoaded: true })),
   setSettings: settings => set({ settings }),
-  // 右侧「对象信息」常驻，只切换展示的目标对象
-  setInfo: (_open, infoTarget) => set(s => ({ infoOpen: true, infoTarget: infoTarget || s.infoTarget })),
+  // UX-31：选中/打开对象只更新信息窗格的目标，不再强行展开（默认通栏）；
+  // 显式点「属性」走 setInfoOpen(true)，开关与宽度都记忆。
+  setInfo: (_open, infoTarget) => set(s => ({ infoTarget: infoTarget || s.infoTarget })),
+  setInfoOpen: infoOpen => { try { localStorage.setItem('gewudb.infoOpen', infoOpen ? '1' : '0') } catch { /* ignore */ } set({ infoOpen }) },
+  setInfoWidth: w => { const infoWidth = clampInfoWidth(w); try { localStorage.setItem('gewudb.infoWidth', String(infoWidth)) } catch { /* ignore */ } set({ infoWidth }) },
   setSidebar: sidebarOpen => set({ sidebarOpen }),
   setToolbar: toolbarOpen => set({ toolbarOpen }),
   setStatusBar: statusBarOpen => set({ statusBarOpen }),
@@ -327,30 +354,30 @@ export const useStore = create<State>((set) => ({
     return { favorites: list }
   }),
   clearFavorites: () => set(() => { try { localStorage.setItem('gewudb.favorites', '[]') } catch { /* ignore */ } return { favorites: [] } }),
-  // toast 两处落点：右下角浮层（主反馈，独立于状态栏开关）+ 状态栏一行。
-  // 错误停留 12s 并可手动关闭/复制原文，成功 3s、提示 4s；浮层最多堆 3 条，
-  // 溢出时先挤掉最旧的非错误条，错误不被成功提示顶掉。
-  toast: (text, kind = 'info') => {
+  // toast 落点：所有类别只进状态栏一行，不弹右下角浮层打扰操作。
+  // 停留：错误 12s、重要警告/危险结果（opts.important）8s、成功 3s、普通信息 4s；
+  // 错误原文进 detail，状态栏 title 悬停可见全文。
+  toast: (text, kind = 'info', opts) => {
     const id = Date.now() + Math.random()
-    // 统一解码主进程 DBI18N 双语标记：调用方有的已用 m() 解过（幂等），
-    // 有的直接传原始 message（如连接失败 / 备份失败），在这里兜底，避免英文或标记外泄。
-    let entry: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } = { text, kind, id, at: Date.now() }
+    // 统一解码主进程 DBI18N 双语标记 + 错误人话化（UX-18）：51 处
+    // toast(...e.message...) 透传在这里收敛——已知驱动英文换成一句结论，
+    // 原文进 detail 供状态栏 title 悬停查看；中文业务提示原样保留。
+    let entry: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number; detail?: string } =
+      { text, kind, id, at: Date.now(), detail: opts?.detail }
     set(s => {
-      entry = { ...entry, text: tr(normLang(s.settings.language), text) }
-      let toasts = [...s.toasts, entry]
-      while (toasts.length > 3) {
-        const drop = toasts.findIndex(x => x.kind !== 'err')
-        toasts = toasts.filter((_, i) => i !== (drop >= 0 ? drop : 0))
+      const lang = normLang(s.settings.language)
+      const decoded = tr(lang, text)
+      if (kind === 'err') {
+        const f = friendlyToastText(decoded, lang)
+        entry = { ...entry, text: f.text, detail: opts?.detail ? tr(lang, opts.detail) : f.detail }
+      } else {
+        entry = { ...entry, text: decoded, detail: opts?.detail ? tr(lang, opts.detail) : undefined }
       }
-      return {
-        notice: entry,
-        toasts
-      }
+      return { notice: entry }
     })
-    const life = kind === 'err' ? 12000 : kind === 'ok' ? 3000 : 4000
+    const life = kind === 'err' ? 12000 : opts?.important ? 8000 : kind === 'ok' ? 3000 : 4000
     setTimeout(() => set(s => ({
-      notice: s.notice?.id === id ? null : s.notice,
-      toasts: s.toasts.filter(x => x.id !== id)
+      notice: s.notice?.id === id ? null : s.notice
     })), life)
   },
 }))

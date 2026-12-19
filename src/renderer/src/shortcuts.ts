@@ -44,7 +44,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'replace', label: '替换', group: 'edit', def: 'Ctrl+H' },
   { id: 'gotoRecord', label: '前往记录', group: 'edit', def: 'Ctrl+G' },
 
-  { id: 'runQuery', label: '运行查询', group: 'query', def: 'Ctrl+R' },
+  { id: 'runQuery', label: '执行查询', group: 'query', def: 'Ctrl+R' },
   { id: 'runCurrent', label: '执行选区/全部', group: 'query', def: 'Ctrl+Enter' },
   { id: 'runAll', label: '执行全部', group: 'query', def: 'Ctrl+Shift+Enter' },
   { id: 'stopQuery', label: '停止查询', group: 'query', def: 'Ctrl+T' },
@@ -53,7 +53,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'toggleSidebar', label: '显示/隐藏侧边栏', group: 'view', def: 'Ctrl+B' },
   { id: 'alwaysOnTop', label: '窗口置顶', group: 'view', def: '' },
 
-  { id: 'console', label: '命令列界面', group: 'tools', def: 'F6' },
+  { id: 'console', label: '命令行界面', group: 'tools', def: 'F6' },
   { id: 'history', label: '历史日志', group: 'tools', def: 'Ctrl+L' },
   { id: 'options', label: '选项', group: 'tools', def: 'Ctrl+,' },
 

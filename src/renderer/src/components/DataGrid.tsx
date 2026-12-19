@@ -10,6 +10,7 @@ import { getFocusArea, setFocusArea } from '../utils/uiFocus'
 import { copyToClipboard } from '../utils/clipboard'
 import type { SortKey } from '@shared/types'
 import { rememberExportFormat } from './ExportFormatMenu'
+import { EmptyState } from './EmptyState'
 
 type Props = {
   columns: string[]
@@ -1463,8 +1464,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   }, [hits])
 
   const copy = async (text: string, label?: string) => {
-    // 写剪贴板成功后再弹勾选卡片：失败时只有状态栏红字提示，不误报成功
-    if (await copyToClipboard(text, label)) useStore.getState().flashCopyToast(t('已添加到剪贴板'))
+    // 复制反馈走状态栏一行，不弹浮层
+    await copyToClipboard(text, label || t('已添加到剪贴板'))
   }
 
   const rowAsCsv = (row: Record<string, any>) =>
@@ -1567,7 +1568,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       setEditing(null); setEditingDirty(false)
     }
     if (count) toast(t('已将 {n} 个单元格设为 NULL，点 ✓ 应用', { n: count }), 'info')
-    if (skipped) toast(t('{n} 个主键 / 自增列已跳过，不能设为 NULL', { n: skipped }), 'info')
+    if (skipped) toast(t('{n} 个主键 / 自增列已跳过，不能设为 NULL', { n: skipped }), 'info', { important: true })
     if (!count && !skipped) toast(t('请先选择单元格'), 'info')
   }
 
@@ -1592,7 +1593,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       { id: 'paste', label: t('粘贴'), icon: 'edit', shortcut: 'Ctrl+V', disabled: !writable, onClick: () => void pasteInto(menu.row, menu.col) },
       { id: 'setNull', label: t('设为 NULL'), icon: 'close', disabled: !writable, onClick: setSelectionNull },
       {
-        id: 'export', label: t('导出为'), icon: 'download', children: [
+        id: 'export', label: t('导出为'), hint: t('当前结果集导出到文件'), icon: 'download', children: [
           { id: 'ex.xlsx', label: t('Excel 工作簿…'), onClick: () => void exportRows('xlsx') },
           { id: 'ex.csv', label: t('CSV 文件…'), onClick: () => void exportRows('csv') },
           { id: 'ex.json', label: t('JSON 文件…'), onClick: () => void exportRows('json') },
@@ -1866,7 +1867,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
                     const i = (sorts || []).findIndex(s => s.field === c)
                     if (i < 0) return null
                     const s = (sorts || [])[i]
-                    return <span style={{ color: 'var(--accent)' }}> {s.order === 'asc' ? '↑' : '↓'}{(sorts || []).length > 1 ? <sup style={{ fontSize: 8.5 }}>{i + 1}</sup> : null}</span>
+                    return <span style={{ color: 'var(--accent-ink)' }}> {s.order === 'asc' ? '↑' : '↓'}{(sorts || []).length > 1 ? <sup style={{ fontSize: 11 }}>{i + 1}</sup> : null}</span>
                   })()}
                     {filterFields?.includes(c) && <svg className="th-flt" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" /></svg>}</span>
                   {!singleHeader && <span className="th-type">{columnTypes[c] || ''}</span>}
@@ -1888,8 +1889,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
             {useVirtual && range.end < rows.length && <tr style={{ height: (rows.length - range.end) * rowH }} aria-hidden><td colSpan={colSpan} style={{ padding: 0, border: 'none' }} /></tr>}
             {/* 不再渲染底部星号空行：结果集有几条就显示几行。
                 新增记录走工具栏 ＋／快捷键，粘贴时落点自动落到末尾之后的暂存行 */}
-            {rows.length === 0 && !useVirtual && <tr><td colSpan={colSpan} style={{ textAlign: 'center', color: 'var(--fg-3)', padding: '22px 10px' }}>
-              <div>{t('没有数据')}</div>
+            {rows.length === 0 && !useVirtual && <tr><td colSpan={colSpan} style={{ padding: '10px' }}>
+              <EmptyState compact icon="table" title={t('暂无数据')}
+                hint={!readOnly && ctx ? t('这张表还没有记录，可新建一行或导入数据') : t('当前查询/筛选没有返回记录，可调整条件后重试')}
+                actionLabel={!readOnly && ctx ? t('新建行') : onRefresh ? t('刷新') : undefined}
+                onAction={!readOnly && ctx ? () => void addRow() : onRefresh} />
             </td></tr>}
           </tbody>
         </table>

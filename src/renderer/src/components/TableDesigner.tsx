@@ -7,6 +7,8 @@ import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
 import type { ColumnDef, TableMeta, TableDesignPlan, CheckConstraint, PartitionInfo } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
+import { EmptyState } from './EmptyState'
+import { AsyncButton } from './AsyncButton'
 
 type Row = ColumnDef & { _new?: boolean; _orig?: ColumnDef }
 
@@ -152,7 +154,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
 
   const applyPartition = async () => {
     if (!table) return
-    if (!(await confirmOk({ tone: 'warning', message: (t('将执行以下分区语句，可能重建表，确认继续？') + '\n\n' + partitionSql) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定执行以下分区语句吗？可能重建表。') + '\n\n' + partitionSql) }))) return
     const r = await window.api.object.setPartition(connId, database, table, partitionSql)
     if (!r.ok) { toast(t('操作失败：{msg}', { msg: m(r.message) }), 'err'); return }
     toast(m(r.message), 'ok')
@@ -282,7 +284,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className="modal wide designer">
         <div className="modal-head">
-          <Icon name="columns" size={17} color="var(--accent)" />
+          <Icon name="columns" size={17} color="var(--accent-ink)" />
           {table ? t('设计表：{name}', { name: table }) : t('新建表')}
           <span style={{ color: 'var(--fg-3)', fontSize: 11, marginLeft: 8 }}>{database}</span>
           <div className="spacer" />
@@ -313,7 +315,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
             {tab === 'indexes' && table && <>
               <div className="form-section-title">{t('已有索引')}</div>
               <div className="sync-list" style={{ maxHeight: '26vh' }}>
-                {(meta?.indexes || []).length === 0 && <div style={{ padding: 14, color: 'var(--fg-3)', fontSize: 12, textAlign: 'center' }}>{t('暂无索引')}</div>}
+                {(meta?.indexes || []).length === 0 && <EmptyState compact icon="index" title={t('暂无索引')} hint={t('在下方填写索引名与列，即可创建第一个索引')} />}
                 {(meta?.indexes || []).map(ix => <div className="sync-row-head" key={ix.name}>
                   <Icon name="index" size={13} color={ix.primary ? 'var(--amber)' : 'var(--fg-3)'} />
                   <span className="name">{ix.name}</span>
@@ -332,7 +334,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                   <label className="checkbox" style={{ marginTop: 24 }}><input type="checkbox" checked={newIndex.unique} onChange={e => setNewIndex(v => ({ ...v, unique: e.target.checked }))} /> {t('唯一索引')}</label>
                 </div>
                 <div className="field" style={{ flex: 0, display: 'flex', alignItems: 'flex-end' }}>
-                  <button className="btn primary" onClick={() => void doIndex('create')}><Icon name="plus" size={13} /> {t('创建索引')}</button>
+                  <AsyncButton className="btn primary" icon="plus" busyLabel={t('创建中…')} onClick={() => doIndex('create')}>{t('创建索引')}</AsyncButton>
                 </div>
               </div>
             </>}
@@ -340,7 +342,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
             {tab === 'fks' && table && <>
               <div className="form-section-title">{t('已有外键')}</div>
               <div className="sync-list" style={{ maxHeight: '26vh' }}>
-                {(meta?.foreignKeys || []).length === 0 && <div style={{ padding: 14, color: 'var(--fg-3)', fontSize: 12, textAlign: 'center' }}>{t('暂无外键')}</div>}
+                {(meta?.foreignKeys || []).length === 0 && <EmptyState compact icon="key" title={t('暂无外键')} hint={t('在下方填写引用表与列，即可创建第一个外键')} />}
                 {(meta?.foreignKeys || []).map(fk => <div className="sync-row-head" key={fk.name}>
                   <Icon name="key" size={13} color="var(--amber)" />
                   <span className="name">{fk.name}</span>
@@ -367,7 +369,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                   </select>
                 </div>
                 <div className="field" style={{ flex: 0, display: 'flex', alignItems: 'flex-end' }}>
-                  <button className="btn primary" onClick={() => void doFk('create')}><Icon name="plus" size={13} /> {t('创建外键')}</button>
+                  <AsyncButton className="btn primary" icon="plus" busyLabel={t('创建中…')} onClick={() => doFk('create')}>{t('创建外键')}</AsyncButton>
                 </div>
               </div>
             </>}
@@ -375,7 +377,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
             {tab === 'checks' && table && <>
               <div className="form-section-title">{t('已有检查约束')}</div>
               <div className="sync-list" style={{ maxHeight: '26vh' }}>
-                {checks.length === 0 && <div style={{ padding: 14, color: 'var(--fg-3)', fontSize: 12, textAlign: 'center' }}>{t('暂无检查约束')}</div>}
+                {checks.length === 0 && <EmptyState compact icon="check" title={t('暂无检查约束')} hint={t('在下方填写约束名与表达式，即可创建第一个检查约束')} />}
                 {checks.map(c => <div className="sync-row-head" key={c.name}>
                   <Icon name="check" size={13} color="var(--green)" />
                   <span className="name">{c.name}</span>
@@ -389,7 +391,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                 <div className="field"><label>{t('约束名')}</label><input className="input" value={newCheck.name} placeholder="chk_amount_positive" onChange={e => setNewCheck(v => ({ ...v, name: e.target.value }))} /></div>
                 <div className="field" style={{ flex: 2 }}><label>{t('表达式')}</label><input className="input" style={{ fontFamily: 'var(--mono)' }} value={newCheck.expression} placeholder="amount > 0" onChange={e => setNewCheck(v => ({ ...v, expression: e.target.value }))} /></div>
                 <div className="field" style={{ flex: 0, display: 'flex', alignItems: 'flex-end' }}>
-                  <button className="btn primary" disabled={busy} onClick={() => void doCheck('add')}><Icon name="plus" size={13} /> {t('创建')}</button>
+                  <AsyncButton className="btn primary" icon="plus" busy={busy} busyLabel={t('创建中…')} onClick={() => doCheck('add')}>{t('创建')}</AsyncButton>
                 </div>
               </div>
               <div className="hint-line">{t('MySQL 8.0.16+ 与 SQL Server 支持检查约束；旧版本会报错。')}</div>
@@ -398,9 +400,9 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
             {tab === 'partition' && table && <>
               <div className="form-section-title">{t('现有分区')}</div>
               <div className="sync-list" style={{ maxHeight: '24vh' }}>
-                {parts.length === 0 && <div style={{ padding: 14, color: 'var(--fg-3)', fontSize: 12, textAlign: 'center' }}>{t('该表未分区')}</div>}
+                {parts.length === 0 && <div style={{ padding: 14, color: 'var(--fg-3)', fontSize: 12.5, textAlign: 'center' }}>{t('该表未分区')}</div>}
                 {parts.map(x => <div className="sync-row-head" key={x.name}>
-                  <Icon name="columns" size={13} color="var(--accent)" />
+                  <Icon name="columns" size={13} color="var(--accent-ink)" />
                   <span className="name">{x.name}</span>
                   <span className="sync-pill">{x.method}</span>
                   {x.expression && <span className="sync-pill" style={{ fontFamily: 'var(--mono)' }}>{x.expression}</span>}
@@ -487,9 +489,10 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
           <span style={{ color: 'var(--fg-3)', fontSize: 11 }}>{t('改动会直接作用于数据库，请先确认 SQL 预览')}</span>
           <div className="spacer" />
           <button className="btn" onClick={onClose}>{t('关闭')}</button>
-          <button className="btn primary" onClick={() => void save()} disabled={busy || isMongo}>
-            {busy ? <><span className="spinner" /> {t('执行中')}</> : <><Icon name="save" size={13} /> {table ? t('保存结构变更') : t('创建表')}</>}
-          </button>
+          <AsyncButton className="btn primary" icon="save" busy={busy} disabled={isMongo}
+            busyLabel={table ? t('保存中…') : t('创建中…')} onClick={() => save()}>
+            {table ? t('保存结构变更') : t('创建表')}
+          </AsyncButton>
         </div>
       </div>
       {/* 默认值预设（NULL / 0 / 1 / 空串 / CURRENT_TIMESTAMP …，按字段类型过滤） */}

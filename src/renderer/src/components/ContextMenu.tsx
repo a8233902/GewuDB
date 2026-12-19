@@ -7,6 +7,8 @@ export type ContextMenuItem =
   | {
       id: string
       label: string
+      /** 副标题：区分同名近义入口（UX-24 导出四路） */
+      hint?: string
       icon?: string
       shortcut?: string
       danger?: boolean
@@ -105,7 +107,8 @@ export function ContextMenu({ x, y, items, onClose, alignRight, anchorRef }: {
     return (
       <button
         key={key}
-        className={`context-item ${it2.danger ? 'danger' : ''} ${it2.disabled ? 'disabled' : ''} ${hasSub ? 'has-sub' : ''} ${inSub && it2.checked ? 'checked' : ''}`}
+        className={`context-item ${it2.danger ? 'danger' : ''} ${it2.disabled ? 'disabled' : ''} ${hasSub ? 'has-sub' : ''} ${it2.hint ? 'has-hint' : ''} ${inSub && it2.checked ? 'checked' : ''}`}
+        title={it2.hint ? `${it2.label} — ${it2.hint}` : it2.label}
         disabled={it2.disabled}
         onMouseEnter={e => {
           cancelSubClose()
@@ -123,7 +126,7 @@ export function ContextMenu({ x, y, items, onClose, alignRight, anchorRef }: {
         <span className="ci-icon">
           {it2.dot ? <span className="ci-dot" style={{ background: it2.dot }} /> : (it2.icon ? <Icon name={it2.icon} size={14} /> : null)}
         </span>
-        <span className="ci-label">{it2.label}</span>
+        <span className="ci-text"><span className="ci-label">{it2.label}</span>{it2.hint && <span className="ci-hint">{it2.hint}</span>}</span>
         {it2.shortcut && <span className="ci-shortcut">{it2.shortcut}</span>}
         {hasSub && <span className="ci-arrow"><Icon name="chevron" size={13} /></span>}
       </button>

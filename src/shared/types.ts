@@ -1014,7 +1014,9 @@ export interface IpcApi {
     list(): Promise<ConnectionConfig[]>
     save(cfg: ConnectionConfig): Promise<ConnectionConfig>
     remove(id: string): Promise<void>
-    test(cfg: ConnectionConfig): Promise<{ ok: boolean; message: string; version?: string }>
+    /** 测试连接：10s 超时（UX-37），testId 供 testCancel 真正取消；失败带分类与原文 */
+    test(cfg: ConnectionConfig, testId?: string): Promise<{ ok: boolean; message: string; version?: string; errorKind?: string; detail?: string }>
+    testCancel(testId: string): Promise<boolean>
     connect(id: string): Promise<{ ok: boolean; message: string }>
     disconnect(id: string): Promise<void>
     connectedIds(): Promise<string[]>

@@ -8,6 +8,7 @@ import { applyAppearance, NAVICAT_EDITOR_COLORS, NAVICAT_EDITOR_FONT, NAVICAT_ED
 import { SHORTCUT_DEFS, SHORTCUT_GROUPS, DEFAULT_SHORTCUTS, resolveShortcuts, comboFromEvent, comboLabel, findConflicts } from '../shortcuts'
 import { confirmAction } from './ConfirmDialog'
 import { isDirty } from '../utils/dirty'
+import { normalizeUiScale } from '@shared/uxLayout'
 import type { AppSettings, StorageInfo, StorageKind } from '@shared/types'
 import { AboutPanel } from './AboutPanel'
 
@@ -69,7 +70,7 @@ const EDITOR_FONTS = [
   '"Consolas"', '"Courier New"', '"JetBrains Mono"', '"Cascadia Code"',
   '"Fira Code"', '"Source Code Pro"', '"SFMono-Regular"', 'monospace'
 ]
-const EDITOR_SIZES = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24]
+const EDITOR_SIZES = [10, 11, 12, 12.5, 13, 13.5, 14, 16, 18, 20, 24]
 
 /** 快捷键设置：可按名称/组合键搜索，点组合键进入录入态，Esc 取消，Delete 取消绑定 */
 function ShortcutSettings({ value, onChange }: { value?: Record<string, string>; onChange: (v: Record<string, string>) => void }) {
@@ -230,14 +231,14 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
             // 目录已经保存了，只是暂不重启：转成「需要重启」提示，别让用户以为没生效
             setPickedRoot(null)
             setNeedRestart(true)
-            toast(`${t('已保存')}${extra}${t('，重启后生效')}`, 'ok')
+            toast(`${t('已保存')}${extra}${t('，重启后生效')}`, 'ok', { important: true })
             refreshStore()
             return
           }
         }
         setPickedRoot(null)
         setNeedRestart(false)
-        toast(`${t('已保存')}${extra}${t('，正在重启…')}`, 'ok')
+        toast(`${t('已保存')}${extra}${t('，正在重启…')}`, 'ok', { important: true })
         // 留一拍让提示先渲染出来，再退出进程（重启后目录才会真正切换）
         setTimeout(() => {
           void window.api.app.relaunch().then(r => {
@@ -247,7 +248,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
       } else {
         setPickedRoot(null)
         setNeedRestart(true)
-        toast(`${t('已保存')}${extra}${t('，重启后生效')}`, 'ok')
+        toast(`${t('已保存')}${extra}${t('，重启后生效')}`, 'ok', { important: true })
         refreshStore()
       }
     } finally { setApplying(false) }
@@ -307,7 +308,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
     return <div className="pal-wrap">
       <button type="button" className="pal-select" onClick={() => setOpen(v => !v)} title={`${cur.label} · ${cur.desc} · ${cur.preview}`}>
         <i className="pal-dot" style={{ backgroundColor: cur.preview }} />
-        <span className="pal-name">{t(cur.label)}</span>
+        <span className="pal-name" title={t(cur.label)}>{t(cur.label)}</span>
         <span className="pal-desc">{t(cur.desc)}</span>
         <Icon name="chevron" size={12} color="var(--fg-3)" style={{ transform: 'rotate(90deg)' }} />
       </button>
@@ -318,10 +319,10 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
             onClick={() => { onChange(p.id); setOpen(false) }}>
             <i className="pal-dot" style={{ backgroundColor: p.preview }} />
             <span className="pal-text">
-              <span className="pal-name">{t(p.label)}</span>
+              <span className="pal-name" title={t(p.label)}>{t(p.label)}</span>
               <span className="pal-desc">{p.preview} · {t(p.desc)}</span>
             </span>
-            {p.id === cur.id && <Icon name="check" size={12} color="var(--accent)" />}
+            {p.id === cur.id && <Icon name="check" size={12} color="var(--accent-ink)" />}
           </div>)}
         </div>
       </>}
@@ -343,7 +344,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
     }
     return <div className="font-wrap">
       <button type="button" className="font-trigger" onClick={() => setOpen(v => !v)}>
-        <span className="ft-label" style={{ fontFamily: value || undefined }}>{t(fontName(value))}</span>
+        <span className="ft-label" title={t(fontName(value))} style={{ fontFamily: value || undefined }}>{t(fontName(value))}</span>
         <Icon name="chevron" size={12} color="var(--fg-3)" style={{ transform: 'rotate(90deg)' }} />
       </button>
       {open && <>
@@ -358,9 +359,9 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
               style={{ fontFamily: f.id || undefined }}
               onMouseEnter={() => preview(f.id)}
               onClick={() => { onChange(f.id); close(true) }}>
-              <span className="fi-name">{t(f.label)}</span>
+              <span className="fi-name" title={t(f.label)}>{t(f.label)}</span>
               <span className="fi-sample">Aa 数据库</span>
-              {f.id === value && <Icon name="check" size={12} color="var(--accent)" />}
+              {f.id === value && <Icon name="check" size={12} color="var(--accent-ink)" />}
             </div>)}
             {!list.length && <div className="font-empty">{t('没有匹配的字体')}</div>}
           </div>
@@ -372,7 +373,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
   // 点弹窗外部不关闭：设置面板只认自己的关闭入口（× / 完成 / Esc），避免误触丢设置
   return <div className="overlay">
     <div className="modal options-modal">
-      <div className="modal-head"><Icon name="settings" size={17} color="var(--accent)" /> {t('选项')}<div className="spacer" /><button type="button" className="btn ghost icon" title={t('关闭')} aria-label={t('关闭')} onClick={onClose}><Icon name="close" size={16} /></button></div>
+      <div className="modal-head"><Icon name="settings" size={17} color="var(--accent-ink)" /> {t('选项')}<div className="spacer" /><button type="button" className="btn ghost icon" title={t('关闭')} aria-label={t('关闭')} onClick={onClose}><Icon name="close" size={16} /></button></div>
       <div className="options-layout">
         <nav className="opt-nav">
           {sections.map(s => <button key={s.id} className={`opt-nav-item ${section === s.id ? 'active' : ''}`} onClick={() => setSection(s.id)}>
@@ -400,11 +401,11 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
               </div>
               <div className="opt-cell">
                 <label className="opt-label">{t('界面缩放')}</label>
-                <select className="select" value={String(settings.uiScale ?? 1)} onChange={e => update({ uiScale: Number(e.target.value) })}>
-                  <option value="0.9">90%</option>
+                {/* UX-38：缩放只给 100/125/150，旧 90/110 就近归档显示 */}
+                <select className="select" value={String(normalizeUiScale(settings.uiScale))} onChange={e => update({ uiScale: Number(e.target.value) })}>
                   <option value="1">100%</option>
-                  <option value="1.1">110%</option>
                   <option value="1.25">125%</option>
+                  <option value="1.5">150%</option>
                 </select>
               </div>
             </div>
@@ -462,18 +463,18 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
               <label className="opt-label">{t('强调色')}</label>
               {/*强调色只影响按钮/选中/链接这一层，不动背景；「跟随配色」= 用配色自带主色 */}
               <div className="accent-row">
-                <button className={`accent-dot auto ${(settings.accent || 'blue') === 'auto' ? 'on' : ''}`}
+                <button className={`accent-dot auto ${(settings.accent || 'auto') === 'auto' ? 'on' : ''}`}
                   title={t('跟随配色')} onClick={() => update({ accent: 'auto' })}>
                   <Icon name="palette" size={12} />
                 </button>
                 {ACCENTS.map(a => (
-                  <button key={a.id} className={`accent-dot ${(settings.accent || 'blue') === a.id ? 'on' : ''}`}
+                  <button key={a.id} className={`accent-dot ${(settings.accent || 'auto') === a.id ? 'on' : ''}`}
                     style={{ background: a.color }} title={t(a.label)} onClick={() => update({ accent: a.id })} />
                 ))}
                 <span className="opt-inline-text" style={{ marginLeft: 6 }}>
-                  {(settings.accent || 'blue') === 'auto'
+                  {(settings.accent || 'auto') === 'auto'
                     ? t('跟随配色')
-                    : t(ACCENTS.find(a => a.id === (settings.accent || 'blue'))?.label || '蓝色')}
+                    : t(ACCENTS.find(a => a.id === (settings.accent || 'auto'))?.label || '蓝色')}
                 </span>
               </div>
             </div>
@@ -594,7 +595,7 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
                 <option value={1000}>{t('{n} 行', { n: '1,000' })}</option><option value={5000}>{t('{n} 行', { n: '5,000' })}</option>
                 <option value={20000}>{t('{n} 行', { n: '20,000' })}</option><option value={100000}>{t('{n} 行', { n: '100,000' })}</option>
                 <option value={500000}>{t('{n} 行', { n: '500,000' })}</option><option value={0}>{t('不限制（谨慎）')}</option>
-              </select><span className="hint">{t('每页条数见下方「数据页大小」；可分页查询翻页不受此上限限制，此上限只约束不可分页语句的单次取回')}</span>
+              </select><span className="hint">{t('每页行数见下方「每页行数」；可分页查询翻页不受此上限限制，此上限只约束不可分页语句的单次取回')}</span>
             </div>
             <div className="field"><label>{t('导出向导默认格式')}</label>
               <select className="select" value={settings.exportFormat || 'xlsx'} onChange={e => update({ exportFormat: e.target.value as any })}>
@@ -604,12 +605,12 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
                 <option value="markdown">Markdown (.md)</option>
               </select>
             </div>
-            <div className="field"><label>{t('数据页大小')}</label>
+            <div className="field"><label>{t('每页行数')}</label>
               <select className="select" value={settings.pageSize} onChange={e => update({ pageSize: Number(e.target.value) })}>
                 <option value={50}>{t('{n} 行/页', { n: 50 })}</option><option value={100}>{t('{n} 行/页', { n: 100 })}</option>
                 <option value={200}>{t('{n} 行/页', { n: 200 })}</option><option value={500}>{t('{n} 行/页', { n: 500 })}</option>
                 <option value={1000}>{t('{n} 行/页', { n: '1,000' })}</option><option value={5000}>{t('{n} 行/页', { n: '5,000' })}</option>
-              </select><span className="hint">{t('新查询窗口的默认每页条数；已打开窗口可在底部单独调整，不影响此设置')}</span>
+              </select><span className="hint">{t('新查询窗口的默认每页行数；已打开窗口可在底部单独调整，不影响此选项')}</span>
             </div>
             <div className="form-section-title">{t('网格显示')}</div>
             <div className="opt-switch-row" style={{ padding: '2px 0 8px' }}>

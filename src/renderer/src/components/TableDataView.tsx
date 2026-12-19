@@ -16,6 +16,7 @@ import {
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
 import { ExportFormatButton, exportExt, lastExportFormat, rememberExportFormat, type AnyExportFormat } from './ExportFormatMenu'
+import { EmptyState } from './EmptyState'
 
 /** 单元格内容显示格式 */
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
@@ -181,7 +182,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const pageSize = useStore(s => s.settings.pageSize)
   const tm = useStore(s => s.tableMeta[tableKey(connId, database, table)])
   const toast = useStore(s => s.toast)
-  const { t, m } = useI18n()
+  const { t, m, friendly } = useI18n()
   const conn = useStore(s => s.connections.find(c => c.id === connId))
   const prefKey = `${connId}::${database}::${table}`
   const rootRef = useRef<HTMLDivElement>(null)
@@ -223,7 +224,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         rowCount: r.rowCount,
         recordPos: tPlain('第 {i} 条记录（共 {n} 条）', { i: (((page - 1) * pageSize) + 1).toLocaleString(), n: r.totalEstimated ? tPlain('约 {n}', { n: Number(r.total || 0).toLocaleString() }) : Number(r.total || 0).toLocaleString() })
       })
-    } catch (e: any) { if (seq === loadSeq.current) setError(m(e?.message || String(e))) }
+    } catch (e: any) { if (seq === loadSeq.current) setError(friendly(e?.message || String(e)).summary) }
     finally { if (seq === loadSeq.current) setLoading(false) }
   }
 
@@ -850,7 +851,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     const target = groups.find(g => g.id === id)
     if (!target) return
     if (target.conditions.length) {
-      const ok = await confirmOk({ tone: 'warning', message: t('确定删除筛选组「{name}」吗？', { name: target.name }) })
+      const ok = await confirmOk({ tone: 'warning', message: t('确定删除筛选组「{name}」吗？此操作不可撤销。', { name: target.name }) })
       if (!ok) return
     }
     const idx = groups.findIndex(g => g.id === id)
@@ -1134,7 +1135,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         <span className="tb-hint">{loading && !columns.length ? t('读取中…') : t('{n} 列', { n: columns.length })}</span>
         <button className={`tb-btn ${propsOpen && !propsClosing ? 'active' : ''}`} aria-pressed={propsOpen && !propsClosing}
           onClick={() => setPropsPanel(!(propsOpen && !propsClosing))} title={t('表属性')}>
-          <Icon name="info" size={13} /> {t('表属性')}
+          <Icon name="columns" size={13} /> {t('表属性')}
         </button>
       </div>
 
@@ -1167,7 +1168,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
                     if (e.key === 'Enter') { e.preventDefault(); commitRenameGroup() }
                     else if (e.key === 'Escape') { e.preventDefault(); cancelRenameGroup() }
                   }} />
-                : <span className="flt-group-name">{g.name}</span>}
+                : <span className="flt-group-name" title={g.name}>{g.name}</span>}
               {!renaming && !!count && <span className="flt-group-count">{count}</span>}
               {!renaming && groups.length > 1 && <button type="button" className="flt-group-x" title={t('删除筛选组')}
                 onClick={e => { e.stopPropagation(); void removeFilterGroup(g.id) }}>×</button>}
@@ -1315,7 +1316,25 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           {isMongo && <button className={`flt-link ${mongoMode ? 'on' : ''}`} onClick={() => setMongoMode(v => !v)}>{t('JSON 筛选')}</button>}
           {!!applied.length && <button className="flt-link" onClick={clearConds}>{t('清除筛选')}</button>}
         </div>
-        <div className="flt-resizer" title={t('拖拽调整筛选面板高度')}
+        <div className="flt-resizer" title={t('拖拽调整筛选面板高度（方向键调整）')}
+          role="separator" aria-orientation="horizontal" aria-label={t('调整筛选面板高度')}
+          aria-valuemin={FILTER_H_MIN}
+          aria-valuemax={Math.max(FILTER_H_MIN, (filterRef.current?.parentElement?.getBoundingClientRect().height || 640) - 120)}
+          aria-valuenow={Math.round(Math.max(FILTER_H_MIN, filterH ?? FILTER_H_DEFAULT))} tabIndex={0}
+          onKeyDown={e => {
+            const step = e.shiftKey ? 32 : 8
+            const host = filterRef.current?.parentElement?.getBoundingClientRect().height || 640
+            const max = Math.max(FILTER_H_MIN, host - 120)
+            const cur = Math.max(FILTER_H_MIN, filterH ?? FILTER_H_DEFAULT)
+            let h: number | null = null
+            if (e.key === 'ArrowUp') h = cur - step
+            else if (e.key === 'ArrowDown') h = cur + step
+            else if (e.key === 'Home') h = FILTER_H_MIN
+            else if (e.key === 'End') h = max
+            if (h === null) return
+            e.preventDefault()
+            setFilterH(Math.round(Math.max(FILTER_H_MIN, Math.min(max, h))))
+          }}
           onPointerDown={onRezDown} onPointerMove={onRezMove} onPointerUp={onRezUp} onPointerCancel={onRezUp} />
       </div>}
 
@@ -1342,7 +1361,9 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
         {data && view === 'form' && <div className="form-view">
           <div className="form-view-body">
-            {!current && <div className="msg" style={{ margin: 12 }}>{t('没有数据')}</div>}
+            {!current && <EmptyState icon="table" title={t('暂无数据')}
+              hint={t('这张表还没有记录，或当前筛选没有结果；可切回网格新建行或清除筛选')}
+              actionLabel={t('切回网格视图')} onAction={() => setView('grid')} />}
             {current && columns.map(c => {
               const v = current[c]
               const isNull = v === null || v === undefined

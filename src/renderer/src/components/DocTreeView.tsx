@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
+import { EmptyState } from './EmptyState'
 
 /**
  * 文档树视图：把一行（尤其 MongoDB 嵌套文档）展开成可折叠的层级，
@@ -35,7 +36,7 @@ function Node({ name, value, depth }: { name: string; value: any; depth: number 
 export function DocTreeView({ rows }: { rows: Record<string, any>[] }) {
   const { t } = useI18n()
   const [expanded, setExpanded] = useState<number[]>([0])
-  if (!rows.length) return <div style={{ padding: 20, color: 'var(--fg-3)', textAlign: 'center', fontSize: 12 }}>{t('没有数据')}</div>
+  if (!rows.length) return <EmptyState icon="collection" title={t('暂无数据')} hint={t('当前筛选没有返回文档，可清除筛选或换个条件重试')} />
   return <div className="doc-tree">
     {rows.map((doc, i) => {
       const isOpen = expanded.includes(i)
@@ -43,9 +44,9 @@ export function DocTreeView({ rows }: { rows: Record<string, any>[] }) {
       return <div className="dt-doc" key={i}>
         <div className="dt-dochead" onClick={() => setExpanded(list => isOpen ? list.filter(x => x !== i) : [...list, i])}>
           <span className="jt-caret">{isOpen ? '▾' : '▸'}</span>
-          <Icon name="collection" size={12} color="var(--accent)" />
+          <Icon name="collection" size={12} color="var(--accent-ink)" />
           <span className="dt-id">{id}</span>
-          <span className="dt-keys">{Object.keys(doc).filter(k => k !== '_id').slice(0, 5).join(', ')}</span>
+          <span className="dt-keys" title={Object.keys(doc).filter(k => k !== '_id').join(', ')}>{Object.keys(doc).filter(k => k !== '_id').slice(0, 5).join(', ')}</span>
         </div>
         {isOpen && Object.entries(doc).map(([k, v]) => <Node key={k} name={k} value={v} depth={2} />)}
       </div>

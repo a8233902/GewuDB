@@ -27,6 +27,7 @@ import type {
   IndexMeta, ForeignKeyMeta, SyncOptions, TransferProfile, TablePref, BackupOptions, RestoreStartOptions
 } from '../shared/types'
 import { bi, tr } from '../shared/i18n'
+import { classifyConnectionError, connectionTestSummary, TEST_CONNECTION_TIMEOUT_MS } from '../shared/friendlyError'
 import { packResult } from '../shared/resultWire'
 import { clampMaxRowsSetting, MAX_ROWS_REV, countNeedsSession, type PagingDialect } from '../shared/queryPaging'
 import { normalizeResultPageSize, RESULT_PAGE_SIZES } from '../shared/resultPaging'
@@ -139,6 +140,8 @@ const sessionInflight = new Map<string, number>()
 const cancelledRuns = new Set<string>()
 const runScope = (connId: string, tabId?: string): string => tabId ? `${connId}::${tabId}` : connId
 const jobs = new JobEngine()
+/** 进行中的「测试连接」（UX-37）：testId → 取消入口，点取消真正关适配器/隧道 */
+const pendingTests = new Map<string, () => void>()
 
 /** 托盘图标（内置 32x32 PNG，避免额外二进制资源） */
 const TRAY_ICON_B64 = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAB/ElEQVR42u2XzUrDQBSFs+hubLVTq9gfmrZYaysWjRu1WvAHIii4KChY30B8AleuBPEVpODGN8jCreCygi/grgvBvoAwcoZMSJobqCCJQgNnM9/NvWcmd8KMprkexvUY43qHcd1iXB8wrotf0sDOidwxjXoY16uM671fLBok1KhSxfshFFfqOybsZe+FWNy9EjHN/i4iInU0uzk8IG+cic2LZ7F1+eLIOH8UE9NlyavmtYdBGANDDGLdDLmQkzBgaVS344WjO+FTptGW/PD2y8cwBoYY6l3kpHaHRi0NXFNJciunklMMAkMMxZCTqjU2QBpAE1HfOFVsSr539e7jGANDDNUjyDmyAXQymgmzUVLFocnMsodBGFMcsW6GXGoHjWQgTJEGZouromKYorJ24KjU2BVxexb5xaaHQRgDQwxiPdwwZc6RDRSWWr4CEM/WJKcYBIYYiiHn2MD/MRB5E0a+DVmqKJKZmlxOpcTMvMMxSzeD4q4fTaK2IZI7bUdTrWPB0j/4EWUX1v3f0TAdE74ltj+RKl56/RClt0+P5m7uw2lCzHi4OJR7eBobCDTgO5IV6ttkATSmNDC0RVWPgKHhSANdK/BI5juU8mxdmsBKKKExsTvUf8LNIGefp8uy4TBjR11LJPdPAg+lkR/Lo72YRH41+xOX0yiv598lNeBNis3wAQAAAABJRU5ErkJggg=='
@@ -435,45 +438,77 @@ function registerIpc(): void {
     store.removeQueriesOfConn(id)
     store.removeConnection(id)
   })
-  handle('connections:test', async (e, cfg: ConnectionConfig) => {
+  handle('connections:test', async (e, cfg: ConnectionConfig, testId?: string) => {
     requireOwn(e)
     let a: BaseAdapter | null = null
     const testKey = '__test__' + randomUUID()
+    const id = testId || testKey
     // 编辑已有连接时渲染层只拿到掩码，这里还原为真实口令再测试
     cfg = store.resolveSecrets(cfg)
     if (cfg.credentialLost) {
       return {
-        ok: false,
+        ok: false, errorKind: 'auth',
         message: bi('已保存的密码无法解密（本机凭据密钥已更换或丢失），请重新输入密码后再测试', 'The saved password can no longer be decrypted (the local credential key changed). Enter the password again.')
       }
     }
-    type TestResult = { ok: boolean; message: string; version?: string }
-    // 各驱动底层连接超时普遍是 15 秒，但「测试连接」必须在 3 秒内给出结果。
-    // work 负责真正连接并在结束时释放连接/隧道；timeout 只负责按时返回。
+    type TestResult = { ok: boolean; message: string; version?: string; errorKind?: string; detail?: string }
+    // UX-37：10 秒超时（旧 3 秒在慢网络/云库上误报），可取消，
+    // 失败区分超时/拒绝/认证/解析/TLS，一句结论 + 原文 detail。
+    let cancelled = false
+    let resolveCancel!: (r: TestResult) => void
+    const cancelPromise = new Promise<TestResult>(resolve => { resolveCancel = resolve })
+    pendingTests.set(id, () => {
+      cancelled = true
+      // 真正取消：关适配器与隧道，打断正在进行的 connect，而不是只放弃等待
+      void a?.close().catch(() => {})
+      closeTunnel(testKey)
+      resolveCancel({ ok: false, errorKind: 'cancelled', message: bi('已取消测试连接', 'Connection test cancelled') })
+    })
     const work = (async (): Promise<TestResult> => {
       try {
         a = await buildAdapter(cfg, testKey)
+        if (cancelled) return { ok: false, errorKind: 'cancelled', message: bi('已取消测试连接', 'Connection test cancelled') }
         await a.connect()
         const dbs = await a.listDatabases()
         const ver = await a.query('SELECT VERSION() AS v').catch(() => null)
         const version = ver?.rows?.[0]?.v ? String(ver.rows[0].v) : undefined
         return { ok: true, message: bi(`连接成功，发现 ${dbs.length} 个数据库`, `Connected, ${dbs.length} database(s) found`), version }
       } catch (err: any) {
-        return { ok: false, message: err?.message || String(err) }
+        if (cancelled) return { ok: false, errorKind: 'cancelled', message: bi('已取消测试连接', 'Connection test cancelled') }
+        const raw = err?.message || String(err)
+        return {
+          ok: false,
+          errorKind: classifyConnectionError(raw),
+          message: bi(connectionTestSummary(raw, 'zh'), connectionTestSummary(raw, 'en')),
+          detail: raw
+        }
       } finally {
-        // 即使 race 先返回超时，work 结束后仍会走到这里释放资源
+        pendingTests.delete(id)
         try { await a?.close() } catch (e) { log.warn('index', e); /* ignore */ }
         closeTunnel(testKey)
       }
     })()
     const timeout = new Promise<TestResult>(resolve => {
-      const timer = setTimeout(() => resolve({
-        ok: false,
-        message: bi('连接超时（3 秒）：服务器无响应或地址/端口不可达', 'Connection timed out (3s): server not responding or host/port unreachable')
-      }), 2900)
+      const timer = setTimeout(() => {
+        // 超时也要释放底层连接，避免悬挂的 connect 继续占隧道
+        void a?.close().catch(() => {})
+        closeTunnel(testKey)
+        resolve({
+          ok: false, errorKind: 'timeout',
+          message: bi(connectionTestSummary('ETIMEDOUT', 'zh'), connectionTestSummary('ETIMEDOUT', 'en'))
+        })
+      }, TEST_CONNECTION_TIMEOUT_MS)
       void work.then(() => clearTimeout(timer))
+      void cancelPromise.then(() => clearTimeout(timer))
     })
-    return Promise.race([work, timeout])
+    return Promise.race([work, timeout, cancelPromise])
+  })
+  handle('connections:testCancel', (e, testId: string) => {
+    requireOwn(e)
+    const cancel = pendingTests.get(testId)
+    if (!cancel) return false
+    cancel()
+    return true
   })
   handle('connections:connect', async (_e, id: string) => {
     try { await ensureConnected(id); return { ok: true, message: bi('已连接', 'Connected') } }
@@ -1173,6 +1208,12 @@ function registerIpc(): void {
     const conn = store.listConnections().find(c => c.id === opts.connId)
     if (!conn) throw new Error(bi('连接不存在', 'Connection not found'))
     if (!getAdapter(opts.connId)) throw new Error(bi('连接未建立，请先连接', 'Not connected; please connect first'))
+    // 转储 SQL 文件走这里拿 jobId（UX-19）：用户选定的落盘路径原样使用，停止按钮才能真正取消
+    if (opts.filePath?.trim()) {
+      const picked = safePath(opts.filePath)
+      const jobId = jobs.start(guardJobPath(backupJobConfig(opts, picked)), getAdapter)
+      return { jobId, name: picked.split(/[\\/]/).pop() || '', filePath: picked }
+    }
     const stamp = nextBackupName('nb3')
     let name = opts.fileName?.trim() || (opts.table ? `${opts.table}_${stamp.split('.')[0]}.nb3` : stamp)
     if (!/\.[a-z0-9]+$/i.test(name)) name = `${name}.nb3`
@@ -1192,7 +1233,7 @@ function registerIpc(): void {
   // 备份窗口的「复制 → 粘贴」：把备份文件复制到另一个数据库（可跨连接）
   handle('backup:paste', (_e, srcConnId: string, srcDb: string, name: string, dstConnId: string, dstDb: string) =>
     copyBackupTo(srcConnId, srcDb, name, dstConnId, dstDb))
-  // 提取 SQL 从…」：选一个备份文件，导成 .sql（不要求在备份目录内）
+  // 从备份文件提取 SQL…」：选一个备份文件，导成 .sql（不要求在备份目录内）
   handle('backup:extractAny', async () => {
     const picked = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow()!, {
       title: bi('选择备份文件', 'Select Backup File'),

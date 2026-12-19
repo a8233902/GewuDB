@@ -13,7 +13,7 @@ export function NewDatabaseDialog({ connId, onClose, onCreated }: {
   onClose: () => void
   onCreated: (message: string, name: string) => void
 }) {
-  const { t, m } = useI18n()
+  const { t, m, friendly } = useI18n()
   useEscClose(onClose)
   const [name, setName] = useState('')
   const [loading, setLoading] = useState(true)
@@ -55,22 +55,22 @@ export function NewDatabaseDialog({ connId, onClose, onCreated }: {
     try {
       const r = await window.api.object.createDatabase(connId, db, charset || undefined, collation || undefined)
       if (r.ok) onCreated(r.message, db)
-      else setErr(m(r.message))
-    } catch (e: any) { setErr(m(e?.message || String(e))) }
+      else setErr(friendly(r.message).summary)
+    } catch (e: any) { setErr(friendly(e?.message || String(e)).summary) }
     finally { setSaving(false) }
   }
 
-  const labelStyle: React.CSSProperties = { fontSize: 12, color: 'var(--fg-2)', margin: '10px 0 4px' }
+  const labelStyle: React.CSSProperties = { fontSize: 12.5, color: 'var(--fg-2)', margin: '10px 0 4px' }
 
   return (
     <div className="overlay">
       <div className="modal input-modal" onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void create() } }}>
-        <div className="modal-head"><Icon name="database" size={17} color="var(--accent)" /> {t('新建数据库')}
+        <div className="modal-head"><Icon name="database" size={17} color="var(--accent-ink)" /> {t('新建数据库')}
           <div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
-          {!loading && note && <div style={{ fontSize: 12, color: 'var(--fg-3)', marginBottom: 8 }}>{note}</div>}
-          {err && <div style={{ fontSize: 12, color: 'var(--red)', marginBottom: 8 }}>{err}</div>}
+          {!loading && note && <div style={{ fontSize: 12.5, color: 'var(--fg-3)', marginBottom: 8 }}>{note}</div>}
+          {err && <div style={{ fontSize: 12.5, color: 'var(--red)', marginBottom: 8 }}>{err}</div>}
           <div style={labelStyle}>{t('输入新数据库名称')}</div>
           <input ref={inputRef} className="input" value={name} onChange={e => setName(e.target.value)} placeholder={t('输入新数据库名称')} />
           {!loading && charsets.length > 0 && <>

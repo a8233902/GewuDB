@@ -357,6 +357,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 本次执行是否被用户停止：结果区显示持久「已取消」标记，不随 toast 4 秒消失 */
   const [cancelled, setCancelled] = useState(false)
   const [running, setRunning] = useState(false)
+  const [exporting, setExporting] = useState(false)
   /** 多语句执行时每个结果集各占一个页签 */
   const [resultSets, setResultSets] = useState<ResultSet[]>([])
   const resultSetsRef = useRef<ResultSet[]>([])
@@ -395,7 +396,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /**
    * 结果离散分页（DBX 式）：当前页独立状态，翻页按 offset/limit 向主进程
    * 取该页替换显示，不累计、不本地切片。行号跨页连续。
-   * 每页条数：settings.pageSize（选项 → 数据 → 数据页大小）只是
+   * 每页行数：settings.pageSize（选项 → 数据 → 每页行数）只是
    * 新查询窗口的默认值，本窗口打开时取它；之后底部下拉只改本窗口
    * 自己的条数，不写回设置，设置里改默认值也只影响之后新开的窗口，
    * 已打开窗口保持自己的（多窗口互不影响）。
@@ -404,7 +405,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
    */
   const [pageSize, setPageSize] = useState(() =>
     normalizeResultPageSize(useStore.getState().settings.pageSize))
-  /** 本窗口是否已手动调整过每页条数（手动后不再采纳设置默认值） */
+  /** 本窗口是否已手动调整过每页行数（手动后不再采纳设置默认值） */
   const pageSizeManualRef = useRef(false)
   /** 是否已采纳过启动载入的设置默认值（只采纳一次） */
   const pageSizeDefaultAdoptedRef = useRef(useStore.getState().settingsLoaded)
@@ -518,7 +519,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     pageSize: s.settings.pageSize,
     settingsLoaded: s.settingsLoaded
   })))
-  /** 设置里的每页条数默认值（选项 → 数据 → 数据页大小）：只决定新窗口初值 */
+  /** 设置里的每页行数默认值（选项 → 数据 → 每页行数）：只决定新窗口初值 */
   const configuredPageSize = normalizeResultPageSize(settings.pageSize)
   // 「跟随系统」时系统明暗变化也要让编辑器 chrome 跟上（此前靠 settings 整体换引用偶然触发）
   const [, setSysThemeTick] = useState(0)
@@ -532,7 +533,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }, [settings.theme])
   const { t, m } = useI18n()
   /**
-   * Ctrl + 滚轮缩放字号：先改 CSS 变量立即生效，
+   * Ctrl+滚轮缩放字号：先改 CSS 变量立即生效，
    * 400ms 后写回设置（避免滚轮狂转时反复落盘）；右下角给一个字号提示。
    */
   const onZoom = useCallback((size: number) => {
@@ -2193,6 +2194,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
 
   /** 导出：离散分页下当前只有一页，未全量必须先明示确认再导 */
   const handleExport = async (fmt: ExportFmt) => {
+    // UX-20：导出忙碌态防重复，大结果集写盘期间按钮禁用+提示，不像卡死
+    if (!result || exporting) return
+    setExporting(true)
+    try { await handleExportInner(fmt) } finally { setExporting(false) }
+  }
+  const handleExportInner = async (fmt: ExportFmt) => {
     if (!result) return
     const full = !result.truncated && !result.hasMore && curPage === 1
       && (paging.totalRowsExact == null || pageRowCount >= paging.totalRowsExact)
@@ -2327,7 +2334,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       <div className="query-toolbar">
         <button className={`btn q-act q-save ${queryDirty ? 'dirty' : ''}`}
           onClick={() => window.dispatchEvent(new CustomEvent('gewudb:save-query', { detail: { tabId } }))}
-          title={t('保存 (Ctrl+S)')}>
+          title={t('保存（Ctrl+S）')}>
           <Icon name="save" size={12} /> {t('保存')}
         </button>
         <span className="qt-sep" />
@@ -2358,7 +2365,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         </label>}
         <span className="qt-sep" />
         <button className="btn primary q-act" onClick={() => void run()} disabled={running || !sqlText.trim()}
-          title={hasSelection ? t('执行已选择的 (Ctrl+R)') : t('执行 (Ctrl+R)')}>
+          title={hasSelection ? t('执行选中部分（Ctrl+R / Ctrl+Enter）') : t('执行（Ctrl+R / Ctrl+Enter）')}>
           {running
             ? <><span className="spinner" /> {queuePos > 0 ? t('排队中') : t('执行中')}</>
             : <><Icon name="play" size={12} /> {hasSelection ? t('执行已选择的') : t('执行')}</>}
@@ -2384,7 +2391,21 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
 
       {hasPanel && <>
       <div className="q-splitter" onMouseDown={startSplit} onDoubleClick={() => { setEditorPct(50); localStorage.setItem('gewudb.queryEditorPct', '50') }}
-        title={t('拖动调整查询窗口与结果窗口高度（双击复位）')} />
+        role="separator" aria-orientation="horizontal" aria-label={t('调整查询窗口与结果窗口高度')}
+        aria-valuemin={18} aria-valuemax={85} aria-valuenow={Math.round(editorPct)} tabIndex={0}
+        onKeyDown={e => {
+          const step = e.shiftKey ? 10 : 2
+          let pct: number | null = null
+          if (e.key === 'ArrowUp') pct = editorPct - step
+          else if (e.key === 'ArrowDown') pct = editorPct + step
+          else if (e.key === 'Home') pct = 18
+          else if (e.key === 'End') pct = 85
+          if (pct === null) return
+          e.preventDefault()
+          pct = Math.round(Math.max(18, Math.min(85, pct)))
+          setEditorPct(pct); localStorage.setItem('gewudb.queryEditorPct', String(pct))
+        }}
+        title={t('拖动调整查询窗口与结果窗口高度（方向键调整，双击复位）')} />
 
       <div className="result-panel">
         {/* 执行中顶部 2px 不确定进度条：即使查询没有流式进度，用户也能确认「还在跑」 */}
@@ -2436,7 +2457,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               <pre>{failedSql.length > 1200 ? `${failedSql.slice(0, 1200)} …` : failedSql}</pre>
             </div>}
             {help && <div className="qerr-help">
-              <Icon name="info" size={13} color="var(--accent)" />
+              <Icon name="info" size={13} color="var(--accent-ink)" />
               <div className="qerr-help-body">
                 <b>{t(help.title)}</b>
                 {help.tips.length > 0 && <ul>
@@ -2465,7 +2486,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           {!error && !running && !result && stmtRows.length === 0 && <div className="res-empty">
             <Icon name="table" size={26} color="var(--fg-3)" />
             <div className="re-title">{message || t('尚无查询结果')}</div>
-            <div className="re-sub">{message ? '' : t('按 Ctrl+R 执行全部 SQL，或选中一段后只执行选中部分')}</div>
+            <div className="re-sub">{message ? '' : t('按 Ctrl+R / Ctrl+Enter 执行全部 SQL，或选中一段后只执行选中部分')}</div>
           </div>}
 
           {/* 多语句执行清单：查询 / 信息 / 查询时间（出错的行在「信息」列标红）。
@@ -2525,7 +2546,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               </button>
               {/* 导出放在网格自己的底栏（＋ − ✓ ✕ 同排，右端）：多结果集时跟着当前网格走，不会认错。
                   先选格式（记住上次选择）再进保存框，不再直达保存框默认 xlsx */}
-              <ExportFormatButton className="ge-export" disabled={running}
+              <ExportFormatButton className="ge-export" disabled={running} busy={exporting}
                 title={t('导出当前结果集（先选择格式）')}
                 formats={['xlsx', 'csv', 'json', 'sql', 'markdown']}
                 onPick={fmt => { if (result) void handleExport(fmt as ExportFmt) }} />
@@ -2581,6 +2602,6 @@ async function exportResult(r: QueryResult, fmt: ExportFmt = 'xlsx', tableName =
     res.ok ? 'ok' : 'err'
   )
   // 离散分页下导出的只是当前页（导出前已确认明示），导完再提醒一次别当全量
-  if (res.ok && (r.hasMore || (r.pageOffset ?? 0) > 0)) useStore.getState().toast(tPlain('导出的是当前页（共 {n} 行），不是全量结果', { n: allRows.length.toLocaleString() }), 'info')
-  else if (res.ok && r.truncated) useStore.getState().toast(tPlain('结果集已达到总上限，导出的是当前页（共 {n} 行）', { n: r.rowCount.toLocaleString() }), 'info')
+  if (res.ok && (r.hasMore || (r.pageOffset ?? 0) > 0)) useStore.getState().toast(tPlain('导出的是当前页（共 {n} 行），不是全量结果', { n: allRows.length.toLocaleString() }), 'info', { important: true })
+  else if (res.ok && r.truncated) useStore.getState().toast(tPlain('结果集已达到总上限，导出的是当前页（共 {n} 行）', { n: r.rowCount.toLocaleString() }), 'info', { important: true })
 }

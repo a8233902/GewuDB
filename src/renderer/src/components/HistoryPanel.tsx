@@ -7,6 +7,7 @@ import type { HistoryEntry } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
 import { sqlErrorCode } from '../sqlHelp'
+import { EmptyState } from './EmptyState'
 
 /**
  * 历史日志：
@@ -97,11 +98,11 @@ export function HistoryPanel({ active, onClose, onRestore }: {
 
   const clear = async () => {
     if (!rows?.length) return
-    if (!(await confirmOk({ tone: 'warning', message: (t('确定要清空全部历史日志吗？')) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定清空全部历史日志吗？此操作不可撤销。')) }))) return
     await window.api.query.clearHistory()
     setRows([])
     setDetail(null)
-    toast(t('历史已清空'), 'ok')
+    toast(t('历史已清空'), 'ok', { important: true })
   }
 
   const toggleSave = (v: boolean) => {
@@ -120,7 +121,7 @@ export function HistoryPanel({ active, onClose, onRestore }: {
 
   return <div className="hist-page">
     <div className="hist-head">
-      <Icon name="history" size={15} color="var(--accent)" />
+      <Icon name="history" size={15} color="var(--accent-ink)" />
       <span className="hist-title">{t('历史')}</span>
       <span className="hist-count">{rows?.length ?? 0}</span>
       <div className="spacer" />
@@ -148,9 +149,13 @@ export function HistoryPanel({ active, onClose, onRestore }: {
 
     <div className="hist-list">
       {rows === null && <div className="hist-empty">{t('加载中…')}</div>}
-      {rows !== null && list.length === 0 && <div className="hist-empty">
-        {q.trim() ? t('没有匹配的历史记录') : filter !== 'all' ? t('该类型没有记录') : t('暂无历史')}
-      </div>}
+      {rows !== null && list.length === 0 && (
+        <EmptyState icon="history"
+          title={q.trim() ? t('没有匹配的历史记录') : filter !== 'all' ? t('该类型没有记录') : t('暂无历史')}
+          hint={q.trim() || filter !== 'all' ? t('换个关键词，或清除筛选查看全部历史') : t('执行过的 SQL 会记录在这里，可一键重新打开')}
+          actionLabel={q.trim() || filter !== 'all' ? t('清除筛选') : undefined}
+          onAction={q.trim() || filter !== 'all' ? () => { setQ(''); setFilter('all') } : undefined} />
+      )}
       {list.map(h => {
         const cat = catOf(h)
         return <div key={h.id} className={`hist-card ${h.success ? '' : 'failed'}`} onClick={() => setDetail(h)}>

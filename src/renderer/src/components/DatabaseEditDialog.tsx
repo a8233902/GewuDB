@@ -13,7 +13,7 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
   onClose: () => void
   onSaved: (message: string) => void
 }) {
-  const { t, m } = useI18n()
+  const { t, m, friendly } = useI18n()
   useEscClose(onClose)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -28,7 +28,7 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
     void window.api.object.databaseInfo(connId, db).then(r => {
       if (!alive) return
       setLoading(false)
-      if (!r.ok) { setErr(m(r.message)); return }
+      if (!r.ok) { setErr(friendly(r.message).summary); return }
       const cs = r.charset || ''
       const co = r.collation || ''
       const all = r.collations || {}
@@ -39,7 +39,7 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
     }).catch((e: any) => {
       if (!alive) return
       setLoading(false)
-      setErr(m(e?.message || String(e)))
+      setErr(friendly(e?.message || String(e)).summary)
     })
     return () => { alive = false }
   }, [connId, db])
@@ -50,22 +50,22 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
     try {
       const r = await window.api.object.alterDatabase(connId, db, charset, collation)
       if (r.ok) onSaved(r.message)
-      else setErr(m(r.message))
-    } catch (e: any) { setErr(m(e?.message || String(e))) }
+      else setErr(friendly(r.message).summary)
+    } catch (e: any) { setErr(friendly(e?.message || String(e)).summary) }
     finally { setSaving(false) }
   }
 
-  const labelStyle: React.CSSProperties = { fontSize: 12, color: 'var(--fg-2)', margin: '10px 0 4px' }
+  const labelStyle: React.CSSProperties = { fontSize: 12.5, color: 'var(--fg-2)', margin: '10px 0 4px' }
 
   return (
     <div className="overlay">
       <div className="modal input-modal">
-        <div className="modal-head"><Icon name="database" size={17} color="var(--accent)" /> {t('数据库属性')} · {db}
+        <div className="modal-head"><Icon name="database" size={17} color="var(--accent-ink)" /> {t('数据库属性')} · {db}
           <div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
-          {loading ? <div style={{ fontSize: 12, color: 'var(--fg-3)' }}>{t('正在读取…')}</div>
-            : err ? <div style={{ fontSize: 12, color: 'var(--red)' }}>{err}</div>
+          {loading ? <div style={{ fontSize: 12.5, color: 'var(--fg-3)' }}>{t('正在读取…')}</div>
+            : err ? <div style={{ fontSize: 12.5, color: 'var(--red)' }}>{err}</div>
               : <>
                 <div style={labelStyle}>{t('字符集')}</div>
                 <select className="input" value={charset} onChange={e => {

@@ -146,7 +146,7 @@ const statementBand = ViewPlugin.fromClass(class {
 }, { decorations: v => v.decorations })
 
 /**
- * Ctrl + 滚轮缩放字号：只用 CSS 改字号、不重建编辑器，
+ * Ctrl+滚轮缩放字号：只用 CSS 改字号、不重建编辑器，
  * 所以补全弹窗、撤销历史都不会丢；done 回调负责把新字号写进设置。
  */
 function zoomOnWheel(onZoom?: (size: number) => void): Extension {

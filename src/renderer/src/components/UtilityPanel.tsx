@@ -6,6 +6,7 @@ import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
 import { OptionsDialog } from './OptionsDialog'
 import { copyToClipboard } from '../utils/clipboard'
+import { INFO_PANE_DEFAULT, INFO_PANE_MAX, INFO_PANE_MIN } from '@shared/uxLayout'
 
 /** 历史日志已独立成标签页（HistoryPanel），这里只剩设置/帮助/关于三个浮层 */
 export type PanelKind = 'settings' | 'help' | 'about' | null
@@ -27,18 +28,18 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
 
   if (kind === 'help') return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal wide">
-      <div className="modal-head"><Icon name="info" size={17} color="var(--accent)" /> {t('使用文档')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button></div>
+      <div className="modal-head"><Icon name="info" size={17} color="var(--accent-ink)" /> {t('使用文档')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button></div>
       <div className="modal-body">
         <div className="form-section-title">{t('快速开始')}</div>
         <div className="msg ok">
-          {t('① 点顶部栏「新建连接」添加数据库 · ② 在左侧展开库与表 · ③ 双击表查看与编辑数据 · ④ 点顶部栏齿轮（或 Ctrl+,）切换语言、主题与外观')}
+          {t('① 点顶部栏「新建连接」添加数据库 · ② 在左侧单击选中、双击打开连接/库/表 · ③ 右键查看更多操作 · ④ 点顶部栏「选项」（或 Ctrl+,）切换语言、主题与外观')}
         </div>
         <div className="form-section-title">{t('键盘快捷键')}</div>
         <div className="shortcut-grid">
           {[
-            ['Ctrl + N', t('新建查询')], ['Ctrl + W', t('关闭标签')], ['Ctrl + F', t('查找')],
-            ['F3', t('查找下一个')], ['Ctrl + Enter', t('执行')], ['Ctrl + ,', t('选项')],
-            ['Alt + F / E / V / T / H', t('打开对应菜单')], ['右键标题栏', t('打开完整菜单')], ['Ctrl + B', t('显示/隐藏侧边栏')],
+            ['Ctrl+N', t('新建查询')], ['Ctrl+W', t('关闭标签')], ['Ctrl+F', t('查找')],
+            ['F3', t('查找下一个')], ['Ctrl+Enter', t('执行')], ['Ctrl+,', t('选项')],
+            ['Alt+F / Alt+E / Alt+V / Alt+T / Alt+H', t('打开对应菜单')], ['右键标题栏', t('打开完整菜单')], ['Ctrl+B', t('显示/隐藏侧边栏')],
             ['F5', t('刷新对象')]
           ].map(([k, v]) => <div className="shortcut-row" key={k}><kbd>{k}</kbd><span>{v}</span></div>)}
         </div>
@@ -54,9 +55,9 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
 
   if (kind === 'about') return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal narrow">
-      <div className="modal-head"><Icon name="info" size={17} color="var(--accent)" /> {t('关于 GewuDB')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button></div>
+      <div className="modal-head"><Icon name="info" size={17} color="var(--accent-ink)" /> {t('关于 GewuDB')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button></div>
       <div className="modal-body" style={{ textAlign: 'center' }}>
-        <div style={{ width: 54, height: 54, borderRadius: 14, background: 'linear-gradient(135deg, var(--accent), var(--accent-2))', display: 'grid', placeItems: 'center', margin: '8px auto 14px', color: 'white', fontSize: 22, fontWeight: 800 }}>DB</div>
+        <div style={{ width: 54, height: 54, borderRadius: 14, background: 'linear-gradient(135deg, var(--accent-fill-strong), color-mix(in srgb, var(--accent-fill-strong) 72%, #000))', display: 'grid', placeItems: 'center', margin: '8px auto 14px', color: 'white', fontSize: 22, fontWeight: 800 }}>DB</div>
         <h2 style={{ margin: '0 0 4px' }}>GewuDB</h2>
         <div style={{ color: 'var(--fg-3)' }}>{t('版本 {v} · 多数据库管理工作台', { v: version || '1.0.0' })}</div>
         <div className="msg ok" style={{ textAlign: 'left', marginTop: 18 }}>
@@ -73,11 +74,11 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
   return null
 }
 
-/** 右侧信息窗格：「对象信息」——常驻显示、不可关闭，页签分区展示 */
+/** 右侧信息窗格：「对象信息」——UX-31 可折叠（默认收起）、左缘拖宽并记忆，页签分区展示 */
 type InfoTab = 'general' | 'columns' | 'indexes' | 'fks' | 'ddl' | 'deps'
 
 export function InfoPane() {
-  const { infoTarget, tableMeta, connections } = useStore(useShallow(s => ({ infoTarget: s.infoTarget, tableMeta: s.tableMeta, connections: s.connections })))
+  const { infoTarget, tableMeta, connections, infoWidth, setInfoWidth, setInfoOpen } = useStore(useShallow(s => ({ infoTarget: s.infoTarget, tableMeta: s.tableMeta, connections: s.connections, infoWidth: s.infoWidth, setInfoWidth: s.setInfoWidth, setInfoOpen: s.setInfoOpen })))
   const { t } = useI18n()
   const [tab, setTab] = useState<InfoTab>('general')
   const [deps, setDeps] = useState<{ referrers: any[]; references: any[] } | null>(null)
@@ -113,9 +114,33 @@ export function InfoPane() {
     ['deps', t('依赖'), !isKey]
   ]
 
-  return <aside className="info-pane">
+  /** 左缘拖宽：往左拖变宽；拖动中只改 store 宽度（已 clamp+记忆），松手即落盘 */
+  const startInfoResize = (e: React.MouseEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startW = infoWidth
+    const move = (ev: MouseEvent) => setInfoWidth(startW + (startX - ev.clientX))
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up) }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+  }
+
+  return <aside className="info-pane" style={{ width: infoWidth, minWidth: infoWidth }}>
+    <div className="info-resizer" title={t('拖动以调整宽度（方向键调整，双击复位）')} onMouseDown={startInfoResize}
+      role="separator" aria-orientation="vertical" aria-label={t('调整对象信息宽度')}
+      aria-valuemin={INFO_PANE_MIN} aria-valuemax={INFO_PANE_MAX} aria-valuenow={Math.round(infoWidth)} tabIndex={0}
+      onKeyDown={e => {
+        const step = e.shiftKey ? 32 : 8
+        if (e.key === 'ArrowLeft') { e.preventDefault(); setInfoWidth(infoWidth + step) }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); setInfoWidth(infoWidth - step) }
+        else if (e.key === 'Home') { e.preventDefault(); setInfoWidth(INFO_PANE_MAX) }
+        else if (e.key === 'End') { e.preventDefault(); setInfoWidth(INFO_PANE_MIN) }
+      }}
+      onDoubleClick={() => setInfoWidth(INFO_PANE_DEFAULT)} />
     <div className="info-head">
-      <Icon name="info" size={14} color="var(--accent)" /> {t('对象信息')}
+      <Icon name="info" size={14} color="var(--accent-ink)" /> {t('对象信息')}
+      <span className="spacer" />
+      <button className="btn ghost icon" title={t('收起对象信息')} aria-label={t('收起对象信息')} onClick={() => setInfoOpen(false)}><Icon name="close" size={13} /></button>
     </div>
 
     {!tm ? <div className="info-empty">
@@ -125,7 +150,7 @@ export function InfoPane() {
       {/* 对象抬头：图标 + 名称 + 类型 */}
       <div className="info-obj">
         <div className={`io-icon ${tm.kind}`}>
-          <Icon name={isKey ? 'key' : tm.kind === 'view' ? 'view' : tm.kind === 'collection' ? 'mongodb' : 'table'} size={20} />
+          <Icon name={isKey ? 'key' : tm.kind === 'view' ? 'view' : tm.kind === 'collection' ? 'leafLine' : 'table'} size={20} />
         </div>
         <div className="io-meta">
           <div className="io-name" title={tm.name}>{tm.name}</div>

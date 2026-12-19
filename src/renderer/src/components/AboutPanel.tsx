@@ -87,7 +87,7 @@ export function AboutPanel() {
             <span className={`about-repo-icon ${r.key}`}><Icon name={r.key} size={18} /></span>
             <span className="about-repo-text">
               <span className="about-repo-name">{r.name}</span>
-              <span className="about-repo-url">{r.label}</span>
+              <span className="about-repo-url" title={r.url}>{r.label}</span>
             </span>
             <Icon name="external" size={14} />
           </button>
@@ -96,7 +96,7 @@ export function AboutPanel() {
           <span className="about-repo-icon wechat"><Icon name="wechat" size={18} /></span>
           <span className="about-repo-text">
             <span className="about-repo-name">{t(WECHAT_GROUP.name)}</span>
-            <span className="about-repo-url">{t(WECHAT_GROUP.label)}</span>
+            <span className="about-repo-url" title={WECHAT_GROUP.url}>{t(WECHAT_GROUP.label)}</span>
           </span>
           <Icon name="external" size={14} />
         </button>

@@ -1,4 +1,5 @@
 import type { AppSettings } from '@shared/types'
+import { normalizeUiScale } from '@shared/uxLayout'
 
 /**
  * 外观应用层：把「选项 → 外观」里的偏好写到 <html> 的属性与 CSS 变量上。
@@ -27,11 +28,11 @@ const DEFAULT_SANS = `'Inter', 'Geist', -apple-system, BlinkMacSystemFont, 'Sego
 
 /**
  * SQL 编辑器默认字体与六色（深色）。
- * 字号从10px 上调到 13px：10px 在 1080p/2K 屏下过小，
- * 是本工具「文字看不清」的首要来源；用户仍可在选项里调回 10。
+ * 字号默认 13.5px（UX-23 强调档）：10px 在 1080p/2K 屏下过小，
+ * 是本工具「文字看不清」的首要来源；用户仍可在选项里按需调小。
  */
 export const NAVICAT_EDITOR_FONT = '"Consolas"'
-export const NAVICAT_EDITOR_FONT_SIZE = 13
+export const NAVICAT_EDITOR_FONT_SIZE = 13.5
 export const NAVICAT_EDITOR_COLORS: NonNullable<AppSettings['editorColors']> = {
   normal: '#f0f0f0', keyword: '#79c4f0', string: '#ff6a88',
   number: '#aaff6a', comment: '#8f8f8f', background: '#282828'
@@ -68,8 +69,8 @@ export function applyAppearance(s: Partial<AppSettings>): void {
     else root.style.removeProperty(cssVar)
   }
 
-  // 界面缩放：用 zoom，整数倍不会让字体发虚
-  const scale = typeof s.uiScale === 'number' && s.uiScale > 0 ? s.uiScale : 1
+  // UX-38 界面缩放：只认 100/125/150 三档，旧 90%/110% 就近归档，避免非整数倍发虚
+  const scale = normalizeUiScale(s.uiScale)
   ;(root.style as any).zoom = scale === 1 ? '' : String(scale)
 }
 

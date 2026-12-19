@@ -6,6 +6,8 @@ export type MenuItem =
   | {
       id: string
       label: string
+      /** 副标题：区分同名近义入口（UX-24 导出四路） */
+      hint?: string
       shortcut?: string
       disabled?: boolean
       checked?: boolean
@@ -88,13 +90,14 @@ export function MenuBar({ menus, onCommand, initialOpen }: { menus: MenuDef[]; o
     if (it.kind === 'sep') return <div className="menu-sep" key={key} />
     const hasSub = !!it.children?.length
     return <button key={key}
-      className={`menu-item ${hasSub ? 'has-sub' : ''} ${inSub && it.checked ? 'checked' : ''}`}
+      className={`menu-item ${hasSub ? 'has-sub' : ''} ${it.hint ? 'has-hint' : ''} ${inSub && it.checked ? 'checked' : ''}`}
+      title={it.hint ? `${it.label} — ${it.hint}` : it.label}
       disabled={it.disabled}
       onMouseEnter={e => { cancelSub(); if (hasSub) openSub(e, it.children!); else if (inSub) setSub(s => s) }}
       onClick={e => { if (hasSub) { openSub(e, it.children!); return } runItem(it) }}>
       <span className="mi-check">{it.checked ? <Icon name="check" size={12} /> : ''}</span>
       {it.dot ? <span className="ci-dot" style={{ background: it.dot, marginRight: 6 }} /> : null}
-      <span className="mi-label">{it.label}</span>
+      <span className="mi-text"><span className="mi-label">{it.label}</span>{it.hint && <span className="mi-hint">{it.hint}</span>}</span>
       {it.shortcut && <span className="mi-shortcut">{it.shortcut}</span>}
       {hasSub && <span className="mi-arrow"><Icon name="chevron" size={11} /></span>}
     </button>

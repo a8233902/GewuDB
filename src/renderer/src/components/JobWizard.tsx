@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react'
+﻿import React, { useEffect, useRef, useState } from 'react'
 import { Icon, dbLabel, dbGlyph } from './Icon'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
@@ -7,19 +7,24 @@ import { useEscClose } from '../utils/useEscClose'
 import type { JobConfig, JobProgress, ConnectionConfig, DbObject, SyncPreview, FieldMapping, ImportInspection } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 import { exportExt, rememberExportFormat, type AnyExportFormat } from './ExportFormatMenu'
+import { AsyncButton } from './AsyncButton'
+import { EmptyState } from './EmptyState'
 
 export type WizardKind = 'import' | 'export' | 'backup' | 'transfer' | 'sync' | 'structsync' | 'datagen' | 'restore'
 
-export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose }: {
-  kind: WizardKind; initialConn?: string; initialDb?: string; initialTable?: string; onClose: () => void
+export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJobId, onClose }: {
+  kind: WizardKind; initialConn?: string; initialDb?: string; initialTable?: string
+  /** 从状态栏胶囊回访后台任务时传入：直接回到执行步看进度（UX-19） */
+  initialJobId?: string; onClose: () => void
 }) {
   const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
-  const { t, m } = useI18n()
-  useEscClose(onClose)
+  const { t, m, friendly } = useI18n()
+  const closeWizardRef = useRef(onClose)
+  useEscClose(() => closeWizardRef.current())
   const titles: Record<WizardKind, string> = { import: t('导入数据'), export: t('导出数据'), backup: t('备份数据库'), transfer: t('数据传输'), sync: t('数据同步'), structsync: t('结构同步'), datagen: t('数据生成'), restore: t('还原备份') }
   const steps = kind === 'backup' ? [t('选择范围'), t('设置文件'), t('执行')] : [t('选择对象'), t('配置选项'), t('执行')]
 
-  const [step, setStep] = useState(0)
+  const [step, setStep] = useState(initialJobId ? 2 : 0)
   const [sourceConn, setSourceConn] = useState(initialConn || '')
   const [sourceDb, setSourceDb] = useState(initialDb || '')
   const [sourceTable, setSourceTable] = useState(initialTable || '')
@@ -46,7 +51,7 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
   const [tableCols, setTableCols] = useState<string[]>([])
   const [profiles, setProfiles] = useState<any[]>([])
   const [profileName, setProfileName] = useState('')
-  const [jobId, setJobId] = useState<string | null>(null)
+  const [jobId, setJobId] = useState<string | null>(initialJobId || null)
   const [progress, setProgress] = useState<JobProgress | null>(null)
   const [busy, setBusy] = useState(false)
   const [selectedProfile, setSelectedProfile] = useState('')
@@ -57,6 +62,12 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
   useEffect(() => { void window.api.transfer.profiles().then(setProfiles) }, [])
 
   useEffect(() => window.api.onJobProgress(p => { if (jobId && p.jobId === jobId) { setProgress(p); if (p.done) loadHistory() } }), [jobId])
+  // 回访后台任务：先拉一次当前进度（推送可能已错过完成事件）
+  useEffect(() => {
+    if (!initialJobId) return
+    void window.api.job.progress(initialJobId).then(p => { if (p) setProgress(p) }).catch(() => {})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialJobId])
 
   useEffect(() => {
     if (!sourceConn) return
@@ -168,6 +179,26 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
     catch (e: any) { toast(m(e.message), 'err') }
   }
 
+  /** 后台运行（UX-19）：登记状态栏胶囊后关窗，点击胶囊重开本向导执行步 */
+  const runInBackground = () => {
+    if (!jobId) return
+    const prevTitle = useStore.getState().backgroundJobs.find(j => j.jobId === jobId)?.title
+    useStore.getState().upsertBackgroundJob({
+      jobId, source: 'wizard', wizardKind: kind,
+      title: prevTitle || `${titles[kind]} · ${sourceTable || sourceDb || ''}`.trim(),
+      progress
+    })
+    toast(t('任务已在后台运行，点击状态栏任务可查看进度'), 'info')
+    onClose()
+  }
+  const closeWizard = () => {
+    // 已结束的后台任务关闭即清胶囊；运行中点关闭等同后台运行，不丢任务
+    if (jobId && progress?.done) useStore.getState().dismissBackgroundJob(jobId)
+    else if (jobId && !progress?.done) { runInBackground(); return }
+    onClose()
+  }
+  closeWizardRef.current = closeWizard
+
   const done = progress?.done
   const failed = !!progress?.error
   const pct = progress && progress.total ? Math.round(progress.current / progress.total * 100) : 0
@@ -176,10 +207,10 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget && !jobId) onClose() }}>
       <div className="modal wide">
         <div className="modal-head">
-          <Icon name={kind === 'import' ? 'upload' : kind === 'export' || kind === 'backup' ? 'download' : 'swap'} size={17} color="var(--accent)" />
+          <Icon name={kind === 'import' ? 'upload' : kind === 'export' || kind === 'backup' ? 'download' : 'swap'} size={17} color="var(--accent-ink)" />
           {titles[kind]}
           <div className="spacer" />
-          <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
+          <button className="btn ghost icon" onClick={closeWizard} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           <div className="wizard-steps">
@@ -214,7 +245,9 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
                   <div className="spacer" />
                   <span style={{ color: 'var(--fg-3)', fontSize: 11 }}>{t.kind}</span>
                 </div>)}
-                {tables.length === 0 && <div className="item" style={{ color: 'var(--fg-3)' }}>{t('请先选择数据库')}</div>}
+                {tables.length === 0 && <EmptyState compact icon="table"
+                  title={sourceDb ? t('该数据库暂无表/集合') : t('请先选择数据库')}
+                  hint={sourceDb ? t('换一个数据库，或先在该库新建表') : t('选择连接与数据库后，这里会列出可处理的表')} />}
               </div>
             </div>}
 
@@ -267,7 +300,7 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
               <div className="map-grid">
                 <div className="map-head"><span>{t('源字段')}</span><span>{t('目标字段')}</span><span>{t('目标类型（自动建表时）')}</span><span>{t('跳过')}</span><span>{t('样例')}</span></div>
                 {mapping.map((mp, i) => <div className="map-row" key={mp.from}>
-                  <span className="map-from">{mp.from}</span>
+                  <span className="map-from" title={mp.from}>{mp.from}</span>
                   <input className="input" value={mp.to} placeholder={mp.from} onChange={e => setMapping(list => list.map((x, idx) => idx === i ? { ...x, to: e.target.value } : x))} />
                   <input className="input" value={mp.type || ''} placeholder={t('自动推断')} onChange={e => setMapping(list => list.map((x, idx) => idx === i ? { ...x, type: e.target.value } : x))} />
                   <input type="checkbox" checked={!!mp.skip} onChange={e => setMapping(list => list.map((x, idx) => idx === i ? { ...x, skip: e.target.checked } : x))} />
@@ -407,14 +440,19 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
             {!jobId && <div className="msg warn">{t('即将开始执行，请确认配置无误。点击"开始执行"后不可撤销。')}</div>}
             {jobId && <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-                <Icon name={done && !failed ? 'check' : failed ? 'warning' : 'settings'} size={16} color={failed ? 'var(--red)' : done ? 'var(--green)' : 'var(--accent)'} />
+                {done || failed
+                  ? <Icon name={failed ? 'warning' : 'check'} size={16} color={failed ? 'var(--red)' : 'var(--green)'} />
+                  : <span className="spinner" style={{ width: 16, height: 16 }} role="status" aria-label={t('执行中')} />}
                 <b>{failed ? t('执行失败') : done ? t('执行完成') : t('正在执行')}</b>
                 <div style={{ flex: 1 }} />
                 {progress && <span style={{ color: 'var(--fg-3)' }}>{m(progress.phase)}</span>}
               </div>
               <div className="progress-bar"><div className="fill" style={{ width: `${done ? 100 : pct}%`, background: failed ? 'var(--red)' : undefined }} /></div>
-              <div style={{ marginTop: 8, fontSize: 12, color: 'var(--fg-2)' }}>{m(progress?.message) || t('正在准备…')}</div>
-              {failed && <div className="msg err" style={{ marginTop: 10 }}>{m(progress?.error)}</div>}
+              <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--fg-2)' }}>{m(progress?.message) || t('正在准备…')}</div>
+              {failed && <div className="msg err" style={{ marginTop: 10 }}>{friendly(progress?.error).summary}
+                {friendly(progress?.error).known && friendly(progress?.error).detail !== friendly(progress?.error).summary &&
+                  <div className="msg-detail" title={friendly(progress?.error).detail}>{friendly(progress?.error).detail}</div>}
+              </div>}
               {done && !failed && <div className="msg ok" style={{ marginTop: 10 }}>✓ {m(progress?.message)}</div>}
             </div>}
             {jobHistory.length > 0 && <div style={{ marginTop: 14 }}>
@@ -430,10 +468,10 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
         <div className="modal-foot">
           <span className="spacer" />
           {step > 0 && !jobId && <button className="btn" onClick={() => setStep(s => s - 1)}>{t('上一步')}</button>}
-          {step < 2 && <button className="btn primary" onClick={() => void next()} disabled={busy}>{busy ? <span className="spinner" /> : null}{step === 1 ? t('下一步') : t('继续')}</button>}
-          {step === 2 && !jobId && <button className="btn primary" onClick={() => void start()} disabled={busy}><Icon name="play" size={13} /> {t('开始执行')}</button>}
-          {step === 2 && jobId && !done && <button className="btn" onClick={() => void cancelJob()}><Icon name="stop" size={13} /> {t('取消任务')}</button>}
-          <button className="btn" onClick={onClose}>{jobId && !done ? t('后台运行') : t('关闭')}</button>
+          {step < 2 && <button className="btn primary" onClick={() => void next()} disabled={busy}>{busy ? <span className="spinner" /> : null}{t('下一步')}</button>}
+          {step === 2 && !jobId && <AsyncButton className="btn primary" icon="play" busy={busy} busyLabel={t('启动中…')} onClick={start}>{t('开始执行')}</AsyncButton>}
+          {step === 2 && jobId && !done && <AsyncButton icon="stop" busyLabel={t('取消中…')} onClick={cancelJob}>{t('取消任务')}</AsyncButton>}
+          <button className="btn" onClick={jobId && !done ? runInBackground : closeWizard}>{jobId && !done ? t('后台运行') : t('关闭')}</button>
         </div>
       </div>
     </div>

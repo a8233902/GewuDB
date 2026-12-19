@@ -4,6 +4,7 @@ import { useI18n } from '../i18n'
 import { copyToClipboard } from '../utils/clipboard'
 import { highlightDdl, markMatches } from '../tableHover'
 import type { TableProperties } from '@shared/types'
+import { EmptyState } from './EmptyState'
 
 /**
  * 表属性右侧面板（参考 DBX 的表信息面板组织方式，用 GewuDB 风格重写）：
@@ -158,8 +159,18 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
     { id: 'triggers', label: t('触发器'), icon: 'trigger' }
   ]
 
-  const unsupported = (label: string) => <div className="tprops-empty">{label} · {t('暂不支持')}</div>
-  const empty = <div className="tprops-empty">{t('无')}</div>
+  const unsupported = (label: string) => (
+    <EmptyState compact icon="info" title={t('暂无{对象}', { 对象: label })}
+      hint={t('暂不支持')} />
+  )
+  // UX-21：「无」改「暂无{对象}」+ 原因/下一步（搜索无匹配时可清除搜索）
+  const emptyOf = (label: string) => (
+    <EmptyState compact icon="info" title={t('暂无{对象}', { 对象: label })}
+      hint={kw ? t('没有匹配「{kw}」的内容', { kw }) : t('该表还没有{对象}', { 对象: label })}
+      actionLabel={kw ? t('清除筛选') : t('刷新')}
+      onAction={kw ? () => setQ('') : () => void load()} />
+  )
+  const empty = emptyOf(t('表信息'))
 
   const renderBody = () => {
     if (loading && !data) return <div className="tprops-empty"><span className="spinner" /> {t('读取中…')}</div>
@@ -174,7 +185,7 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
     }
     if (tab === 'ddl') {
       if (!data.supported.ddl || !data.ddl) return unsupported('DDL')
-      if (!hit(data.ddl)) return empty
+      if (!hit(data.ddl)) return emptyOf('DDL')
       return <div className="tprops-ddl-wrap">
         <div className="tprops-ddl-bar">
           <span className="tprops-ddl-hint">{t('{n} 行', { n: data.ddl.split('\n').length })}</span>
@@ -187,7 +198,7 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
     }
     if (tab === 'columns') {
       const list = data.columns.filter(c => hit(`${c.name} ${c.type} ${c.comment || ''}`))
-      if (!list.length) return empty
+      if (!list.length) return emptyOf(t('字段'))
       return <div className="tprops-list">{list.map(c => (
         <div className="tprops-item" key={c.name}>
           <div className="tprops-item-head">
@@ -206,7 +217,7 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
     if (tab === 'indexes') {
       if (!data.supported.indexes) return unsupported(t('索引'))
       const list = data.indexes.filter(i => hit(`${i.name} ${i.columns.join(' ')}`))
-      if (!list.length) return empty
+      if (!list.length) return emptyOf(t('索引'))
       return <div className="tprops-list">{list.map(i => (
         <div className="tprops-item" key={i.name}>
           <div className="tprops-item-head">
@@ -221,7 +232,7 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
     if (tab === 'fks') {
       if (!data.supported.foreignKeys) return unsupported(t('外键'))
       const list = data.foreignKeys.filter(f => hit(`${f.name} ${f.columns.join(' ')} ${f.refTable}`))
-      if (!list.length) return empty
+      if (!list.length) return emptyOf(t('外键'))
       return <div className="tprops-list">{list.map(f => (
         <div className="tprops-item" key={f.name}>
           <div className="tprops-item-head"><span className="tprops-item-name" title={f.name}>{f.name}</span></div>
@@ -235,7 +246,7 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
     // triggers
     if (!data.supported.triggers) return unsupported(t('触发器'))
     const list = data.triggers.filter(tr => hit(`${tr.name} ${tr.timing || ''} ${tr.event || ''}`))
-    if (!list.length) return empty
+    if (!list.length) return emptyOf(t('触发器'))
     return <div className="tprops-list">{list.map(tr => (
       <div className="tprops-item" key={tr.name}>
         <div className="tprops-item-head">
@@ -252,7 +263,24 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
       style={{ width: closing ? 0 : width }}
       onAnimationEnd={e => { if (e.animationName === 'tprops-in') setEntered(true) }}>
      <div ref={innerRef} className="tprops-inner" style={{ width }}>
-      <div className="tprops-resize" onPointerDown={startResize} title={t('拖拽调整宽度')} />
+      <div className="tprops-resize" onPointerDown={startResize} title={t('拖拽调整表属性面板宽度（方向键调整）')}
+        role="separator" aria-orientation="vertical" aria-label={t('调整表属性面板宽度')}
+        aria-valuemin={300} aria-valuemax={Math.max(300, window.innerWidth - 200)} aria-valuenow={Math.round(width)} tabIndex={0}
+        onKeyDown={e => {
+          const step = e.shiftKey ? 32 : 8
+          const maxW = Math.max(300, (asideRef.current?.parentElement?.clientWidth ?? window.innerWidth) - 200)
+          let w: number | null = null
+          // 面板在右侧：左键加宽、右键收窄，与拖拽方向一致
+          if (e.key === 'ArrowLeft') w = width + step
+          else if (e.key === 'ArrowRight') w = width - step
+          else if (e.key === 'Home') w = 300
+          else if (e.key === 'End') w = maxW
+          if (w === null) return
+          e.preventDefault()
+          w = Math.round(Math.max(300, Math.min(maxW, w)))
+          setEntered(true); setWidth(w)
+          try { localStorage.setItem('gewudb:tablePropsWidth', String(w)) } catch { /* ignore */ }
+        }} />
       <div className="tprops-head">
         <Icon name="table" size={14} />
         <span className="tprops-title" title={`${database} · ${table}`}>{table}</span>

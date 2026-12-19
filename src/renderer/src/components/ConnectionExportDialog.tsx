@@ -36,7 +36,7 @@ export function ConnectionExportDialog({ connections, onClose, onConfirm }: {
   return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal picker-modal">
       <div className="modal-head">
-        <Icon name="upload" size={16} color="var(--accent)" /> {t('导出连接配置')}
+        <Icon name="upload" size={16} color="var(--accent-ink)" /> {t('导出连接配置')}
         <div className="spacer" />
         <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
       </div>

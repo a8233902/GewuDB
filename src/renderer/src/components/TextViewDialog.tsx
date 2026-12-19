@@ -19,7 +19,7 @@ export function TextViewDialog({ title, text, onClose, openLabel, onOpen }: {
   return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal text-modal" style={{ width: 720, maxWidth: '92vw' }}>
       <div className="modal-head">
-        <Icon name="book" size={17} color="var(--accent)" /> {title}
+        <Icon name="book" size={17} color="var(--accent-ink)" /> {title}
         <div className="spacer" />
         <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
       </div>

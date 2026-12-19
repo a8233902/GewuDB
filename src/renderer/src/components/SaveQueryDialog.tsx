@@ -3,6 +3,7 @@ import { Icon } from './Icon'
 import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
+import { AsyncButton } from './AsyncButton'
 
 /**
  * 「保存为」对话框：
@@ -13,7 +14,7 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
   defaultName: string
   connId: string
   database: string
-  onConfirm: (v: { name: string; connId: string; database: string }) => void
+  onConfirm: (v: { name: string; connId: string; database: string }) => void | Promise<void>
   onClose: () => void
 }) {
   const { t } = useI18n()
@@ -53,18 +54,18 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
   // 保存位置文案：连接名/模式
   const location = useMemo(() => [connName, db].filter(Boolean).join('/'), [connName, db])
 
-  const confirm = () => {
+  const confirm = async () => {
     const n = name.trim()
     if (!n || !conn) return
-    onConfirm({ name: n, connId: conn, database: db })
+    await onConfirm({ name: n, connId: conn, database: db })
   }
 
   return (
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className="modal saveq-modal" onKeyDown={e => {
-        if (e.key === 'Enter') { e.preventDefault(); confirm() }
+        if (e.key === 'Enter') { e.preventDefault(); void confirm() }
       }}>
-        <div className="modal-head"><Icon name="save" size={16} color="var(--accent)" /> {t('保存为')}
+        <div className="modal-head"><Icon name="save" size={16} color="var(--accent-ink)" /> {t('保存为')}
           <div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" size={13} /></button>
         </div>
         <div className="modal-body saveq-body">
@@ -92,7 +93,7 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
           </label>
         </div>
         <div className="modal-foot saveq-foot">
-          <button className="btn primary" disabled={!name.trim() || !conn} onClick={confirm}>{t('确定')}</button>
+          <AsyncButton className="btn primary" icon="save" disabled={!name.trim() || !conn} busyLabel={t('保存中…')} onClick={() => confirm()}>{t('确定')}</AsyncButton>
           <button className="btn" onClick={onClose}>{t('取消')}</button>
         </div>
       </div>

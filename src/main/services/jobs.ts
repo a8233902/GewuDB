@@ -190,7 +190,7 @@ export class JobEngine {
     const j = this.jobs.get(id)
     if (!j) return false
     j.paused = false
-    this.lg(id, '[BAK] Resume')
+    this.lg(id, bi('[备份] 已继续', '[BAK] Resume'))
     this.flag(id, { paused: false })
     return true
   }
@@ -321,7 +321,9 @@ export class JobEngine {
         default: throw new Error(bi(`未知作业类型: ${cfg.kind}`, `Unknown job type: ${cfg.kind}`))
       }
     } catch (e: any) {
-      this.p(id, bi('失败', 'Failed'), 0, 1, '', true, e?.message || String(e))
+      // 用户取消后底层查询报错不算失败：统一收尾为「已停止」（UX-19）
+      if (this.isCancelled(id)) this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true, undefined)
+      else this.p(id, bi('失败', 'Failed'), 0, 1, '', true, e?.message || String(e))
     }
   }
 
@@ -480,21 +482,21 @@ export class JobEngine {
 
     const backupStartedAt = new Date().toISOString()
     // ——— 信息日志
-    this.lg(id, `[BAK] Backup schema ${db} start`)
+    this.lg(id, bi(`[备份] 开始备份数据库 ${db}`, `[BAK] Backup schema ${db} start`))
 
-    this.lg(id, '[BAK] Getting tables')
+    this.lg(id, bi('[备份] 正在读取表', '[BAK] Getting tables'))
     const allObjects = await a.listObjects(db).catch(() => [] as DbObject[])
     const allTables = allObjects.filter(o => o.kind === 'table' || o.kind === 'collection').map(o => o.name)
-    this.lg(id, '[BAK] Getting views')
+    this.lg(id, bi('[备份] 正在读取视图', '[BAK] Getting views'))
     const allViews = allObjects.filter(o => o.kind === 'view').map(o => o.name)
-    this.lg(id, '[BAK] Getting functions')
+    this.lg(id, bi('[备份] 正在读取函数/存储过程', '[BAK] Getting functions'))
     // 函数与存储过程分开转储
     const allRoutines = allObjects
       .filter(o => o.kind === 'function' || o.kind === 'procedure')
       .map(o => ({ name: o.name, kind: o.kind as 'function' | 'procedure' }))
-    this.lg(id, '[BAK] Getting events')
+    this.lg(id, bi('[备份] 正在读取事件', '[BAK] Getting events'))
     const allEvents = allObjects.filter(o => o.kind === 'event').map(o => o.name)
-    this.lg(id, '[BAK] Getting triggers')
+    this.lg(id, bi('[备份] 正在读取触发器', '[BAK] Getting triggers'))
     const allTriggers = allObjects
       .filter(o => o.kind === 'trigger')
       .map(o => ({ name: o.name, table: String((o.meta as any)?.table || '') }))
@@ -527,7 +529,7 @@ export class JobEngine {
     /** 停止时统一收尾：写日志 + 结案 */
     const stopIfNeeded = (): boolean => {
       if (!this.isCancelled(id)) return false
-      this.lg(id, '[BAK] Stop by user')
+      this.lg(id, bi('[备份] 已被用户停止', '[BAK] Stop by user'))
       this.lg(id, '..................................................')
       this.p(id, bi('已停止', 'Stopped'), processedObj, objTotal, '', true, undefined)
       return true
@@ -541,8 +543,8 @@ export class JobEngine {
       for (const coll of tables) {
         await this.gate(id)
         if (stopIfNeeded()) return
-        this.lg(id, `[BAK] Start to back up collection \`${coll}\``)
-        this.lg(id, `[BAK] Get collection data for \`${coll}\``)
+        this.lg(id, bi(`[备份] 开始备份集合 \`${coll}\``, `[BAK] Start to back up collection \`${coll}\``))
+        this.lg(id, bi(`[备份] 正在读取集合 \`${coll}\` 的数据`, `[BAK] Get collection data for \`${coll}\``))
         const all = await readAllPages(a, { database: db, table: coll, filters: {} })
         out.push(JSON.stringify({ _collection: coll, _count: all.total }))
         for (const row of all.rows) out.push(JSON.stringify(row))
@@ -557,7 +559,7 @@ export class JobEngine {
         ? await writeBackupFileAsync(target, packNb3(this.buildNb3Meta(conn, cfg, 'json', entries, 0, body, rowsDone, backupStartedAt), body), stopIfNeeded)
         : await writeBackupFileAsync(target, body, stopIfNeeded)
       if (!wroteMongo) return
-      this.lg(id, '[BAK] Finished successfully')
+      this.lg(id, bi('[备份] 备份完成', '[BAK] Finished successfully'))
       this.lg(id, '..................................................')
       this.p(id, bi('完成', 'Completed'), objTotal, objTotal, bi(`备份完成: ${tables.length} 个集合 -> ${target}`, `Backup complete: ${tables.length} collection(s) -> ${target}`), true)
       return
@@ -639,9 +641,10 @@ export class JobEngine {
     for (const table of tables) {
       await this.gate(id)
       if (stopIfNeeded()) return
-      this.lg(id, `[BAK] Start to back up table \`${table}\``)
+      this.lg(id, bi(`[备份] 开始备份表 \`${table}\``, `[BAK] Start to back up table \`${table}\``))
       this.p(id, bi('备份中', 'Backing up'), processedObj, objTotal, table)
       const meta = await a.tableMeta(db, table)
+      if (stopIfNeeded()) return
       let hasDdl = false
       if (!dataOnly) {
         lines.push(SEP, `-- Table structure for ${table}`, SEP)
@@ -678,7 +681,7 @@ export class JobEngine {
         this.setRows(id, rowsDone)
         continue
       }
-      this.lg(id, `[BAK] Get table data for \`${table}\``)
+      this.lg(id, bi(`[备份] 正在读取表 \`${table}\` 的数据`, `[BAK] Get table data for \`${table}\``))
       // 分块读取：有主键时按主键排序分页（OFFSET 分页必须有序，否则会漏行/重复），
       // 这样「暂停 / 停止」在当前块结束后就能响应，不必等整张表读完。
       const pk = meta.primaryKeys && meta.primaryKeys.length ? meta.primaryKeys[0] : ''
@@ -737,7 +740,7 @@ export class JobEngine {
     for (const v of views) {
       await this.gate(id)
       if (stopIfNeeded()) return
-      this.lg(id, `[BAK] Start to back up view \`${v}\``)
+      this.lg(id, bi(`[备份] 开始备份视图 \`${v}\``, `[BAK] Start to back up view \`${v}\``))
       this.p(id, bi('备份中', 'Backing up'), processedObj, objTotal, v)
       try {
         const def = await a.objectDefinition(db, 'view', v)
@@ -752,7 +755,7 @@ export class JobEngine {
         }
         entries.push({ name: v, kind: 'view', rows: 0, ddl: !!def })
       } catch (e: any) {
-        this.lg(id, `[BAK] Fail to get view \`${v}\`: ${e?.message || e}`)
+        this.lg(id, bi(`[备份] 读取视图 \`${v}\` 失败：${e?.message || e}`, `[BAK] Fail to get view \`${v}\`: ${e?.message || e}`))
       }
       processedObj++
       this.setRows(id, rowsDone)
@@ -763,7 +766,7 @@ export class JobEngine {
     const dumpRoutine = async (name: string, kind: 'function' | 'procedure') => {
       await this.gate(id)
       if (stopIfNeeded()) return
-      this.lg(id, `[BAK] Start to back up ${kind} \`${name}\``)
+      this.lg(id, bi(`[备份] 开始备份${kind === 'function' ? '函数' : '存储过程'} \`${name}\``, `[BAK] Start to back up ${kind} \`${name}\``))
       this.p(id, bi('备份中', 'Backing up'), processedObj, objTotal, name)
       try {
         const def = await a.objectDefinition(db, kind, name)
@@ -781,7 +784,7 @@ export class JobEngine {
         }
         entries.push({ name, kind, rows: 0, ddl: !!def })
       } catch (e: any) {
-        this.lg(id, `[BAK] Fail to get ${kind} \`${name}\`: ${e?.message || e}`)
+        this.lg(id, bi(`[备份] 读取${kind === 'function' ? '函数' : '存储过程'} \`${name}\` 失败：${e?.message || e}`, `[BAK] Fail to get ${kind} \`${name}\`: ${e?.message || e}`))
       }
       processedObj++
       this.setRows(id, rowsDone)
@@ -793,14 +796,14 @@ export class JobEngine {
     for (const ev of events) {
       await this.gate(id)
       if (stopIfNeeded()) return
-      this.lg(id, `[BAK] Start to back up event \`${ev}\``)
+      this.lg(id, bi(`[备份] 开始备份事件 \`${ev}\``, `[BAK] Start to back up event \`${ev}\``))
       this.p(id, bi('备份中', 'Backing up'), processedObj, objTotal, ev)
       try {
         const def = await a.objectDefinition(db, 'event', ev)
         if (def) { lines.push(`-- 事件 / Event: ${ev}`, `${String(def).trim().replace(/;\s*$/, '')};`, ''); stmtCount++ }
         entries.push({ name: ev, kind: 'event', rows: 0, ddl: !!def })
       } catch (e: any) {
-        this.lg(id, `[BAK] Fail to get event \`${ev}\`: ${e?.message || e}`)
+        this.lg(id, bi(`[备份] 读取事件 \`${ev}\` 失败：${e?.message || e}`, `[BAK] Fail to get event \`${ev}\`: ${e?.message || e}`))
       }
       processedObj++
       this.setRows(id, rowsDone)
@@ -810,7 +813,7 @@ export class JobEngine {
     for (const tr of triggers) {
       await this.gate(id)
       if (stopIfNeeded()) return
-      this.lg(id, `[BAK] Start to back up trigger \`${tr.name}\``)
+      this.lg(id, bi(`[备份] 开始备份触发器 \`${tr.name}\``, `[BAK] Start to back up trigger \`${tr.name}\``))
       this.p(id, bi('备份中', 'Backing up'), processedObj, objTotal, tr.name)
       try {
         const def = await a.objectDefinition(db, 'trigger', tr.name)
@@ -824,7 +827,7 @@ export class JobEngine {
         }
         entries.push({ name: tr.name, kind: 'trigger', rows: 0, ddl: !!def })
       } catch (e: any) {
-        this.lg(id, `[BAK] Fail to get trigger \`${tr.name}\`: ${e?.message || e}`)
+        this.lg(id, bi(`[备份] 读取触发器 \`${tr.name}\` 失败：${e?.message || e}`, `[BAK] Fail to get trigger \`${tr.name}\`: ${e?.message || e}`))
       }
       processedObj++
       this.setRows(id, rowsDone)
@@ -845,7 +848,7 @@ export class JobEngine {
     } else {
       if (!await writeBackupFileAsync(cfg.filePath!, body, stopIfNeeded)) return
     }
-    this.lg(id, '[BAK] Finished successfully')
+    this.lg(id, bi('[备份] 备份完成', '[BAK] Finished successfully'))
     this.lg(id, '..................................................')
     this.p(id, bi('完成', 'Completed'), objTotal, objTotal, bi(`备份完成: ${objTotal} 个对象 / ${rowsDone} 行 -> ${cfg.filePath}`, `Backup complete: ${objTotal} object(s) / ${rowsDone} row(s) -> ${cfg.filePath}`), true)
   }
@@ -1208,14 +1211,14 @@ export class JobEngine {
     const createRecords = opts.createRecords !== false
 
     this.p(id, bi('还原中', 'Restoring'), 0, 1, '')
-    this.lg(id, '[Msg] Decompressing backup file...')
+    this.lg(id, bi('[还原] 正在解压备份文件…', '[Msg] Decompressing backup file...'))
     // .nb3 容器在这里解包；旧的 .sql / .json 与外部 gzip 脚本同样能读
     const text = readBackupBody(file)
 
     /** 停止：立刻收尾，不留半截数据（已提交的批次保留） */
     const stopIfNeeded = (): boolean => {
       if (!this.isCancelled(id)) return false
-      this.lg(id, '[Msg] Stop by user')
+      this.lg(id, bi('[还原] 已被用户停止', '[Msg] Stop by user'))
       this.lg(id, '..................................................')
       this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true)
       return true
@@ -1249,17 +1252,17 @@ export class JobEngine {
       let objDone = 0
 
       if (opts.clearFirst || opts.overwriteTables) {
-        this.lg(id, '[Msg] Dropping existing objects for overwrite...')
+        this.lg(id, bi('[还原] 正在删除已有对象以覆盖…', '[Msg] Dropping existing objects for overwrite...'))
         for (const coll of names) {
-          try { await a.dropObject(db, 'collection', coll); this.lg(id, `[Msg] Collection dropped: ${coll}`) } catch (e) { log.warn('jobs', e); /* 不存在则忽略 */ }
+          try { await a.dropObject(db, 'collection', coll); this.lg(id, bi(`[还原] 已删除对象：${coll}`, `[Msg] Collection dropped: ${coll}`)) } catch (e) { log.warn('jobs', e); /* 不存在则忽略 */ }
         }
       }
-      this.lg(id, '[Msg] Creating objects...')
+      this.lg(id, bi('[还原] 正在创建对象…', '[Msg] Creating objects...'))
       for (const coll of names) {
         await a.createObject(db, 'collection', coll).catch(() => { /* 已存在则忽略 */ })
-        this.lg(id, `[Msg] Collection created: ${coll}`)
+        this.lg(id, bi(`[还原] 已创建对象：${coll}`, `[Msg] Collection created: ${coll}`))
       }
-      this.lg(id, '[Msg] Restoring data...')
+      this.lg(id, bi('[还原] 正在还原数据…', '[Msg] Restoring data...'))
       for (const coll of names) {
         await this.gate(id)
         if (stopIfNeeded()) return
@@ -1277,10 +1280,10 @@ export class JobEngine {
           }
         }
         objDone++
-        this.lg(id, `[Msg] Data restored: ${coll}`)
+        this.lg(id, bi(`[还原] 数据已还原：${coll}`, `[Msg] Data restored: ${coll}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, coll)
       }
-      this.lg(id, '[Msg] Finished successfully')
+      this.lg(id, bi('[还原] 还原完成', '[Msg] Finished successfully'))
       this.lg(id, '..................................................')
       this.p(id, bi('完成', 'Completed'), objDone, objTotal, bi(`已还原 ${names.length} 个集合 / ${done} 个文档`, `Restored ${names.length} collection(s) / ${done} document(s)`), true)
       return
@@ -1339,31 +1342,31 @@ export class JobEngine {
 
     // ——— 1) 覆盖阶段：先删掉同名对象 ———
     if (opts.clearFirst || opts.overwriteTables) {
-      this.lg(id, '[Msg] Dropping existing objects for overwrite...')
+      this.lg(id, bi('[还原] 正在删除已有对象以覆盖…', '[Msg] Dropping existing objects for overwrite...'))
       for (const t of tables) {
         await this.gate(id)
         if (stopIfNeeded()) return
         try { await a.dropObject(db, 'table', t) } catch (e) { log.warn('jobs', e); /* 不存在或视图同名，忽略 */ }
-        this.lg(id, `[Msg] Table dropped: ${t}`)
+        this.lg(id, bi(`[还原] 已删除对象：${t}`, `[Msg] Table dropped: ${t}`))
       }
       for (const v of views) {
-        try { await a.dropObject(db, 'view', v); this.lg(id, `[Msg] View dropped: ${v}`) } catch (e) { log.warn('jobs', e); /* ignore */ }
+        try { await a.dropObject(db, 'view', v); this.lg(id, bi(`[还原] 已删除对象：${v}`, `[Msg] View dropped: ${v}`)) } catch (e) { log.warn('jobs', e); /* ignore */ }
       }
       for (const f of funcs) {
-        try { await a.dropObject(db, 'function', f); this.lg(id, `[Msg] Function dropped: ${f}`) } catch (e) { log.warn('jobs', e); /* ignore */ }
+        try { await a.dropObject(db, 'function', f); this.lg(id, bi(`[还原] 已删除对象：${f}`, `[Msg] Function dropped: ${f}`)) } catch (e) { log.warn('jobs', e); /* ignore */ }
       }
       for (const ev of events) {
-        try { await a.dropObject(db, 'event', ev); this.lg(id, `[Msg] Event dropped: ${ev}`) } catch (e) { log.warn('jobs', e); /* ignore */ }
+        try { await a.dropObject(db, 'event', ev); this.lg(id, bi(`[还原] 已删除对象：${ev}`, `[Msg] Event dropped: ${ev}`)) } catch (e) { log.warn('jobs', e); /* ignore */ }
       }
     } else if (opts.emptyTables) {
-      this.lg(id, '[Msg] Emptying existing tables...')
+      this.lg(id, bi('[还原] 正在清空已有表…', '[Msg] Emptying existing tables...'))
       for (const t of tables) {
         try { await a.truncateObject(db, 'table', t) } catch (e) { log.warn('jobs', e); /* ignore */ }
       }
     }
 
     // ——— 2) 建对象阶段 ———
-    this.lg(id, '[Msg] Creating objects...')
+    this.lg(id, bi('[还原] 正在创建对象…', '[Msg] Creating objects...'))
     /** 实际建成（或已存在）的表：数据阶段只往这些表导入，跳过建表失败的表 */
     const builtTables = new Set<string>()
     if (createTables) {
@@ -1377,13 +1380,13 @@ export class JobEngine {
           try { await a.query(st, db) } catch (e: any) {
             if (!opts.skipErrors) throw new Error(bi(`建表 ${t.name} 失败：${e?.message || e}`, `Failed to create table ${t.name}: ${e?.message || e}`))
             failed = true
-            this.lg(id, `[ERR] Skip table ${t.name}: ${e?.message || e}`)
+            this.lg(id, bi(`[错误] 跳过表 ${t.name}：${e?.message || e}`, `[ERR] Skip table ${t.name}: ${e?.message || e}`))
           }
         }
         if (failed) { objSkipped++; continue }
         builtTables.add(t.name)
         objDone++
-        this.lg(id, `[Msg] Table created: ${t.name}`)
+        this.lg(id, bi(`[还原] 已创建对象：${t.name}`, `[Msg] Table created: ${t.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, t.name)
       }
       for (const v of plan.views) {
@@ -1397,7 +1400,7 @@ export class JobEngine {
         }
         if (failed) { objSkipped++; continue }
         objDone++
-        this.lg(id, `[Msg] View created: ${v.name}`)
+        this.lg(id, bi(`[还原] 已创建对象：${v.name}`, `[Msg] View created: ${v.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, v.name)
       }
       for (const f of plan.routines) {
@@ -1411,7 +1414,7 @@ export class JobEngine {
         }
         if (failed) { objSkipped++; continue }
         objDone++
-        this.lg(id, `[Msg] Function created: ${f.name}`)
+        this.lg(id, bi(`[还原] 已创建对象：${f.name}`, `[Msg] Function created: ${f.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, f.name)
       }
       for (const ev of plan.events) {
@@ -1425,13 +1428,13 @@ export class JobEngine {
         }
         if (failed) { objSkipped++; continue }
         objDone++
-        this.lg(id, `[Msg] Event created: ${ev.name}`)
+        this.lg(id, bi(`[还原] 已创建对象：${ev.name}`, `[Msg] Event created: ${ev.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, ev.name)
       }
     }
 
     // ——— 3) 数据阶段：同表多行 INSERT 合并，按批提交（网络往返从 N 次降到 N/500） ———
-    this.lg(id, '[Msg] Restoring data...')
+    this.lg(id, bi('[还原] 正在还原数据…', '[Msg] Restoring data...'))
     if (createRecords) {
       try { await a.query(`USE ${q(db)}`) } catch (e) { log.warn('jobs', e); /* 部分驱动不支持 USE，退回逐批带库名 */ }
       if (mysqlLike && opts.useTransaction) await execMisc('START TRANSACTION')
@@ -1460,7 +1463,7 @@ export class JobEngine {
           }
         }
         if (!createTables) objDone++
-        this.lg(id, `[Msg] Data restored: ${t}`)
+        this.lg(id, bi(`[还原] 数据已还原：${t}`, `[Msg] Data restored: ${t}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, t)
       }
       if (mysqlLike && opts.useTransaction) await execMisc('COMMIT')
@@ -1470,7 +1473,7 @@ export class JobEngine {
     // 脚本自带的 USE 一律跳过：备份跨库粘贴后还原到新库时，脚本头部的 USE 仍指向源库，
     // 执行它会把会话切回源库，后续收尾语句就跑错地方（这正是「跨库还原」最容易踩的坑）。
     for (const st of plan.misc) {
-      if (/^USE\s/i.test(st)) { this.lg(id, `[Msg] Skip USE in script: ${st}`); continue }
+      if (/^USE\s/i.test(st)) { this.lg(id, bi(`[还原] 跳过脚本中的 USE：${st}`, `[Msg] Skip USE in script: ${st}`)); continue }
       try { await a.query(st, db) } catch (e) { log.warn('jobs', e); /* 忽略会话类语句失败 */ }
     }
 
@@ -1486,7 +1489,7 @@ export class JobEngine {
       }
     }
 
-    this.lg(id, '[Msg] Finished successfully')
+    this.lg(id, bi('[还原] 还原完成', '[Msg] Finished successfully'))
     this.lg(id, '..................................................')
     const skipTail = objSkipped ? bi(`，跳过 ${objSkipped} 个对象`, `, ${objSkipped} object(s) skipped`) : ''
     this.p(

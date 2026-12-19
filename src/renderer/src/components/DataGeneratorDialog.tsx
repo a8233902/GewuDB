@@ -13,7 +13,7 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
   initialConn?: string; initialDb?: string; initialTable?: string; onClose: () => void
 }) {
   const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
-  const { t, m, lang } = useI18n()
+  const { t, m, lang, friendly } = useI18n()
   useEscClose(onClose)
   const [step, setStep] = useState(0)
 
@@ -173,7 +173,7 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget && !jobId) onClose() }}>
       <div className="modal wide gen-modal">
         <div className="modal-head">
-          <Icon name="sparkles" size={17} color="var(--accent)" />
+          <Icon name="sparkles" size={17} color="var(--accent-ink)" />
           {t('数据生成')}
           <span style={{ fontSize: 11, color: 'var(--fg-3)', marginLeft: 8 }}>{t('按列规则批量生成测试数据')}</span>
           <div className="spacer" />
@@ -260,7 +260,7 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
                 </select>
                 {profiles.length > 0 && <button className="btn ghost danger" onClick={async () => {
                   const p = profiles[profiles.length - 1]
-                  if (!(await confirmOk({ tone: 'warning', message: (t('删除最近的配置「{name}」吗？', { name: p.name })) }))) return
+                  if (!(await confirmOk({ tone: 'warning', message: (t('确定删除配置「{name}」吗？此操作不可撤销。', { name: p.name })) }))) return
                   await window.api.generator.deleteProfile(p.id)
                   setProfiles(await window.api.generator.profiles())
                 }}>{t('删除最近配置')}</button>}
@@ -287,14 +287,19 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
             </>}
             {jobId && <>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-                <Icon name={done && !failed ? 'check' : failed ? 'warning' : 'settings'} size={16} color={failed ? 'var(--red)' : done ? 'var(--green)' : 'var(--accent)'} />
+                {done || failed
+                  ? <Icon name={failed ? 'warning' : 'check'} size={16} color={failed ? 'var(--red)' : 'var(--green)'} />
+                  : <span className="spinner" style={{ width: 16, height: 16 }} role="status" aria-label={t('执行中')} />}
                 <b>{failed ? t('生成失败') : done ? t('生成完成') : t('正在生成')}</b>
                 <div style={{ flex: 1 }} />
                 {progress && <span style={{ color: 'var(--fg-3)' }}>{m(progress.phase)}</span>}
               </div>
               <div className="progress-bar"><div className="fill" style={{ width: `${done ? 100 : pct}%`, background: failed ? 'var(--red)' : undefined }} /></div>
-              <div style={{ marginTop: 8, fontSize: 12, color: 'var(--fg-2)' }}>{m(progress?.message) || t('正在准备…')}</div>
-              {failed && <div className="msg err" style={{ marginTop: 10 }}>{m(progress?.error)}</div>}
+              <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--fg-2)' }}>{m(progress?.message) || t('正在准备…')}</div>
+              {failed && <div className="msg err" style={{ marginTop: 10 }}>{friendly(progress?.error).summary}
+              {friendly(progress?.error).known && friendly(progress?.error).detail !== friendly(progress?.error).summary &&
+                <div className="msg-detail" title={friendly(progress?.error).detail}>{friendly(progress?.error).detail}</div>}
+            </div>}
               {done && !failed && <div className="msg ok" style={{ marginTop: 10 }}>✓ {m(progress?.message)}</div>}
             </>}
           </>}

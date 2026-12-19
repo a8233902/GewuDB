@@ -4,10 +4,11 @@ import { useI18n } from '../i18n'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import type { ConnectionConfig, HistoryEntry } from '@shared/types'
+import { EmptyState } from './EmptyState'
 
 /**
- * 启动首页：
- * 统计卡 → 快速开始 + 常用操作 → 历史查询 → 版本信息。
+ * 启动首页（UX-40 行动优先）：
+ * 快速开始 + 常用操作 → 历史查询 → 统计一行小字（降级，不占首屏）。
  *
  * 启动时不再默认铺一个空的「对象」标签，没有打开任何标签时主区域就是这里；
  * 左侧点分类/表时才创建「对象」标签（先看到工作台，再进入具体对象）。
@@ -69,21 +70,6 @@ export function WelcomeScreen({
 
   return <div className="welcome">
     <div className="wc-inner">
-      <div className="wc-stats">
-        <div className="wc-stat">
-          <div className="wc-stat-label"><Icon name="database" size={13} /> {t('连接')}</div>
-          <div className="wc-stat-num">{connections.length}</div>
-        </div>
-        <div className="wc-stat">
-          <div className="wc-stat-label"><Icon name="shield" size={13} /> {t('已连接')}</div>
-          <div className="wc-stat-num">{connectedIds.length}</div>
-        </div>
-        <div className="wc-stat">
-          <div className="wc-stat-label"><Icon name="sparkles" size={13} /> {t('数据库类型')}</div>
-          <div className="wc-stat-num">{types}</div>
-        </div>
-      </div>
-
       <div className="wc-grid">
         <section className="wc-card">
           <div className="wc-card-head">{t('快速开始')}</div>
@@ -94,13 +80,15 @@ export function WelcomeScreen({
                 <DbTypeIcon type={c.type} size={17} connected={connectedIds.includes(c.id)} />
                 <span className="wc-color" style={{ backgroundColor: c.color || 'var(--fg-3)' }} />
                 <span className="wc-conn-text">
-                  <span className="wc-conn-name">{c.name}</span>
-                  <span className="wc-conn-sub">{TYPE_LABEL[c.type] || c.type}{c.host ? ` · ${c.host}${c.port ? ':' + c.port : ''}` : ''}</span>
+                  <span className="wc-conn-name" title={c.name}>{c.name}</span>
+                  <span className="wc-conn-sub" title={`${TYPE_LABEL[c.type] || c.type}${c.host ? ` · ${c.host}${c.port ? ':' + c.port : ''}` : ''}`}>{TYPE_LABEL[c.type] || c.type}{c.host ? ` · ${c.host}${c.port ? ':' + c.port : ''}` : ''}</span>
                 </span>
-                <Icon name="plusCircle" size={15} color="var(--fg-3)" />
+                <Icon name="plug" size={15} color="var(--fg-3)" />
               </button>)}
             </div>
-            : <div className="wc-empty">{t('还没有连接，先新建一个吧。')}</div>}
+            : <EmptyState compact icon="database" title={t('还没有连接，先新建一个吧。')}
+                hint={t('连接后即可浏览表、写 SQL 与备份数据')}
+                actionLabel={t('新建连接')} onAction={onNewConnection} />}
         </section>
 
         <section className="wc-card">
@@ -110,7 +98,7 @@ export function WelcomeScreen({
             <button type="button" className="wc-action" onClick={onNewQuery} disabled={!connections.length}><Icon name="query" size={14} /> {t('新建查询')}</button>
             <button type="button" className="wc-action" onClick={onOpenHistory}><Icon name="history" size={14} /> {t('历史日志')}</button>
             <button type="button" className="wc-action" onClick={onOpenSettings}><Icon name="settings" size={14} /> {t('选项')}</button>
-            <div className="wc-tip"><Icon name="search" size={12} /> {t('也可以在左侧展开连接，右键数据库或表查看更多操作。')}</div>
+            <div className="wc-tip"><Icon name="search" size={12} /> {t('左侧单击只选中，双击打开连接/库/表，右键查看更多操作。')}</div>
           </div>
         </section>
       </div>
@@ -128,8 +116,20 @@ export function WelcomeScreen({
               <span className="wc-hist-time">{h.durationMs != null ? `${h.durationMs} ms` : ''}</span>
             </button>)}
           </div>
-          : <div className="wc-empty">{history === null ? t('加载中…') : t('暂无 SQL 记录')}</div>}
+          : history === null
+            ? <div className="wc-empty">{t('加载中…')}</div>
+            : <EmptyState compact icon="history" title={t('暂无 SQL 记录')}
+                hint={t('执行过的 SQL 会出现在这里，可一键重新打开')}
+                actionLabel={connections.length ? t('新建查询') : t('新建连接')}
+                onAction={connections.length ? onNewQuery : onNewConnection} />}
       </section>
+
+      {/* UX-40：统计只作底部一行小字，新用户首屏先看到能点的行动 */}
+      <div className="wc-stats-line">
+        <span>{t('连接')} <b>{connections.length}</b></span>
+        <span>{t('已连接')} <b>{connectedIds.length}</b></span>
+        <span>{t('数据库类型')} <b>{types}</b></span>
+      </div>
     </div>
   </div>
 }

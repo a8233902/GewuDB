@@ -18,7 +18,7 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
   initialConn?: string; initialDb?: string; onClose: () => void
 }) {
   const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
-  const { t, m, lang } = useI18n()
+  const { t, m, lang, friendly } = useI18n()
   useEscClose(onClose)
   const [step, setStep] = useState(0)
 
@@ -100,7 +100,7 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget && !jobId) onClose() }}>
       <div className="modal wide">
         <div className="modal-head">
-          <Icon name="swap" size={17} color="var(--accent)" />
+          <Icon name="swap" size={17} color="var(--accent-ink)" />
           {t('结构同步')}
           <span style={{ fontSize: 11, color: 'var(--fg-3)', marginLeft: 8 }}>{t('比较并同步数据库结构（表 / 列 / 索引 / 主键）')}</span>
           <div className="spacer" />
@@ -220,14 +220,19 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
               ? <div className="msg warn">{t('即将开始执行结构同步，请确认配置无误。')}</div>
               : <>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-                  <Icon name={done && !failed ? 'check' : failed ? 'warning' : 'settings'} size={16} color={failed ? 'var(--red)' : done ? 'var(--green)' : 'var(--accent)'} />
+                  {done || failed
+                  ? <Icon name={failed ? 'warning' : 'check'} size={16} color={failed ? 'var(--red)' : 'var(--green)'} />
+                  : <span className="spinner" style={{ width: 16, height: 16 }} role="status" aria-label={t('执行中')} />}
                   <b>{failed ? t('执行完成（含失败项）') : done ? t('执行完成') : t('正在执行')}</b>
                   <div style={{ flex: 1 }} />
                   {progress && <span style={{ color: 'var(--fg-3)' }}>{m(progress.phase)}</span>}
                 </div>
                 <div className="progress-bar"><div className="fill" style={{ width: `${done ? 100 : pct}%`, background: failed ? 'var(--red)' : undefined }} /></div>
-                <div style={{ marginTop: 8, fontSize: 12, color: 'var(--fg-2)' }}>{m(progress?.message) || t('正在准备…')}</div>
-                {failed && <div className="msg err" style={{ marginTop: 10 }}>{m(progress?.error)}</div>}
+                <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--fg-2)' }}>{m(progress?.message) || t('正在准备…')}</div>
+                {failed && <div className="msg err" style={{ marginTop: 10 }}>{friendly(progress?.error).summary}
+              {friendly(progress?.error).known && friendly(progress?.error).detail !== friendly(progress?.error).summary &&
+                <div className="msg-detail" title={friendly(progress?.error).detail}>{friendly(progress?.error).detail}</div>}
+            </div>}
 
                 {items && <div className="sync-list" style={{ marginTop: 12, maxHeight: 260 }}>
                   {items.map(it => <div className="sync-row" key={it.table}>

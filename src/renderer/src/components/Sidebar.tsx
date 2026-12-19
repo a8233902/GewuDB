@@ -3,7 +3,6 @@ import { Icon, DbTypeIcon, DbCylIcon, dbLabel } from './Icon'
 import { useStore, metaKey } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
-import { useEscClose } from '../utils/useEscClose'
 import { ConnectionDialog } from './ConnectionDialog'
 const TableDesigner = React.lazy(() => import('./TableDesigner').then(m => ({ default: m.TableDesigner })))
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
@@ -11,14 +10,13 @@ import { InputDialog } from './InputDialog'
 import { DatabaseEditDialog } from './DatabaseEditDialog'
 import { NewDatabaseDialog } from './NewDatabaseDialog'
 import { DumpProgressDialog } from './DumpProgressDialog'
+import { EmptyState } from './EmptyState'
 import type { JobProgress } from '@shared/types'
 import { adoptResult } from '../resultWire'
 import { getFocusArea, setFocusArea } from '../utils/uiFocus'
 import { TextViewDialog } from './TextViewDialog'
-import { ConnectionExportDialog } from './ConnectionExportDialog'
 import type { DbObject, ConnectionConfig, BackupFile, SavedQuery, QueryResult, MaintainOp } from '@shared/types'
 import type { WizardKind } from './JobWizard'
-import { parseNavicatNcx, parseGewudbExport, serializeConnections } from '../connectionTransfer'
 import { confirmOk } from './ConfirmDialog'
 import { getBackupClipboard, setBackupClipboard, onBackupClipboardChange } from '../backupClipboard'
 import { copyToClipboard } from '../utils/clipboard'
@@ -28,6 +26,7 @@ import {
 } from '@shared/data-dictionary'
 import type { TableMeta } from '@shared/types'
 import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/perf'
+import { typeAheadIndex } from '@shared/uxLayout'
 
 type TreeNode = { key: string; kind: string; label: string; connId: string; db: string; obj?: DbObject; children?: TreeNode[]; color?: string }
 
@@ -50,10 +49,10 @@ const CAT_LIB: Record<string, { kind: string; label: string; icon: string; color
   table: { kind: 'table', label: '表', icon: 'table', color: 'var(--fg-2)' },
   collection: { kind: 'collection', label: '集合', icon: 'collection', color: 'var(--fg-2)' },
   key: { kind: 'key', label: '键', icon: 'key', color: 'var(--fg-2)' },
-  view: { kind: 'view', label: '视图', icon: 'view', color: 'var(--accent)' },
-  function: { kind: 'function', label: '函数', icon: 'function', color: '#e05252' },
-  event: { kind: 'event', label: '事件', icon: 'clock', color: '#c98a2b' },
-  query: { kind: 'query', label: '查询', icon: 'funnel', color: '#3d8ee0' },
+  view: { kind: 'view', label: '视图', icon: 'view', color: 'var(--accent-ink)' },
+  function: { kind: 'function', label: '函数', icon: 'function', color: 'var(--red)' },
+  event: { kind: 'event', label: '事件', icon: 'clock', color: 'var(--amber)' },
+  query: { kind: 'query', label: '查询', icon: 'funnel', color: 'var(--cyan)' },
   backup: { kind: 'backup', label: '备份', icon: 'backup', color: 'var(--fg-3)' },
 }
 /**
@@ -96,7 +95,7 @@ const bkBase = (n: string) => n.replace(/\.(nb3|sql|json)$/i, '')
 
 export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRestoreFile, onBeforeDisconnect }: { onWizard?: (kind: WizardKind, init?: { conn?: string; db?: string; table?: string }) => void; onMonitor?: (conn: string, tab?: 'status' | 'users') => void; onOpenBackup?: (connId: string, db: string, file?: string) => void; onNewBackup?: (connId: string, db: string) => void; onRestoreFile?: (connId: string, db: string, file: string) => void; /** 断开前处理该连接下的标签页（有未保存查询时先问），返回 false 表示用户取消 */ onBeforeDisconnect?: (connId: string) => Promise<boolean> }) {
   const { connections, connectedIds, expanded, tree, toggleExpanded, setTree, clearTree, addTab, setInfo, toast, connectionDialog, setConnectionDialog, treeRefreshToken, setConnectedIds, setConnections, openedDbs, toggleDbOpen: toggleDbOpenStore, clearOpenedDbs, setActiveTab, setSidebar, collapseAllNodes, setTreeSel, setObjectSel } = useStore(useShallow(s => ({ connections: s.connections, connectedIds: s.connectedIds, expanded: s.expanded, tree: s.tree, toggleExpanded: s.toggleExpanded, setTree: s.setTree, clearTree: s.clearTree, addTab: s.addTab, setInfo: s.setInfo, toast: s.toast, connectionDialog: s.connectionDialog, setConnectionDialog: s.setConnectionDialog, treeRefreshToken: s.treeRefreshToken, setConnectedIds: s.setConnectedIds, setConnections: s.setConnections, openedDbs: s.openedDbs, toggleDbOpen: s.toggleDbOpen, clearOpenedDbs: s.clearOpenedDbs, setActiveTab: s.setActiveTab, setSidebar: s.setSidebar, collapseAllNodes: s.collapseAllNodes, setTreeSel: s.setTreeSel, setObjectSel: s.setObjectSel })))
-  const { t, m, lang } = useI18n()
+  const { t, m, lang, friendly } = useI18n()
   /** 分类显示名：中文「表」，英文「Tables」 */
   const catName = (kind: string) =>
     lang === 'en' ? t(CAT_PLURAL[kind] || kind) : (CAT_LIB[kind]?.label || kind)
@@ -120,15 +119,15 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   /** 首次进入时库列表还在路上，别急着说「没有可访问的数据库」 */
   const [treeLoading, setTreeLoading] = useState(true)
   const dbErrNotified = useRef<Set<string>>(new Set())
-  /** 导入/导出 下拉菜单的锚点 */
-  const [transferMenu, setTransferMenu] = useState<{ x: number; y: number } | null>(null)
-  useEscClose(() => setTransferMenu(null), !!transferMenu)
-  /** 导出连接：先弹连接勾选 */
-  const [exportPick, setExportPick] = useState<ConnectionConfig[] | null>(null)
   // 整棵树同一时刻只有一个高亮行（选中的节点），展开与否不参与高亮。
   // 用单一 key 记录当前选中项：conn:: / db:: / cat:: / obj:: / bak::
   const [selKey, setSelKey] = useState('')
   const [selName, setSelName] = useState('')
+  /** UX-34：新建连接保存后定位闪烁的行 key */
+  const [flashKey, setFlashKey] = useState('')
+  /** UX-30：F2 重命名动作按行 key 注册（行渲染时写入，键盘处理时取用） */
+  const renameActionsRef = useRef<Record<string, () => void>>({})
+  const typeAheadRef = useRef<{ buf: string; at: number }>({ buf: '', at: 0 })
   // 选中节点时同时回写全局 store：点「新建查询」要能带出这个连接 / 数据库
   const select = (key: string, name: string) => {
     setSelKey(key); setSelName(name)
@@ -212,6 +211,15 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     window.addEventListener('gewudb:open-designer', h)
     return () => window.removeEventListener('gewudb:open-designer', h)
   }, [])
+  // UX-29：对象列表工具条「导出」派发到这里，统一走导出向导（预选该表）
+  useEffect(() => {
+    const h = (ev: Event) => {
+      const d = (ev as CustomEvent).detail || {}
+      if (d.connId && d.db) onWizard?.('export', { conn: d.connId, db: d.db, table: d.table || undefined })
+    }
+    window.addEventListener('gewudb:export-table', h)
+    return () => window.removeEventListener('gewudb:export-table', h)
+  }, [onWizard])
   // 替代 Electron 不支持的 window.prompt：受控输入弹窗 + Promise
   const [inputDlg, setInputDlg] = useState<{
     title: string; message?: string; value: string; placeholder?: string; resolve: (v: string | null) => void
@@ -221,9 +229,13 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   // 编辑数据库/ 新建数据库（可指定字符集与排序规则）
   const [dbEdit, setDbEdit] = useState<{ connId: string; db: string } | null>(null)
   const [newDbDlg, setNewDbDlg] = useState<string | null>(null)
-  // 转储进度（风格轻量进度窗，不走数据传输引擎的暂停/停止窗口）
-  const [dumpInfo, setDumpInfo] = useState<{ name: string; db: string; target: string } | null>(null)
+  // 转储进度（UX-19）：可停止、可后台运行，状态栏胶囊点击重开
+  const [dumpInfo, setDumpInfo] = useState<{ name: string; db: string; target: string; connId: string; table: string; modeLabel: string; dbLevel: boolean } | null>(null)
   const [dumpProgress, setDumpProgress] = useState<JobProgress | null>(null)
+  const [dumpJobId, setDumpJobId] = useState<string | null>(null)
+  const [dumpOpen, setDumpOpen] = useState(false)
+  const [dumpStopping, setDumpStopping] = useState(false)
+  const dumpHandledRef = useRef<string | null>(null)
   // openedDbs 已提升到全局 store（会话级持久化，刷新不丢失）
 
   /**
@@ -377,73 +389,6 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       }
     })()
   }, [connectedIds, setTree])
-
-  /** 导入连接*/
-  const importConnections = async (source: 'navicat' | 'gewudb' = 'gewudb') => {
-    setTransferMenu(null)
-    try {
-      const path = await window.api.file.openPath(
-        source === 'navicat'
-          ? [{ name: t('Navicat 连接导出（.ncx）'), extensions: ['ncx'] }]
-          : [{ name: 'GewuDB 连接（.json）', extensions: ['json'] }]
-      )
-      if (!path) return
-      const text = await window.api.file.readText(path)
-      if (!text) { toast(t('读取文件失败'), 'err'); return }
-      const r = source === 'navicat' ? await parseNavicatNcx(text) : parseGewudbExport(text)
-      if (!r.connections.length) { toast(t('文件里没有可导入的连接'), 'err'); return }
-      const exist = await window.api.connections.list()
-      const key = (c: { name: string; host: string; port: number }) => `${c.name}\u0000${c.host}\u0000${c.port}`
-      const known = new Set(exist.map(key))
-      let added = 0, dup = 0
-      for (const c of r.connections) {
-        if (known.has(key(c))) { dup++; continue }
-        await window.api.connections.save(c)
-        known.add(key(c))
-        added++
-      }
-      await refresh()
-      const parts = [t('已导入 {n} 个连接', { n: added })]
-      if (dup) parts.push(t('跳过 {n} 个重复', { n: dup }))
-      if (r.skipped) parts.push(t('跳过 {n} 个不支持的类型', { n: r.skipped }))
-      toast(parts.join(t('，')), added ? 'ok' : 'info')
-    } catch (e: any) {
-      toast(m(e?.message) || t('导入失败'), 'err')
-    }
-  }
-
-  /** 导出连接（第一步）：先让用户勾选要导出的连接 */
-  const exportConnections = async () => {
-    setTransferMenu(null)
-    try {
-      const list = await window.api.connections.list()
-      if (!list.length) { toast(t('还没有可导出的连接'), 'err'); return }
-      setExportPick(list)
-    } catch (e: any) {
-      toast(m(e?.message) || t('导出失败'), 'err')
-    }
-  }
-
-  /** 导出连接（第二步）：按勾选结果写文件（GewuDB 自有 JSON 格式，含密码） */
-  const doExportConnections = async (ids: string[]) => {
-    const all = exportPick || []
-    const picked = all.filter(c => ids.includes(c.id))
-    setExportPick(null)
-    if (!picked.length) return
-    try {
-      const d = new Date()
-      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
-      const path = await window.api.file.savePath(`gewudb-connections-${stamp}.json`, [{ name: t('GewuDB 连接'), extensions: ['json'] }])
-      if (!path) return
-      // 列表里只有掩码，导出瞬间向主进程取真实凭证
-      const full = await window.api.connections.secrets(picked.map(c => c.id))
-      const r = await window.api.file.writeText(path, serializeConnections(full.length ? full : picked))
-      if (!r.ok) { toast(r.message, 'err'); return }
-      toast(t('已导出 {n} 个连接（含密码，请妥善保管）', { n: picked.length }), 'ok')
-    } catch (e: any) {
-      toast(m(e?.message) || t('导出失败'), 'err')
-    }
-  }
 
   const connect = async (id: string) => {
     const r = await withBusy(`conn::${id}`, () => window.api.connections.connect(id))
@@ -660,13 +605,15 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     try {
       if (!useStore.getState().tableMeta[id]) useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(connId, db, table))
       setInfo(true, { connId, database: db, table })
+      useStore.getState().setInfoOpen(true)
+      if (window.innerWidth < 1200) toast(t('窗口较窄，对象信息已自动收起，拉宽窗口后显示'), 'info')
     } catch (e: any) { toast(t('读取表结构失败：{msg}', { msg: m(e?.message) }), 'err') }
   }
 
-  const runDdl = async (p: Promise<{ ok: boolean; message: string }>, okText?: string) => {
+  const runDdl = async (p: Promise<{ ok: boolean; message: string }>, okText?: string, important?: boolean) => {
     const r = await p
     if (!r.ok) { toast(t('操作失败：{msg}', { msg: m(r.message) }), 'err'); return false }
-    toast(okText || t('操作成功'), 'ok')
+    toast(okText || t('操作成功'), 'ok', important ? { important: true } : undefined)
     await refresh()
     return true
   }
@@ -750,47 +697,104 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
    * 并把落盘路径、对象数、语句数回显出来，避免用户以为没执行。
    */
   const dumpTable = async (connId: string, db: string, table: string, mode: 'all' | 'structure' | 'data', dbLevel = false) => {
+    // 已有转储在跑（含后台）：先回访它，不叠第二个丢掉第一个的进度
+    if (dumpJobId && dumpInfo && !dumpProgress?.done) {
+      setDumpOpen(true)
+      toast(t('已有转储任务正在运行'), 'info')
+      return
+    }
     const modeLabel = { all: t('结构和数据'), structure: t('仅结构'), data: t('仅数据') }[mode]
-    // 表级存「表名.sql」，库级存「库名.sql」，由用户自己决定是否改名
     const target = await window.api.file.savePath(`${table || db}.sql`, [
       { name: t('SQL 文件'), extensions: ['sql'] }
     ])
     if (!target) return
-    const label = dbLevel ? db : `${db}.${table}`
     const name = connections.find(c => c.id === connId)?.name || connId
-    setDumpInfo({ name, db, target })
-    setDumpProgress(null)
-    // 进度事件在 runAndWait 等待期间持续推送，监听它给进度窗；结束后取消。
-    const off = window.api.onJobProgress(p => { if (p.kind === 'backup') setDumpProgress(p) })
+    setDumpInfo({ name, db, target, connId, table, modeLabel, dbLevel })
+    setDumpProgress(null); setDumpStopping(false); setDumpOpen(true)
+    dumpHandledRef.current = null
     try {
-      const r = await window.api.backup.create({
+      // UX-19：走 backup.start 立刻拿 jobId，停止按钮才能真正取消作业
+      const r = await window.api.backup.start({
         connId, db, table, filePath: target,
         structureOnly: mode === 'structure', dataOnly: mode === 'data'
       })
-      off()
-      setDumpInfo(null); setDumpProgress(null)
-      if (r.done && !r.error) {
-        const rows = (r as any).rows ?? ''
+      setDumpJobId(r.jobId)
+      const p = await window.api.job.progress(r.jobId).catch(() => null)
+      if (p) setDumpProgress(p)
+    } catch (e: any) {
+      setDumpOpen(false); setDumpInfo(null)
+      toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err')
+    }
+  }
+
+  /** 转储进度订阅：前台完成弹结果，后台完成只更新胶囊等回访 */
+  useEffect(() => {
+    if (!dumpJobId) return
+    return window.api.onJobProgress(p => {
+      if (p.jobId !== dumpJobId) return
+      setDumpProgress(p)
+      useStore.getState().updateBackgroundJobProgress(p)
+      if (!p.done || dumpHandledRef.current === p.jobId) return
+      // 后台运行时不抢弹窗：胶囊显示完成/失败，点击重开看结论
+      if (!dumpOpen) return
+      dumpHandledRef.current = p.jobId
+      setDumpOpen(false); setDumpStopping(false)
+      useStore.getState().dismissBackgroundJob(p.jobId)
+      const info = dumpInfo
+      setDumpInfo(null); setDumpJobId(null); setDumpProgress(null)
+      if (!info) return
+      if (p.cancelled || (!p.error && m(p.phase) === t('已停止'))) {
+        toast(t('转储已停止'), 'info')
+      } else if (!p.error) {
         setTextDlg({
           title: t('转储 SQL 文件'),
-          openFile: target, openConn: connId, openDb: db,
+          openFile: info.target, openConn: info.connId, openDb: info.db,
           text: [
-            t('已转储成功'),
-            '',
-            `${t('文件')}：${target}`,
-            `${dbLevel ? t('数据库') : t('表')}：${dbLevel ? db : `${db}.${table}`}`,
-            `${t('范围')}：${modeLabel}${dbLevel ? ` · ${t('整个库')}` : ''}`,
-            rows ? `${t('数据行数')}：${rows}` : ''
+            t('已转储成功'), '',
+            `${t('文件')}：${info.target}`,
+            `${info.dbLevel ? t('数据库') : t('表')}：${info.dbLevel ? info.db : `${info.db}.${info.table}`}`,
+            `${t('范围')}：${info.modeLabel}${info.dbLevel ? ` · ${t('整个库')}` : ''}`,
+            p.rows ? `${t('数据行数')}：${p.rows}` : ''
           ].filter(Boolean).join('\n')
         })
       } else {
-        setTextDlg({ title: t('转储 SQL 文件'), text: t('转储失败：') + '\n\n' + m(r.error || t('未知错误')) })
+        const f = friendly(p.error)
+        setTextDlg({ title: t('转储 SQL 文件'), text: t('转储失败：') + '\n\n' + f.summary + (f.known && f.detail !== f.summary ? '\n\n' + f.detail : '') })
       }
-    } catch (e: any) {
-      off()
-      setDumpInfo(null); setDumpProgress(null)
-      toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err')
-    }
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dumpJobId, dumpOpen, dumpInfo])
+
+  /** 状态栏胶囊点击回访转储（UX-19） */
+  const jobReopen = useStore(s => s.jobReopen)
+  useEffect(() => {
+    if (!jobReopen || !dumpJobId || jobReopen.jobId !== dumpJobId) return
+    useStore.getState().clearJobReopen()
+    setDumpOpen(true)
+    void window.api.job.progress(dumpJobId).then(p => { if (p) setDumpProgress(p) }).catch(() => {})
+  }, [jobReopen, dumpJobId])
+
+  const stopDump = async () => {
+    if (!dumpJobId || dumpStopping) return
+    if (!(await confirmOk({ tone: 'warning', message: t('确定要停止转储吗？已写入的部分文件不会保留。') }))) return
+    setDumpStopping(true)
+    try { await window.api.backup.cancel(dumpJobId) } catch { setDumpStopping(false) }
+  }
+
+  const backgroundDump = () => {
+    if (!dumpJobId || !dumpInfo) return
+    useStore.getState().upsertBackgroundJob({
+      jobId: dumpJobId, source: 'dump',
+      title: `${t('转储 SQL 文件')} · ${dumpInfo.dbLevel ? dumpInfo.db : `${dumpInfo.db}.${dumpInfo.table}`}`,
+      progress: dumpProgress
+    })
+    setDumpOpen(false)
+    toast(t('转储已在后台运行，点击状态栏任务可查看进度'), 'info')
+  }
+
+  const closeDump = () => {
+    if (dumpJobId) useStore.getState().dismissBackgroundJob(dumpJobId)
+    setDumpOpen(false); setDumpInfo(null); setDumpJobId(null); setDumpProgress(null); setDumpStopping(false)
   }
 
   /**
@@ -836,14 +840,14 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       if (!res.ok) { toast(m(res.message), 'err'); return }
       toast(failed.length
         ? t('数据字典已导出（{n} 个对象，{f} 个读取失败已跳过）', { n: tables.length, f: failed.length })
-        : t('数据字典已导出（{n} 个对象）', { n: tables.length }), failed.length ? 'info' : 'ok')
+        : t('数据字典已导出（{n} 个对象）', { n: tables.length }), failed.length ? 'info' : 'ok', failed.length ? { important: true } : undefined)
     } catch (e: any) {
       toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err')
     }
   }
 
   const dataDictionaryMenu = (connId: string, db: string, table?: string): ContextMenuItem => ({
-    id: 'dataDictionary', label: t('导出数据字典'), icon: 'book', children: [
+    id: 'dataDictionary', label: t('导出数据字典'), hint: t('表结构说明文档'), icon: 'book', children: [
       { id: 'dd.md', label: 'Markdown (.md)', onClick: () => void exportDataDictionary(connId, db, 'markdown', table) },
       { id: 'dd.html', label: 'HTML (.html)', onClick: () => void exportDataDictionary(connId, db, 'html', table) },
       { id: 'dd.xlsx', label: t('Excel 工作簿 (.xlsx)'), onClick: () => void exportDataDictionary(connId, db, 'xlsx', table) }
@@ -861,7 +865,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
   }
 
-  /** 运行 SQL 文件：选文件 → 整段执行 → 回显语句数与影响行数 */
+  /** 执行 SQL 文件：选文件 → 整段执行 → 回显语句数与影响行数 */
   const runSqlFile = async (connId: string, db: string) => {
     const file = await window.api.file.openPath([
       { name: t('SQL 文件'), extensions: ['sql'] },
@@ -878,13 +882,13 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       const affected = (r.batches || []).reduce((n, b: any) => n + (b.affectedRows || 0), 0)
       if (r.error) {
         setTextDlg({
-          title: t('运行 SQL 文件'),
+          title: t('执行 SQL 文件'),
           text: [t('文件') + '：' + file, '', t('执行中断：'), '', m(r.error)].join('\n')
         })
         return
       }
       setTextDlg({
-        title: t('运行 SQL 文件'),
+        title: t('执行 SQL 文件'),
         text: [
           t('执行成功'),
           '',
@@ -920,29 +924,29 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
 
   /** 清空表（DELETE 全部记录，与「截断表」区分） */
   const clearTable = async (connId: string, db: string, table: string) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认清空表 {name} 的全部记录？', { name: table })) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定清空表「{name}」的全部记录吗？此操作不可撤销。', { name: table })) }))) return
     const type = connections.find(c => c.id === connId)?.type
     if (type === 'mongodb') {
-      await runDdl(window.api.object.truncateObject(connId, db, 'collection', table), t('已清空数据'))
+      await runDdl(window.api.object.truncateObject(connId, db, 'collection', table), t('已清空数据'), true)
       return
     }
     const r = adoptResult<QueryResult>(await window.api.query.run(connId, `DELETE FROM ${qname(connId, db)}.${qname(connId, table)}`, db))
     if ((r as any).error) { toast(t('操作失败：{msg}', { msg: m((r as any).error) }), 'err'); return }
-    toast(t('已清空数据'), 'ok')
+    toast(t('已清空数据'), 'ok', { important: true })
     await refreshDb(connId, db)
   }
 
   /** 截断表（TRUNCATE，重置自增） */
   const truncateTable = async (connId: string, db: string, table: string) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认截断表 {name}？（TRUNCATE，自增值将重置）', { name: table })) }))) return
-    await runDdl(window.api.object.truncateObject(connId, db, 'table', table), t('已截断表'))
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定截断表「{name}」吗？自增值将重置，此操作不可撤销。', { name: table })) }))) return
+    await runDdl(window.api.object.truncateObject(connId, db, 'table', table), t('已截断表'), true)
   }
 
   /** 表维护（检查/优化/分析/修复）：优化与修复先危险确认，结果逐行展示 */
   const maintainTable = async (connId: string, db: string, table: string, op: MaintainOp) => {
     const label = op === 'check' ? t('检查表') : op === 'optimize' ? t('优化表') : op === 'analyze' ? t('分析表') : t('修复表')
     if ((op === 'optimize' || op === 'repair')
-      && !(await confirmOk({ tone: 'warning', message: t('确定要对表 {name} 执行「{op}」吗？该操作可能锁表，请避开业务高峰。', { name: table, op: label }) }))) return
+      && !(await confirmOk({ tone: 'warning', message: t('确定对表「{name}」执行「{op}」吗？该操作可能锁表，请避开业务高峰。', { name: table, op: label }) }))) return
     try {
       const r = await window.api.object.maintainTable(connId, db, table, op)
       if (!r.ok) { toast(t('操作失败：{msg}', { msg: m(r.message) }), 'err'); return }
@@ -964,10 +968,10 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       return [
         { id: 'toggle', label: on ? t('关闭连接') : t('打开连接'), icon: 'server', onClick: () => void toggleConnect(c.id) },
         { kind: 'sep' },
-        { id: 'edit', label: t('编辑连接'), icon: 'edit', onClick: () => setConnectionDialog({ open: true, cfg: c }) },
+        { id: 'edit', label: t('编辑连接…'), icon: 'edit', onClick: () => setConnectionDialog({ open: true, cfg: c }) },
         { id: 'delete', label: t('删除连接'), icon: 'trash', danger: true, onClick: () => void deleteConnection(c.id, c.name) },
         { kind: 'sep' },
-        { id: 'newDb', label: t('新建数据库'), icon: 'database', onClick: () => void newDatabase(c.id) },
+        { id: 'newDb', label: t('新建数据库…'), icon: 'database', onClick: () => void newDatabase(c.id) },
         { id: 'newQuery', label: t('新建查询'), icon: 'plus', onClick: () => openQuery(c.id, '') },
         { id: 'find', label: t('在数据库或模式中查找'), icon: 'search', onClick: () => { const el = document.getElementById('tree-search-input') as HTMLInputElement | null; if (el) { el.focus(); el.select() } } },
         { kind: 'sep' },
@@ -982,11 +986,11 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       return [
         { id: 'open', label: isOpen ? t('关闭数据库') : t('打开数据库'), icon: 'database', onClick: () => toggleDbOpen(connId, db) },
         { kind: 'sep' },
-        { id: 'edit', label: t('编辑数据库'), icon: 'edit', onClick: () => setDbEdit({ connId, db }) },
-        { id: 'newDb', label: t('新建数据库'), icon: 'database', onClick: () => void newDatabase(connId) },
+        { id: 'edit', label: t('编辑数据库…'), icon: 'edit', onClick: () => setDbEdit({ connId, db }) },
+        { id: 'newDb', label: t('新建数据库…'), icon: 'database', onClick: () => void newDatabase(connId) },
         { id: 'drop', label: t('删除数据库'), icon: 'trash', danger: true, onClick: () => void dropDatabase(connId, db) },
         { kind: 'sep' },
-        { id: 'dump', label: t('转储 SQL 文件'), icon: 'save', children: [
+        { id: 'dump', label: t('转储 SQL 文件'), hint: t('结构与数据导出为 SQL 脚本'), icon: 'download', children: [
           { id: 'dump.struct', label: t('仅结构'), onClick: () => void dumpTable(connId, db, '', 'structure', true) },
           { id: 'dump.all', label: t('结构和数据'), onClick: () => void dumpTable(connId, db, '', 'all', true) }
         ] },
@@ -999,16 +1003,16 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       const { connId, db, category } = target
       const findInDb = () => { const el = document.getElementById('tree-search-input') as HTMLInputElement | null; if (el) { el.focus(); el.select() } }
       if (category === 'table') {
-        // 新建表 / 导入向导 / 导出向导 / 数据生成 / 运行 SQL 文件 / 在数据库中查找 / 新建组 / 粘贴 / 刷新
+        // 新建表 / 导入向导 / 导出向导 / 数据生成 / 执行 SQL 文件 / 在数据库中查找 / 新建组 / 粘贴 / 刷新
         return [
-          { id: 'new', label: t('新建表'), icon: 'table', onClick: () => newObj(connId, db, 'table') },
+          { id: 'new', label: t('新建表…'), icon: 'table', onClick: () => newObj(connId, db, 'table') },
           { kind: 'sep' },
-          { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db }) },
-          { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+          { id: 'import', label: t('导入向导…'), hint: t('文件导入到表'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db }) },
+          { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
           { id: 'datagen', label: t('数据生成…'), icon: 'sparkles', onClick: () => onWizard?.('datagen', { conn: connId, db }) },
           dataDictionaryMenu(connId, db),
           { kind: 'sep' },
-          { id: 'runSql', label: t('运行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
+          { id: 'runSql', label: t('执行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
           { id: 'find', label: t('在数据库中查找'), icon: 'search', onClick: findInDb },
           { kind: 'sep' },
           { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
@@ -1019,7 +1023,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       if (category === 'view') {
         return [
           { id: 'new', label: t('新建视图'), icon: 'view', onClick: () => newObj(connId, db, 'view') },
-          { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+          { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
           { kind: 'sep' },
           { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
           { kind: 'sep' },
@@ -1060,12 +1064,12 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
           { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => { void loadQueries(connId, db) } }
         ]
       }
-      // 备份分类：新建备份 ┃ 还原备份从… / 提取 SQL 从… / 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… ┃ 刷新
+      // 备份分类：新建备份 ┃ 从文件还原备份… / 从备份文件提取 SQL… / 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… ┃ 刷新
       return [
-        { id: 'newBackup', label: t('新建备份'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
+        { id: 'newBackup', label: t('新建备份…'), hint: t('生成可还原的备份文件'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
         { kind: 'sep' },
-        { id: 'restore', label: t('还原备份从…'), icon: 'database', onClick: () => onWizard?.('restore', { conn: connId, db }) },
-        { id: 'extract', label: t('提取 SQL 从…'), icon: 'code', onClick: () => void window.api.backup.extractAny() },
+        { id: 'restore', label: t('从文件还原备份…'), hint: t('从备份文件还原到数据库'), icon: 'history', onClick: () => onWizard?.('restore', { conn: connId, db }) },
+        { id: 'extract', label: t('从备份文件提取 SQL…'), hint: t('生成 SQL 脚本'), icon: 'code', onClick: () => void window.api.backup.extractAny() },
         { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: !bkClip, onClick: () => void pasteBk(connId, db) },
         { kind: 'sep' },
         { id: 'openFolder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.backup.reveal(connId, db) },
@@ -1084,7 +1088,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
         { id: 'new', label: t('新建查询'), icon: 'plus', onClick: () => openQuery(connId, db) },
         { id: 'del', label: t('删除查询'), icon: 'trash', danger: true, onClick: () => void removeQuery(q) },
         { kind: 'sep' },
-        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+        { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
         { kind: 'sep' },
         { id: 'group', label: t('管理组'), icon: 'folder', children: qGroupMenu(q, connId, db) },
         { id: 'copy', label: t('复制'), icon: 'copy', onClick: () => void copyQuery(q) },
@@ -1115,8 +1119,8 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     if (target.type === 'backup') {
       const { connId, db, name, path } = target
       return [
-        { id: 'restore', label: t('还原备份'), icon: 'sync', onClick: () => onRestoreFile?.(connId, db, path) },
-        { id: 'new', label: t('新建备份'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
+        { id: 'restore', label: t('还原备份'), icon: 'history', onClick: () => onRestoreFile?.(connId, db, path) },
+        { id: 'new', label: t('新建备份…'), hint: t('生成可还原的备份文件'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
         { id: 'del', label: t('删除备份'), icon: 'trash', onClick: () => void deleteBk(connId, db, name) },
         { kind: 'sep' },
         { id: 'extract', label: t('提取 SQL'), icon: 'code', onClick: () => void extractBk(connId, db, name) },
@@ -1157,8 +1161,8 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     if (isTable) {
       // 表节点右键：去掉「打开表」，与设计表等入口对齐（打开表仍保留双击 / 对象面板按钮）
       return [
-        { id: 'design', label: t('设计表'), icon: 'columns', onClick: () => setDesigner({ connId, db, table: obj.name }) },
-        { id: 'newTable', label: t('新建表'), icon: 'plus', onClick: () => setDesigner({ connId, db }) },
+        { id: 'design', label: t('设计表…'), icon: 'columns', onClick: () => setDesigner({ connId, db, table: obj.name }) },
+        { id: 'newTable', label: t('新建表…'), icon: 'plus', onClick: () => setDesigner({ connId, db }) },
         { kind: 'sep' },
         { id: 'drop', label: t('删除表'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
         { id: 'clear', label: t('清空表'), icon: 'warning', danger: true, onClick: () => void clearTable(connId, db, obj.name) },
@@ -1171,20 +1175,20 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
           { id: 'm.repair', label: t('修复表'), onClick: () => void maintainTable(connId, db, obj.name, 'repair') }
         ] },
         { kind: 'sep' },
-        { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
-        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+        { id: 'import', label: t('导入向导…'), hint: t('文件导入到表'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
+        { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
         { id: 'datagen', label: t('数据生成…'), icon: 'sparkles', onClick: () => onWizard?.('datagen', { conn: connId, db, table: obj.name }) },
         { kind: 'sep' },
         { id: 'sync', label: t('数据同步…'), icon: 'sync', onClick: () => onWizard?.('sync', { conn: connId, db, table: obj.name }) },
         { kind: 'sep' },
         {
-          id: 'dump', label: t('转储 SQL 文件'), icon: 'save', children: [
+          id: 'dump', label: t('转储 SQL 文件'), hint: t('结构与数据导出为 SQL 脚本'), icon: 'download', children: [
             { id: 'dump.struct', label: t('仅结构'), onClick: () => void dumpTable(connId, db, obj.name, 'structure') },
             { id: 'dump.all', label: t('结构和数据'), onClick: () => void dumpTable(connId, db, obj.name, 'all') }
           ]
         },
         dataDictionaryMenu(connId, db, obj.name),
-        { id: 'runSqlFile', label: t('运行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
+        { id: 'runSqlFile', label: t('执行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
         { id: 'copyName', label: t('复制'), icon: 'copy', onClick: () => void copyName(obj.name) },
         { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => void renameObject(connId, db, obj) },
         { kind: 'sep' },
@@ -1201,7 +1205,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
         { id: 'drop', label: t('删除视图'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
         { kind: 'sep' },
         { id: 'definition', label: t('查看定义'), icon: 'code', onClick: () => void openDefinition(connId, db, obj) },
-        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+        { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
         { kind: 'sep' },
         { id: 'copyName', label: t('复制'), icon: 'copy', onClick: () => void copyName(obj.name) },
         { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
@@ -1226,7 +1230,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       return [
         { id: 'open', label: t('打开函数'), icon: 'function', onClick: () => void openDefinition(connId, db, obj) },
         { id: 'design', label: t('设计函数'), icon: 'columns', onClick: () => void openDefinition(connId, db, obj) },
-        { id: 'run', label: t('运行函数'), icon: 'play', onClick: () => openQuery(connId, db) },
+        { id: 'run', label: t('执行函数'), icon: 'play', onClick: () => openQuery(connId, db) },
         { id: 'newFunc', label: t('新建函数'), icon: 'plus', onClick: () => newObj(connId, db, 'function') },
         { kind: 'sep' },
         { id: 'drop', label: t('删除函数'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
@@ -1245,8 +1249,8 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       { id: 'clear', label: t('清空集合'), icon: 'warning', danger: true, onClick: () => void clearTable(connId, db, obj.name) },
       { id: 'copyColl', label: t('复制集合'), icon: 'copy', onClick: () => void copyTable(connId, db, obj.name) },
       { kind: 'sep' },
-      { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
-      { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
+      { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+      { id: 'import', label: t('导入向导…'), hint: t('文件导入到表'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
       { kind: 'sep' },
       { id: 'copyName', label: t('复制名称'), icon: 'copy', onClick: () => void copyName(obj.name) },
       { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => void renameObject(connId, db, obj) },
@@ -1265,12 +1269,12 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     await runDdl(window.api.object.createObject(connId, db, kind, name.trim()), t('已新建对象'))
   }
   const dropDatabase = async (connId: string, db: string) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除数据库', { name: db })) }))) return
-    await runDdl(window.api.object.dropDatabase(connId, db), t('已删除数据库'))
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定删除数据库「{name}」吗？此操作不可撤销。', { name: db })) }))) return
+    await runDdl(window.api.object.dropDatabase(connId, db), t('已删除数据库'), true)
   }
   const dropObject = async (connId: string, db: string, obj: DbObject) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除对象', { name: obj.name })) }))) return
-    await runDdl(window.api.object.dropObject(connId, db, obj.kind, obj.name), t('已删除对象'))
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定删除「{name}」吗？此操作不可撤销。', { name: obj.name })) }))) return
+    await runDdl(window.api.object.dropObject(connId, db, obj.kind, obj.name), t('已删除对象'), true)
   }
   const renameObject = async (connId: string, db: string, obj: DbObject) => {
     const name = await askInput(t('输入新名称'), obj.name)
@@ -1278,13 +1282,13 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     await runDdl(window.api.object.renameObject(connId, db, obj.kind, obj.name, name.trim()), t('已重命名'))
   }
   const truncateObject = async (connId: string, db: string, obj: DbObject) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认清空', { name: obj.name })) }))) return
-    await runDdl(window.api.object.truncateObject(connId, db, obj.kind, obj.name), t('已清空数据'))
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定清空「{name}」的全部数据吗？此操作不可撤销。', { name: obj.name })) }))) return
+    await runDdl(window.api.object.truncateObject(connId, db, obj.kind, obj.name), t('已清空数据'), true)
   }
   const deleteConnection = async (id: string, name: string) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除连接', { name })) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定删除连接「{name}」吗？此操作不可撤销。', { name })) }))) return
     await window.api.connections.remove(id)
-    toast(t('已删除连接'), 'ok')
+    toast(t('已删除连接'), 'ok', { important: true })
     await refresh()
   }
   const refreshDb = async (connId: string, db: string, silent = false) => {
@@ -1545,10 +1549,10 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
 
   /** 树里「删除备份」：确认后删文件，列表跟着少一项 */
   const deleteBk = async (connId: string, db: string, name: string) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确认删除备份', { name: bkBase(name) })) }))) return
+    if (!(await confirmOk({ tone: 'warning', message: (t('确定删除备份「{name}」吗？此操作不可撤销。', { name: bkBase(name) })) }))) return
     try {
       await window.api.backup.delete(connId, db, name)
-      toast(t('已删除备份'), 'ok')
+      toast(t('已删除备份'), 'ok', { important: true })
       await refreshBkTree(connId, db)
     } catch (e: any) { toast(t('删除失败：{msg}', { msg: m(e?.message) }), 'err') }
   }
@@ -1698,46 +1702,113 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     groups.get(g)!.push(c)
   }
 
+  /**
+   * UX-30 对象树键盘导航：roving tabindex（选中行 tabIndex=0，其余 -1，
+   * 容器本身也可聚焦兜底）；↑↓/Home/End/PageUp/PageDown 移动，
+   * → 展开或进子级，← 收起或回父级，Enter 打开，F2 重命名，
+   * 直接敲字母 type-ahead 跳到同首字母行。焦点环见 .tree-row:focus-visible。
+   */
+  const rowProps = (key: string, name: string, depth: number, opts?: { expanded?: boolean; enter?: 'click' | 'dblclick'; rename?: () => void; first?: boolean }) => {
+    if (opts?.rename) renameActionsRef.current[key] = opts.rename
+    return {
+      role: 'treeitem' as const,
+      'aria-selected': selKey === key,
+      'aria-expanded': opts?.expanded,
+      'aria-level': depth + 1,
+      'data-tree-key': key,
+      'data-tree-name': name,
+      'data-tree-depth': depth,
+      'data-tree-enter': opts?.enter || 'dblclick',
+      tabIndex: selKey === key || (!selKey && opts?.first) ? 0 : -1
+    }
+  }
+  const onTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement
+    if (target.closest('input,textarea,[contenteditable="true"]')) return
+    const rows = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[data-tree-key]'))
+    if (!rows.length) return
+    const curEl = (document.activeElement as HTMLElement | null)?.closest?.('[data-tree-key]') as HTMLElement | null
+    let idx = curEl ? rows.indexOf(curEl) : rows.findIndex(r => r.dataset.treeKey === selKey)
+    const focusRow = (i: number) => {
+      const el = rows[Math.max(0, Math.min(rows.length - 1, i))]
+      if (!el) return
+      el.focus()
+      el.scrollIntoView({ block: 'nearest' })
+      select(el.dataset.treeKey || '', el.dataset.treeName || '')
+      setFocusArea('tree')
+    }
+    const clickCaret = (el: HTMLElement) => {
+      const caret = el.querySelector<HTMLElement>('.caret:not(.leaf)')
+      if (caret) caret.click()
+    }
+    switch (e.key) {
+      case 'ArrowDown': e.preventDefault(); focusRow(idx + 1); return
+      case 'ArrowUp': e.preventDefault(); focusRow(idx < 0 ? 0 : idx - 1); return
+      case 'Home': e.preventDefault(); focusRow(0); return
+      case 'End': e.preventDefault(); focusRow(rows.length - 1); return
+      case 'PageDown': e.preventDefault(); focusRow(idx + 10); return
+      case 'PageUp': e.preventDefault(); focusRow(idx - 10); return
+      case 'ArrowRight': {
+        if (idx < 0) return
+        e.preventDefault()
+        const el = rows[idx]
+        if (el.getAttribute('aria-expanded') === 'false') clickCaret(el)
+        else if (el.getAttribute('aria-expanded') === 'true') focusRow(idx + 1)
+        return
+      }
+      case 'ArrowLeft': {
+        if (idx < 0) return
+        e.preventDefault()
+        const el = rows[idx]
+        if (el.getAttribute('aria-expanded') === 'true') { clickCaret(el); return }
+        const depth = Number(el.dataset.treeDepth || 0)
+        for (let i = idx - 1; i >= 0; i--) {
+          if (Number(rows[i].dataset.treeDepth || 0) < depth) { focusRow(i); return }
+        }
+        return
+      }
+      case 'Enter': {
+        if (idx < 0) return
+        e.preventDefault()
+        const el = rows[idx]
+        select(el.dataset.treeKey || '', el.dataset.treeName || '')
+        if (el.dataset.treeEnter === 'click') el.click()
+        else el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }))
+        return
+      }
+      case 'F2': {
+        if (idx < 0) return
+        const fn = renameActionsRef.current[rows[idx].dataset.treeKey || '']
+        if (fn) { e.preventDefault(); fn() }
+        return
+      }
+      default: break
+    }
+    // type-ahead：敲字母跳到同首字母的下一行（连敲同字母逐个轮换）
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== ' ') {
+      const now = Date.now()
+      const ta = typeAheadRef.current
+      ta.buf = now - ta.at > 800 ? e.key : ta.buf + e.key
+      ta.at = now
+      const q = ta.buf.length > 1 && [...ta.buf].every(ch => ch === ta.buf[0]) ? ta.buf[0] : ta.buf
+      const next = typeAheadIndex(rows.map(r => r.dataset.treeName || ''), idx, q)
+      if (next >= 0) { e.preventDefault(); focusRow(next) }
+    }
+  }
+
   return (
     <aside className="sidebar" onMouseDownCapture={() => setFocusArea('tree')}>
-      {/* 侧栏工具条：左侧「连接配置」下拉（导入/导出连接配置，非数据），右侧 一键折叠 / 收起侧边栏 */}
+      {/* 折叠栏：搜索框与右侧 一键折叠 / 收起侧边栏 同行 */}
       <div className="sb-top">
-        <button type="button" className={`sb-transfer ${transferMenu ? 'open' : ''}`}
-          title={t('导入/导出连接配置（非数据导入导出）')} aria-label={t('导入/导出连接配置（非数据导入导出）')} aria-haspopup="menu" aria-expanded={!!transferMenu}
-          onClick={e => {
-            const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-            setTransferMenu(prev => prev ? null : { x: r.left, y: r.bottom + 4 })
-          }}>
-          <Icon name="database" size={13} />
-          <span className="sb-transfer-label">{t('连接配置')}</span>
-          <Icon name="chevron" size={11} />
-        </button>
-        <span className="spacer" />
+        <div className="sidebar-search">
+          <span className="ss-icon"><Icon name="search" size={13} /></span>
+          <input id="tree-search-input" className="input" placeholder={t('搜索连接、库与对象…')} value={searchInput} onChange={e => setSearchInput(e.target.value)} />
+          {searchInput && <button className="ss-btn clear" title={t('清除筛选')} aria-label={t('清除筛选')} onClick={() => setSearchInput('')}><Icon name="close" size={12} /></button>}
+        </div>
         <button className="sb-ibtn" title={t('折叠全部')} aria-label={t('折叠全部')} onClick={() => collapseAllNodes()}><Icon name="collapseAll" size={13} /></button>
         <button className="sb-ibtn" title={t('收起侧边栏')} aria-label={t('收起侧边栏')} onClick={() => setSidebar(false)}><Icon name="chevronsLeft" size={14} /></button>
       </div>
-      {transferMenu && <>
-        <div className="sb-menu-backdrop" onMouseDown={() => setTransferMenu(null)} onContextMenu={e => { e.preventDefault(); setTransferMenu(null) }} />
-        <div className="sb-menu" role="menu" style={{ left: transferMenu.x, top: transferMenu.y }}>
-          <div style={{ padding: '4px 8px 6px', fontSize: 11, lineHeight: 1.5, color: 'var(--fg-3)', maxWidth: 240 }}>{t('此处导入/导出的是连接配置；数据导入导出请用「工具」菜单的导入向导/导出向导。')}</div>
-          <button role="menuitem" className="sb-menu-item" onClick={() => void importConnections('navicat')}>
-            <Icon name="download" size={14} /><span>{t('导入连接（Navicat NCX）')}</span>
-          </button>
-          <button role="menuitem" className="sb-menu-item" onClick={() => void importConnections('gewudb')}>
-            <Icon name="download" size={14} /><span>{t('导入连接（GewuDB 配置）')}</span>
-          </button>
-          <div className="sb-menu-sep" />
-          <button role="menuitem" className="sb-menu-item" onClick={() => void exportConnections()}>
-            <Icon name="upload" size={14} /><span>{t('导出连接配置')}</span>
-          </button>
-        </div>
-      </>}
-      <div className="sidebar-search">
-        <span className="ss-icon"><Icon name="search" size={13} /></span>
-        <input id="tree-search-input" className="input" placeholder={t('搜索连接、库与对象…')} value={searchInput} onChange={e => setSearchInput(e.target.value)} />
-        {searchInput && <button className="ss-btn clear" title={t('清除筛选')} aria-label={t('清除筛选')} onClick={() => setSearchInput('')}><Icon name="close" size={12} /></button>}
-      </div>
-      <div className="tree">
+      <div className="tree" role="tree" aria-label={t('对象树')} tabIndex={0} onKeyDown={onTreeKeyDown}>
         {searching && connections.length > 0 && !connections.some(connHasHit) &&
           <div className="tree-empty">{t('没有匹配的连接或对象')}</div>}
         {[...groups.entries()].map(([group, conns]) => {
@@ -1758,9 +1829,10 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                 const catDefs = catsForType(c.type)
                 return (
                   <div className="tree-node" key={c.id}>
-                    <div className={`tree-row conn-row ${isConnected ? 'connected' : 'disconnected'} ${selKey === rootKey ? 'sel' : ''}`}
+                    <div {...rowProps(rootKey, c.name, 0, { expanded: isConnected ? connOpen : undefined, rename: () => setConnectionDialog({ open: true, cfg: c }), first: c.id === connections[0]?.id })}
+                      className={`tree-row conn-row ${isConnected ? 'connected' : 'disconnected'} ${selKey === rootKey ? 'sel' : ''} ${flashKey === rootKey ? 'flash' : ''}`}
                       style={{ paddingLeft: IND.conn, '--conn-color': c.color || 'var(--fg)' } as React.CSSProperties}
-                      title={`${dbLabel[c.type] || c.type} · ${c.user}@${c.host}:${c.port} · ${isConnected ? t('已连接') : t('未连接')}`}
+                      title={`${c.name}\n${dbLabel[c.type] || c.type} · ${c.user}@${c.host}:${c.port} · ${isConnected ? t('已连接') : t('未连接')}\n${isConnected ? t('单击选中 · 双击展开/收起 · 右键更多操作') : t('单击选中 · 双击连接 · 右键更多操作')}`}
                       onContextMenu={e => openCtx(e, { type: 'connection', connId: c.id })}
                       onDoubleClick={() => { select(rootKey, c.name); void dblClickConn(c.id) }}
                       onClick={() => {
@@ -1794,8 +1866,10 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                         const dbSelfHit = hit(db.name)
                         const dbOpen = searching || expanded.has(dbKey)
                         return <div className="tree-node" key={dbKey}>
-                          <div className={`tree-row db-row ${selKey === dbKey ? 'sel' : ''}`}
+                          <div {...rowProps(dbKey, db.name, 1, { expanded: dbOpen, rename: () => setDbEdit({ connId: c.id, db: db.name }) })}
+                            className={`tree-row db-row ${selKey === dbKey ? 'sel' : ''}`}
                             style={{ paddingLeft: IND.db }}
+                            title={`${db.name}\n${dbOpened ? t('单击选中 · 双击展开/收起 · 右键更多操作') : t('单击选中 · 双击打开数据库 · 右键更多操作')}`}
                             onContextMenu={e => openCtx(e, { type: 'database', connId: c.id, db: db.name })}
                             onDoubleClick={() => { select(dbKey, db.name); void dblClickDb(c.id, db.name, dbKey) }}
                             onClick={() => {
@@ -1840,7 +1914,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                 const names = searching ? qGroups.filter(g => vis.some(q => q.group === g)) : qGroups
                                 const out: Kid[] = names.map(g => ({
                                   key: `qg::${c.id}::${db.name}::${g}`, label: g, title: `${t('分组')}: ${g}`,
-                                  icon: 'folder', color: '#e0b341', grp: g,
+                                  icon: 'folder', color: 'var(--amber)', grp: g,
                                   children: vis.filter(q => q.group === g).map(qLeaf)
                                 }))
                                 for (const q of vis.filter(q => !q.group)) out.push(qLeaf(q))
@@ -1877,7 +1951,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                 kids = capped.shown.map(o => ({ key: `obj::${c.id}::${db.name}::${o.kind}::${o.name}`, label: o.name, title: `${o.kind}: ${o.name}`, icon: cat.icon, color: cat.color, obj: o }))
                               }
                               const moreRow = (pad: number, remaining: number) => remaining > 0 && (
-                                <div className="tree-row tree-more" style={{ paddingLeft: pad, color: 'var(--accent)', fontSize: 11, cursor: 'pointer' }}
+                                <div className="tree-row tree-more" style={{ paddingLeft: pad, color: 'var(--accent-ink)', fontSize: 11, cursor: 'pointer' }}
                                   onClick={() => setCatExtra(prev => ({ ...prev, [catKey]: (prev[catKey] || 0) + TREE_CAT_STEP }))}>
                                   {t('显示更多（还有 {n} 项）', { n: remaining.toLocaleString() })}
                                 </div>
@@ -1895,7 +1969,8 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                * pad 是该行的左缩进 —— 组内的查询比组本身多缩进一级。
                                */
                               const renderLeaf = (x: Kid, pad: number) => (
-                                <div className={`tree-row obj-row ${selKey === x.key ? 'sel' : ''}`} key={x.key} title={x.title}
+                                <div {...rowProps(x.key, x.label, pad > IND.leaf ? 4 : 3, { rename: x.obj ? () => void renameObject(c.id, db.name, x.obj!) : x.qry ? () => { select(x.key, x.label); setQRename({ key: x.key, id: x.qry!.id, value: x.qry!.name }) } : x.path ? () => { select(x.key, x.label); setBkRename({ key: x.key, connId: c.id, db: db.name, name: x.file || x.label, value: bkBase(x.file || x.label) }) } : undefined })}
+                                  className={`tree-row obj-row ${selKey === x.key ? 'sel' : ''}`} key={x.key} title={`${x.title}\n${(x.qry || x.path || (x.obj && ['table', 'view', 'collection', 'key'].includes(x.obj.kind))) ? t('单击选中 · 双击打开 · 右键更多操作') : t('单击选中 · 右键更多操作')}`}
                                   style={{ paddingLeft: pad }}
                                   onContextMenu={x.obj
                                     ? e => openCtx(e, { type: 'object', connId: c.id, db: db.name, obj: x.obj! })
@@ -1954,7 +2029,8 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                 const gEdit = grpRename?.key === x.key
                                 const toggle = () => { if (!searching) toggleExpanded(x.key) }
                                 return <div className="tree-node" key={x.key}>
-                                  <div className={`tree-row obj-row grp-row ${selKey === x.key ? 'sel' : ''}`} title={x.title}
+                                  <div {...rowProps(x.key, x.label, 3, { expanded: gOpen, rename: () => { select(x.key, x.label); setGrpRename({ key: x.key, connId: c.id, db: db.name, from: x.grp!, value: x.grp! }) } })}
+                                    className={`tree-row obj-row grp-row ${selKey === x.key ? 'sel' : ''}`} title={`${x.title}\n${t('单击选中并展开 · 双击展开/收起 · 右键更多操作')}`}
                                     style={{ paddingLeft: IND.leaf - 20 }}
                                     onContextMenu={e => { select(x.key, x.label); openCtx(e, { type: 'qgroup', connId: c.id, db: db.name, group: x.grp! }) }}
                                     onClick={() => { select(x.key, x.label); if (!gOpen) toggle() }}
@@ -1984,8 +2060,10 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                               }
 
                               return <div className="tree-node" key={catKey}>
-                                <div className={`tree-row cat-row ${selKey === catKey ? 'sel' : ''}`}
+                                <div {...rowProps(catKey, catName(cat.kind), 2, { expanded: catOpen, enter: 'click' })}
+                                  className={`tree-row cat-row ${selKey === catKey ? 'sel' : ''}`}
                                   style={{ paddingLeft: IND.cat }}
+                                  title={`${catName(cat.kind)}\n${t('单击选中 · 双击展开/收起 · 右键更多操作')}`}
                                   onContextMenu={e => openCtx(e, { type: 'category', connId: c.id, db: db.name, category: cat.kind })}
                                   onDoubleClick={() => {
                                     // 视图 / 函数 / 事件 / 查询 / 备份：双击只展开收起，不开右侧窗格
@@ -2030,15 +2108,28 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
             </div>
           )
         })}
-        {connections.length === 0 && <div style={{ padding: 20, color: 'var(--fg-3)', textAlign: 'center', fontSize: 12, lineHeight: 1.8 }}>
-          {t('还没有连接')}<br />{t('点击右上角 + 新建第一个连接')}
-        </div>}
+        {connections.length === 0 && <EmptyState compact icon="database" title={t('还没有连接')}
+          hint={t('新建一个连接后，就能浏览数据库与表')}
+          actionLabel={t('新建连接')} onAction={() => setConnectionDialog({ open: true })} />}
       </div>
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={buildMenu(ctx.target)} onClose={() => setCtx(null)} />}
-      {exportPick && <ConnectionExportDialog connections={exportPick}
-        onClose={() => setExportPick(null)}
-        onConfirm={ids => void doExportConnections(ids)} />}
-      {connectionDialog?.open && <ConnectionDialog edit={connectionDialog.cfg} onClose={() => setConnectionDialog(null)} onSaved={() => { setConnectionDialog(null); void refresh() }} />}
+      {connectionDialog?.open && <ConnectionDialog edit={connectionDialog.cfg} onClose={() => setConnectionDialog(null)} onSaved={(saved, isNew) => {
+        setConnectionDialog(null)
+        // UX-34：保存后定位到该连接（选中+滚动+闪烁）；新建的直接自动连接展开，
+        // 不用回左侧自己找、自己双击。连接失败时 connect 内部已 toast 原因。
+        void (async () => {
+          await refresh()
+          select(`conn::${saved.id}`, saved.name)
+          setFlashKey(`conn::${saved.id}`)
+          window.setTimeout(() => setFlashKey(''), 1300)
+          window.requestAnimationFrame(() => {
+            const el = document.querySelector<HTMLElement>(`[data-tree-key="conn::${saved.id}"]`)
+            el?.scrollIntoView({ block: 'center' })
+            el?.focus()
+          })
+          if (isNew && !useStore.getState().connectedIds.includes(saved.id)) await connect(saved.id)
+        })()
+      }} />}
       {designer && <React.Suspense fallback={null}><TableDesigner connId={designer.connId} database={designer.db} table={designer.table}
         onClose={() => setDesigner(null)}
         onSaved={() => { void refresh(); void refreshDb(designer.connId, designer.db) }} /></React.Suspense>}
@@ -2049,7 +2140,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       {inputDlg && <InputDialog title={inputDlg.title} message={inputDlg.message} defaultValue={inputDlg.value} placeholder={inputDlg.placeholder}
         onClose={() => { inputDlg.resolve(null); setInputDlg(null) }}
         onConfirm={v => { inputDlg.resolve(v); setInputDlg(null) }} />}
-      {dumpInfo && <DumpProgressDialog info={dumpInfo} progress={dumpProgress} />}
+      {dumpInfo && dumpOpen && <DumpProgressDialog info={dumpInfo} progress={dumpProgress} stopping={dumpStopping} onStop={stopDump} onBackground={backgroundDump} onClose={closeDump} />}
       {dbEdit && <DatabaseEditDialog connId={dbEdit.connId} db={dbEdit.db}
         onClose={() => setDbEdit(null)}
         onSaved={message => { toast(m(message), 'ok'); setDbEdit(null); void refreshDb(dbEdit.connId, dbEdit.db, true) }} />}
