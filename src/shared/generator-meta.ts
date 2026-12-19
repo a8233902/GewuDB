@@ -68,3 +68,22 @@ export function generatorLabel(type: GeneratorType, lang: 'zh' | 'en'): string {
   const found = GENERATOR_LABELS.find(g => g.type === type)
   return found ? (lang === 'en' ? found.en : found.zh) : type
 }
+
+/**
+ * 序列列的实际起点：用户设的最小值必须生效（设 101 就从 101 开始），
+ * 只有当它会与现有数据撞号（<= 现有最大值）时才抬到现有最大值 + 步长。
+ * 旧逻辑在追加模式无条件用 MAX+步长覆盖最小值，用户设 101 实际却从 7 开始。
+ */
+export function effectiveSequenceMin(min: number | undefined, step: number | undefined, existingMax: number | null | undefined): number {
+  const start = Number.isFinite(min) ? Number(min) : 1
+  const st = Number.isFinite(step) && Number(step) !== 0 ? Number(step) : 1
+  const max = Number(existingMax)
+  if (!Number.isFinite(max) || max <= 0) return start
+  return Math.max(start, max + st)
+}
+
+/** 预览样例行数：最多 12 行，且不得超过实际要生成的行数（生成 10 行却预览 12 行是误导） */
+export function previewSampleCount(rows: number): number {
+  const n = Math.floor(Number(rows)) || 1
+  return Math.max(1, Math.min(12, n))
+}

@@ -90,6 +90,29 @@ function absOf(id: string): string | null {
   return abs
 }
 
+/**
+ * 分组名 → 分组目录（库目录的直接子目录）。
+ * 分组名先 safeName（去掉 / \ 等分隔符），再对最终路径做双重包含校验：
+ * 必须是库目录的直接子目录、且仍在 queries 根目录之内。
+ * 渲染层传 "../../.." 之类参数只会落到一个普通子目录名上，绝不跳出根目录，
+ * 堵住 rename/remove 的路径穿越递归删除。校验不过返回 null，调用方按「组不存在」处理。
+ */
+function groupDirOf(dir: string, name: string): string | null {
+  const base = resolve(dir)
+  const abs = resolve(base, safeName(name))
+  const root = resolve(queriesDir())
+  if (dirname(abs) !== base) return null
+  if (abs === root || !abs.startsWith(root + sep)) return null
+  return abs
+}
+
+/** 路径是否在 queries 根目录之内（根目录本身不算，防误删根目录） */
+function insideQueryRoot(abs: string): boolean {
+  const root = resolve(queriesDir())
+  const target = resolve(abs)
+  return target !== root && target.startsWith(root + sep)
+}
+
 function uniquePath(dir: string, base: string, ext = EXT): string {
   let p = join(dir, base + ext)
   let n = 2
@@ -145,7 +168,7 @@ export function ensureMigrated(): void {
     for (const q of list) {
       if (!q || !q.sql) continue
       try {
-        const dir = q.group ? join(dbDirOf(q.connId, q.database || ''), safeName(q.group)) : dbDirOf(q.connId, q.database || '')
+        const dir = q.group ? (groupDirOf(dbDirOf(q.connId, q.database || ''), q.group) ?? dbDirOf(q.connId, q.database || '')) : dbDirOf(q.connId, q.database || '')
         mkdirp(dir)
         const name = safeName(q.name || '查询')
         // 幂等：上次迁移中途失败会留下已写好的文件，同名同内容就不再写一份「(2)」
@@ -163,7 +186,7 @@ export function ensureMigrated(): void {
         if (!g?.name) continue
         // 连接已经被删掉的历史组不用再建目录，否则会在 queries/ 下留一堆孤儿目录
         if (!known.has(g.connId)) continue
-        try { mkdirp(join(dbDirOf(g.connId, g.database || ''), safeName(g.name))) } catch (e) { log.warn('queries', e) }
+        try { const gd = groupDirOf(dbDirOf(g.connId, g.database || ''), g.name); if (gd) mkdirp(gd) } catch (e) { log.warn('queries', e) }
       }
     }
     renameSync(jsonFile, `${jsonFile}.bak-${Date.now()}`)
@@ -225,7 +248,7 @@ export function saveQuery(input: { id?: string; name: string; connId: string; da
     return record(target, input.connId, input.database)
   }
   const base = dbDirOf(input.connId, input.database)
-  const dir = input.group ? join(base, safeName(input.group)) : base
+  const dir = input.group ? (groupDirOf(base, input.group) ?? base) : base
   mkdirp(dir)
   const target = uniquePath(dir, name)
   writeFileSync(target, input.sql, 'utf8')
@@ -263,13 +286,16 @@ export function duplicateQuery(id: string): SavedQuery {
 
 export function removeQuery(id: string): void {
   const abs = absOf(id)
-  if (!abs || !existsSync(abs)) return
+  // 只删 queries 根下的 .sql 文件：id 指向目录或其它文件时一律不动
+  if (!abs || !insideQueryRoot(abs) || !abs.toLowerCase().endsWith(EXT) || !existsSync(abs)) return
+  try { if (!statSync(abs).isFile()) return } catch { return }
   rmSync(abs, { force: true })
 }
 
 /** 连接被删除时，连同它的查询目录一起清掉 */
 export function removeQueriesOfConn(connId: string): void {
   const dir = join(queriesDir(), connDirName(connId))
+  if (!insideQueryRoot(dir)) return
   if (existsSync(dir)) { try { rmSync(dir, { recursive: true, force: true }) } catch (e) { log.warn('queries', e) } }
 }
 
@@ -280,6 +306,7 @@ export function removeQueriesOfConn(connId: string): void {
 export function onConnectionRenamed(connId: string, oldName: string): void {
   const oldDir = join(queriesDir(), safeName(oldName))
   const newDir = join(queriesDir(), connDirName(connId))
+  if (!insideQueryRoot(oldDir) || !insideQueryRoot(newDir)) return
   if (samePath(oldDir, newDir) || !existsSync(oldDir) || existsSync(newDir)) return
   try { renameSync(oldDir, newDir) } catch (e) { log.warn('queries', e) }
 }
@@ -311,7 +338,9 @@ export function newQueryGroup(connId: string, database: string, name?: string): 
   let final = base
   let n = 2
   while (existsSync(join(dir, final))) final = `${base} (${n++})`
-  mkdirSync(join(dir, final))
+  const groupDir = groupDirOf(dir, final)
+  if (!groupDir) throw new Error(bi('组名不合法', 'Invalid group name'))
+  mkdirSync(groupDir)
   return { connId, database: database || '', name: final, createdAt: Date.now() }
 }
 
@@ -320,9 +349,11 @@ export function renameQueryGroup(connId: string, database: string, from: string,
   const next = safeName(name)
   if (!next) throw new Error(bi('组名不能为空', 'Group name cannot be empty'))
   const dir = dbDirOf(connId, database)
-  const cur = join(dir, from)
-  if (!existsSync(cur)) throw new Error(bi('组不存在', 'Group not found'))
-  const target = join(dir, next)
+  // from 同样走 safeName + 包含校验：穿越参数只会指向普通子目录，找不到即报组不存在
+  const cur = groupDirOf(dir, from)
+  if (!cur || !existsSync(cur) || !statSync(cur).isDirectory()) throw new Error(bi('组不存在', 'Group not found'))
+  const target = groupDirOf(dir, next)
+  if (!target) throw new Error(bi('组名不合法', 'Invalid group name'))
   if (!samePath(target, cur) && existsSync(target)) {
     throw new Error(bi(`已存在同名组「${next}」`, `A group named "${next}" already exists`))
   }
@@ -339,10 +370,13 @@ export function renameQueryGroup(connId: string, database: string, from: string,
 export function removeQueryGroup(connId: string, database: string, name: string, withQueries = false): string[] {
   ensureMigrated()
   const dir = dbDirOf(connId, database)
-  const groupDir = join(dir, name)
-  if (!existsSync(groupDir)) return []
+  // name 先 safeName 再校验包含关系，递归删除的目标只能是库目录下的直接子目录
+  const groupDir = groupDirOf(dir, name)
+  if (!groupDir || !existsSync(groupDir)) return []
+  try { if (!statSync(groupDir).isDirectory()) return [] } catch { return [] }
+  const groupName = basename(groupDir)
   if (withQueries) {
-    const removed = listQueries(connId, database).filter(q => (q.group || '') === name || (q.group || '').startsWith(`${name}/`)).map(q => q.id)
+    const removed = listQueries(connId, database).filter(q => (q.group || '') === groupName || (q.group || '').startsWith(`${groupName}/`)).map(q => q.id)
     rmSync(groupDir, { recursive: true, force: true })
     return removed
   }
@@ -375,7 +409,7 @@ export function moveQueryToGroup(id: string, group?: string): SavedQuery {
   const connDir = parts[0]
   const dbDir = parts[1]
   const base = join(queriesDir(), connDir, dbDir)
-  const dir = group ? join(base, safeName(group)) : base
+  const dir = group ? (groupDirOf(base, group) ?? base) : base
   mkdirp(dir)
   const target = join(dir, basename(cur))
   if (samePath(target, cur)) return record(cur)

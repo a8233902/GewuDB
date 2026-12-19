@@ -37,11 +37,15 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'exportWizard', label: '导出向导', group: 'file', def: 'Ctrl+E' },
 
   { id: 'find', label: '查找', group: 'edit', def: 'Ctrl+F' },
+  { id: 'toggleComment', label: '注释/取消注释选区', group: 'edit', def: 'Ctrl+/' },
+  { id: 'caseUpper', label: '选区转大写', group: 'edit', def: 'Ctrl+Shift+U' },
+  { id: 'caseLower', label: '选区转小写', group: 'edit', def: 'Ctrl+Shift+L' },
   { id: 'findNext', label: '查找下一个', group: 'edit', def: 'F3' },
   { id: 'replace', label: '替换', group: 'edit', def: 'Ctrl+H' },
   { id: 'gotoRecord', label: '前往记录', group: 'edit', def: 'Ctrl+G' },
 
   { id: 'runQuery', label: '运行查询', group: 'query', def: 'Ctrl+R' },
+  { id: 'runCurrent', label: '执行选区/全部', group: 'query', def: 'Ctrl+Enter' },
   { id: 'runAll', label: '执行全部', group: 'query', def: 'Ctrl+Shift+Enter' },
   { id: 'stopQuery', label: '停止查询', group: 'query', def: 'Ctrl+T' },
 
@@ -54,8 +58,24 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'options', label: '选项', group: 'tools', def: 'Ctrl+,' },
 
   { id: 'nextTab', label: '下一个标签', group: 'window', def: 'Ctrl+Tab' },
-  { id: 'prevTab', label: '上一个标签', group: 'window', def: 'Ctrl+Shift+Tab' }
+  { id: 'prevTab', label: '上一个标签', group: 'window', def: 'Ctrl+Shift+Tab' },
+  // 收藏夹序号：原为 main.tsx 硬编码 Ctrl+1…9，现纳入定义表逐条可改绑/解绑
+  { id: 'favorite1', label: '打开收藏 1', group: 'window', def: 'Ctrl+1' },
+  { id: 'favorite2', label: '打开收藏 2', group: 'window', def: 'Ctrl+2' },
+  { id: 'favorite3', label: '打开收藏 3', group: 'window', def: 'Ctrl+3' },
+  { id: 'favorite4', label: '打开收藏 4', group: 'window', def: 'Ctrl+4' },
+  { id: 'favorite5', label: '打开收藏 5', group: 'window', def: 'Ctrl+5' },
+  { id: 'favorite6', label: '打开收藏 6', group: 'window', def: 'Ctrl+6' },
+  { id: 'favorite7', label: '打开收藏 7', group: 'window', def: 'Ctrl+7' },
+  { id: 'favorite8', label: '打开收藏 8', group: 'window', def: 'Ctrl+8' },
+  { id: 'favorite9', label: '打开收藏 9', group: 'window', def: 'Ctrl+9' }
 ]
+
+/**
+ * 只在 SQL 编辑器内生效的命令（CodeMirror keymap 处理）。
+ * 全局分发必须跳过它们，否则在编辑器外按 Ctrl+/ 等会被 preventDefault 吞掉。
+ */
+export const EDITOR_ONLY_SHORTCUTS = new Set(['toggleComment', 'caseUpper', 'caseLower'])
 
 /** 默认绑定表（只含默认值非空的命令） */
 export const DEFAULT_SHORTCUTS: Record<string, string> = SHORTCUT_DEFS.reduce((acc, d) => {
@@ -167,4 +187,19 @@ export function findConflicts(map: Record<string, string>): Record<string, strin
     for (const id of list) out[id] = list.filter(x => x !== id)
   }
   return out
+}
+
+/**
+ * 组合键 → CodeMirror keymap 键名（Ctrl 写 Mod，单字母小写）。
+ * 空串/无法解析返回 null，调用方据此不注册（即解绑后恢复编辑器默认行为）。
+ */
+export function comboToCodeMirror(combo: string): string | null {
+  const p = parseCombo(combo)
+  if (!p) return null
+  const parts: string[] = []
+  if (p.ctrl) parts.push('Mod')
+  if (p.alt) parts.push('Alt')
+  if (p.shift) parts.push('Shift')
+  parts.push(p.key.length === 1 ? p.key.toLowerCase() : p.key)
+  return parts.join('-')
 }

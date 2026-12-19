@@ -607,13 +607,14 @@ export class MysqlAdapter extends BaseAdapter {
     // 带筛选时必须 COUNT(*) 才能得到命中总数，否则页码会错。
     const plain = isPlainBrowse(opts)
     let total = 0
+    let totalEstimated = false
     if (plain) {
       const [stats] = await this.exec(
         `SELECT TABLE_ROWS AS c FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1`,
         [opts.database, opts.table]
       )
       const c = (stats as any[])[0]?.c
-      if (c != null) total = Number(c) || 0
+      if (c != null && Number(c) > 0) { total = Number(c); totalEstimated = true }
     }
     if (!plain || total <= 0) {
       // 估算为 0 不能判定表真的空（统计未刷新 / 视图 TABLE_ROWS 为 NULL），回退精确统计
@@ -623,7 +624,7 @@ export class MysqlAdapter extends BaseAdapter {
     const [rows] = await this.exec(`SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`, params)
     // 注意：分页/导出通道的上限必须跟随请求的 pageSize，否则全量导出会被静默截断
     const res = makeResult(rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
-    return { ...res, total }
+    return { ...res, total, totalEstimated }
   }
 
   async insert(database: string, table: string, row: Record<string, any>) {

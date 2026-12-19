@@ -1,7 +1,7 @@
 ﻿import { Pool, type PoolClient } from 'pg'
 import { log } from '../services/log'
 import { readFileSync } from 'node:fs'
-import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse } from './base'
+import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse, pgTriggerTimingEvent } from './base'
 import { bi } from '../../shared/i18n'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
@@ -260,13 +260,13 @@ export class PostgresAdapter extends BaseAdapter {
     } catch (e) { log.warn('postgres', e); /* ignore */ }
     try {
       const r = await this.q<any>(
-        `SELECT t.tgname AS name, pg_get_triggerdef(t.oid) AS def
+        `SELECT t.tgname AS name, t.tgtype AS tgtype, pg_get_triggerdef(t.oid) AS def
          FROM pg_trigger t
          JOIN pg_class c ON c.oid = t.tgrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal
          ORDER BY t.tgname`, [database, table])
-      base.triggers = r.rows.map((x: any) => ({ name: x.name, statement: x.def || '' }))
+      base.triggers = r.rows.map((x: any) => ({ name: x.name, ...pgTriggerTimingEvent(x.tgtype), statement: x.def || '' }))
       base.supported.triggers = true
     } catch (e) { log.warn('postgres', e); /* ignore */ }
     return base
@@ -316,6 +316,7 @@ export class PostgresAdapter extends BaseAdapter {
     // 裸表浏览读 pg_class.reltuples（ANALYZE 后的估算行数，毫秒级）；筛选时才 COUNT(*)
     const plain = isPlainBrowse(opts)
     let total = 0
+    let totalEstimated = false
     if (plain) {
       const est = await this.q<any>(
         `SELECT c.reltuples::bigint AS c FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -323,7 +324,7 @@ export class PostgresAdapter extends BaseAdapter {
         [opts.database, opts.table]
       )
       const c = est.rows[0]?.c
-      if (c != null && Number(c) > 0) total = Number(c)
+      if (c != null && Number(c) > 0) { total = Number(c); totalEstimated = true }
     }
     if (!plain || total <= 0) {
       const count = await this.q<any>(`SELECT COUNT(*)::bigint AS c FROM ${table}${whereSql}`, params)
@@ -331,7 +332,7 @@ export class PostgresAdapter extends BaseAdapter {
     }
     const r = await this.q<any>(`SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`, params)
     const res = makeResult(r.rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
-    return { ...res, total }
+    return { ...res, total, totalEstimated }
   }
 
   private norm(v: any): any {

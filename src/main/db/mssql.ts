@@ -423,15 +423,42 @@ export class MSSqlAdapter extends BaseAdapter {
     try {
       const r = await this.req()
         .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
-        .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def
+        .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def,
+                            tr.is_instead_of_trigger AS instead_of, tr.is_disabled AS disabled,
+                            (SELECT STRING_AGG(te.type_desc, ' OR ') FROM ${db}.sys.trigger_events te
+                              WHERE te.object_id = tr.object_id) AS events
                      FROM ${db}.sys.triggers tr
-                     JOIN ${db}.sys.tables t ON t.object_id = tr.parent_id
+                     JOIN ${db}.sys.objects t ON t.object_id = tr.parent_id
                      JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
                      WHERE s.name = @schema AND t.name = @table AND tr.is_ms_shipped = 0
                      ORDER BY tr.name`)
-      base.triggers = r.recordset.map((x: any) => ({ name: x.name, statement: x.def || '' }))
+      base.triggers = r.recordset.map((x: any) => ({
+        name: x.name,
+        timing: x.instead_of ? 'INSTEAD OF' : 'AFTER',
+        event: [x.events || '', x.disabled ? '(disabled)' : ''].filter(Boolean).join(' '),
+        statement: x.def || ''
+      }))
       base.supported.triggers = true
-    } catch (e) { log.warn('mssql', e); /* ignore */ }
+    } catch (e) {
+      // STRING_AGG 需 SQL Server 2017+；旧版/权限不足时回退到不带事件的查询，
+      // 至少把触发器名与定义列出来，而不是整页「暂不支持」（失败降级）
+      log.warn('mssql', e)
+      try {
+        const r = await this.req()
+          .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
+          .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def,
+                              tr.is_instead_of_trigger AS instead_of
+                       FROM ${db}.sys.triggers tr
+                       JOIN ${db}.sys.objects t ON t.object_id = tr.parent_id
+                       JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
+                       WHERE s.name = @schema AND t.name = @table AND tr.is_ms_shipped = 0
+                       ORDER BY tr.name`)
+        base.triggers = r.recordset.map((x: any) => ({
+          name: x.name, timing: x.instead_of ? 'INSTEAD OF' : 'AFTER', statement: x.def || ''
+        }))
+        base.supported.triggers = true
+      } catch (e2) { log.warn('mssql', e2); /* 仍失败则保持 supported=false，面板显示暂不支持 */ }
+    }
     return base
   }
 
@@ -554,6 +581,7 @@ export class MSSqlAdapter extends BaseAdapter {
     // 裸表浏览读 sys.partitions 的行数统计（元数据，毫秒级）；筛选时才 COUNT(*)
     const plain = isPlainBrowse(opts)
     let total = 0
+    let totalEstimated = false
     if (plain) {
       try {
         const c = this.req()
@@ -568,7 +596,7 @@ export class MSSqlAdapter extends BaseAdapter {
            WHERE DB_NAME() = @db AND s.name = @schema AND t.name = @table AND p.index_id IN (0,1)`
         )
         const v = Number(cr.recordset[0]?.c)
-        if (Number.isFinite(v) && v > 0) total = v
+        if (Number.isFinite(v) && v > 0) { total = v; totalEstimated = true }
       } catch (e) { log.warn('mssql', e); /* 权限不足时回退 COUNT(*) */ }
     }
     if (!plain || total <= 0) {
@@ -585,7 +613,7 @@ export class MSSqlAdapter extends BaseAdapter {
     bind(req2)
     const r = await req2.query<any>(`SELECT * FROM ${full}${whereSql}${sortSql} OFFSET ${offset} ROWS FETCH NEXT ${opts.pageSize} ROWS ONLY`)
     const res = makeResult(r.recordset, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
-    return { ...res, total }
+    return { ...res, total, totalEstimated }
   }
 
   async insert(database: string, table: string, row: Record<string, any>) {

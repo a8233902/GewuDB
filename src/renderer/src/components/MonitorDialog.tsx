@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { Icon, dbGlyph } from './Icon'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { DbUser, ServerStatusItem } from '@shared/types'
 import { copyToClipboard } from '../utils/clipboard'
 
@@ -11,7 +13,7 @@ export function MonitorDialog({ initialConn, initialTab, onClose }: {
   initialTab?: 'status' | 'users'
   onClose: () => void
 }) {
-  const { connections, toast } = useStore()
+  const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
   const { t, m } = useI18n()
   const [tab, setTab] = useState<'status' | 'users'>(initialTab || 'status')
   const [connId, setConnId] = useState(initialConn || connections[0]?.id || '')
@@ -20,6 +22,8 @@ export function MonitorDialog({ initialConn, initialTab, onClose }: {
   const [loading, setLoading] = useState(false)
   const [filter, setFilter] = useState('')
   const [grantPreview, setGrantPreview] = useState<{ user: DbUser; sql: string } | null>(null)
+  useEscClose(onClose)
+  useEscClose(() => setGrantPreview(null), !!grantPreview)
 
   const conn = connections.find(c => c.id === connId)
 
@@ -71,7 +75,7 @@ export function MonitorDialog({ initialConn, initialTab, onClose }: {
           {tab === 'status' ? t('服务器监控') : t('用户与角色')}
           <div className="spacer" />
           <button className="btn ghost" onClick={() => void load()} disabled={loading}>{loading ? <span className="spinner" /> : <Icon name="refresh" size={13} />} {t('刷新')}</button>
-          <button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           <div className="row" style={{ alignItems: 'flex-end' }}>

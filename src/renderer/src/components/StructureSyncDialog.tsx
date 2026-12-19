@@ -1,7 +1,9 @@
 ﻿import React, { useEffect, useState } from 'react'
 import { Icon, dbGlyph, dbLabel } from './Icon'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { JobProgress, StructureDiffResult, StructureSyncItem, StructureSyncOptions, TableDiff } from '@shared/types'
 
 const STATUS_META: Record<TableDiff['status'], { zh: string; en: string; cls: string }> = {
@@ -15,8 +17,9 @@ const STATUS_META: Record<TableDiff['status'], { zh: string; en: string; cls: st
 export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
   initialConn?: string; initialDb?: string; onClose: () => void
 }) {
-  const { connections, toast } = useStore()
+  const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
   const { t, m, lang } = useI18n()
+  useEscClose(onClose)
   const [step, setStep] = useState(0)
 
   const [sourceConn, setSourceConn] = useState(initialConn || '')
@@ -101,7 +104,7 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
           {t('结构同步')}
           <span style={{ fontSize: 11, color: 'var(--fg-3)', marginLeft: 8 }}>{t('比较并同步数据库结构（表 / 列 / 索引 / 主键）')}</span>
           <div className="spacer" />
-          <button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           <div className="wizard-steps">

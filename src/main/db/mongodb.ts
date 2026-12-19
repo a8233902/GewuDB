@@ -278,7 +278,8 @@ export class MongoAdapter extends BaseAdapter {
       if (built) filter = built
     }
     // 裸表浏览用 estimatedDocumentCount()（读集合元数据，毫秒级）；筛选时才 countDocuments
-    const total = isPlainBrowse(opts) ? await col.estimatedDocumentCount() : await col.countDocuments(filter)
+    const plain = isPlainBrowse(opts)
+    const total = plain ? await col.estimatedDocumentCount() : await col.countDocuments(filter)
     let cursor = col.find(filter).skip(Math.max(0, (opts.page - 1) * opts.pageSize)).limit(opts.pageSize)
     const keys = sortKeys(opts)
     if (keys.length) {
@@ -287,7 +288,7 @@ export class MongoAdapter extends BaseAdapter {
     }
     const docs = await cursor.toArray()
     const res = makeResult(docs, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
-    return { ...res, total }
+    return { ...res, total, totalEstimated: plain }
   }
 
   async insert(database: string, table: string, row: Record<string, any>) {

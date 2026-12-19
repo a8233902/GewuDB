@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import type { BackupOptions, DbObject, JobProgress } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 
@@ -60,7 +62,7 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
   connId: string; db: string; onClose: () => void; onDone: () => void
 }) {
   const { t } = useI18n()
-  const { connections, toast } = useStore()
+  const { connections, toast, settings } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast, settings: s.settings })))
   const conn = connections.find(c => c.id === connId)
   const [tab, setTab] = useState<Tab>('general')
   const [comment, setComment] = useState('')
@@ -72,9 +74,22 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
   const [jobId, setJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState<JobProgress | null>(null)
   const [running, setRunning] = useState(false)
+  useEscClose(onClose, !running, true)
   const [paused, setPaused] = useState(false)
   const [stopped, setStopped] = useState(false)
   const [targetName, setTargetName] = useState('')
+  /** 物理备份（原生工具 mysqldump/pg_dump/mongodump/BACKUP）：默认跟随设置 backupPhysical */
+  const [physical, setPhysical] = useState(!!settings.backupPhysical)
+  const [tools, setTools] = useState<{ mysqldump: boolean; mongodump: boolean; sqlcmd: boolean; pgdump: boolean; paths: Record<string, string> } | null>(null)
+  const [serverPath, setServerPath] = useState('')
+  // 打开高级页/勾选物理备份时探测本机原生工具（backup.tools），缺失提前提示而不是跑一半失败
+  useEffect(() => {
+    if ((tab === 'advanced' || physical) && !tools) void window.api.backup.tools().then(setTools).catch(() => {})
+  }, [tab, physical, tools])
+  const toolFor = () => conn?.type === 'mysql' || conn?.type === 'mariadb' ? ['mysqldump', tools?.mysqldump] as const
+    : conn?.type === 'postgres' ? ['pg_dump', tools?.pgdump] as const
+    : conn?.type === 'mongodb' ? ['mongodump', tools?.mongodump] as const
+    : conn?.type === 'mssql' ? ['sqlcmd', tools?.sqlcmd] as const : null
   const [now, setNow] = useState(Date.now())
   const logRef = useRef<HTMLPreElement>(null)
   const profileKey = `gewudb.backupProfile.${connId}.${db}`
@@ -236,6 +251,26 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
   }
 
   const startBackup = async () => {
+    if (physical) {
+      setTab('log')
+      setRunning(true)
+      setStopped(false)
+      setPaused(false)
+      doneRef.current = false
+      setProgress({ jobId: '', kind: 'backup', phase: t('物理备份（原生工具）'), current: 0, total: 1, message: '', logs: [`[BAK] Physical backup ${db} start`], rows: 0, startedAt: Date.now() })
+      setNow(Date.now())
+      try {
+        const r = await window.api.backup.physical({ connId, db, serverPath: conn?.type === 'mssql' ? serverPath.trim() || undefined : undefined })
+        setRunning(false)
+        setProgress(p => p ? { ...p, done: true, current: r.ok ? 1 : 0, error: r.ok ? undefined : r.message, message: r.message, logs: [...(p.logs || []), `[BAK] ${r.message}`, ...(r.filePath ? [`[BAK] ${r.filePath}`] : [])] } : p)
+        if (r.ok) { toast(t('物理备份完成'), 'ok'); onDone() } else toast(t('物理备份失败'), 'err')
+      } catch (e: any) {
+        setRunning(false)
+        setProgress(p => p ? { ...p, done: true, error: String(e?.message || e) } : p)
+        toast(t('物理备份失败'), 'err')
+      }
+      return
+    }
     setTab('log')
     setRunning(true)
     setStopped(false)
@@ -381,6 +416,17 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
             <input className="nbd-input" style={{ marginLeft: 22 }} value={fileName} disabled={!useFileName}
               onChange={e => setFileName(e.target.value)} placeholder={t('例如 20261116092958.nb3')} />
             <div className="nbd-hint" style={{ marginLeft: 22 }}>{t('不写扩展名时自动补 .nb3；只有写 .sql 才会导出成纯 SQL 脚本。')}</div>
+            <label className="nbd-check"><input type="checkbox" checked={physical} onChange={e => setPhysical(e.target.checked)} /> {t('物理备份（原生工具）')}</label>
+            {physical && <>
+              <div className="nbd-hint" style={{ marginLeft: 22 }}>
+                {toolFor()
+                  ? (tools ? (toolFor()![1] ? t('已检测到 {tool}', { tool: toolFor()![0] }) : t('未检测到 {tool}，请安装并加入 PATH，或改回逻辑备份', { tool: toolFor()![0] })) : t('正在检测本机工具…'))
+                  : t('该数据库类型不支持物理备份，请改回逻辑备份')}
+              </div>
+              <div className="nbd-hint" style={{ marginLeft: 22 }}>{t('物理备份文件不能在本工具内直接还原，可用原生工具恢复；逻辑备份（默认）仍可在「还原备份」中使用。')}</div>
+              {conn?.type === 'mssql' && <input className="nbd-input" style={{ marginLeft: 22 }} value={serverPath}
+                onChange={e => setServerPath(e.target.value)} placeholder={t('服务端可写路径，例如 D:\\backup\\demo.bak')} />}
+            </>}
           </>}
 
           {tab === 'log' && <>
@@ -398,8 +444,8 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
           <SaveSplit disabled={running} onSave={saveProfile} onClear={clearProfile} savedLabel={t('保存为默认配置')} />
           <div style={{ flex: 1 }} />
           {running ? <>
-            <button className="nbd-btn wide" onClick={() => void doPause()}>{paused ? t('继续') : t('暂停')}</button>
-            <button className="nbd-btn wide" onClick={() => void doStop()} disabled={stopped}>{t('停止')}</button>
+            <button className="nbd-btn wide" disabled={!jobId} title={!jobId ? t('物理备份不支持暂停/停止，请等待完成') : undefined} onClick={() => void doPause()}>{paused ? t('继续') : t('暂停')}</button>
+            <button className="nbd-btn wide" onClick={() => void doStop()} disabled={stopped || !jobId}>{t('停止')}</button>
           </> : <>
             <button className="nbd-btn wide primary" onClick={() => void startBackup()}>{t('备份')}</button>
             <button className="nbd-btn wide" onClick={onClose}>{t('关闭')}</button>

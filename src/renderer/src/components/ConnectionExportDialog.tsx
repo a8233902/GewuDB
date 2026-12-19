@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import { Icon, DbTypeIcon, dbLabel } from './Icon'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { ConnectionConfig } from '@shared/types'
 
 /**
@@ -13,6 +14,7 @@ export function ConnectionExportDialog({ connections, onClose, onConfirm }: {
   onConfirm: (ids: string[]) => void
 }) {
   const { t } = useI18n()
+  useEscClose(onClose)
   const [q, setQ] = useState('')
   const [picked, setPicked] = useState<string[]>(() => connections.map(c => c.id))
 
@@ -34,9 +36,9 @@ export function ConnectionExportDialog({ connections, onClose, onConfirm }: {
   return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal picker-modal">
       <div className="modal-head">
-        <Icon name="upload" size={16} color="var(--accent)" /> {t('导出连接')}
+        <Icon name="upload" size={16} color="var(--accent)" /> {t('导出连接配置')}
         <div className="spacer" />
-        <button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+        <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
       </div>
       <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
         <div className="picker-search">

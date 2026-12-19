@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 
 /**
  * 编辑数据库：读取当前字符集 / 排序规则，
@@ -13,6 +14,7 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
   onSaved: (message: string) => void
 }) {
   const { t, m } = useI18n()
+  useEscClose(onClose)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [charset, setCharset] = useState('')
@@ -39,9 +41,7 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
       setLoading(false)
       setErr(m(e?.message || String(e)))
     })
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
-    window.addEventListener('keydown', onKey, true)
-    return () => { alive = false; window.removeEventListener('keydown', onKey, true) }
+    return () => { alive = false }
   }, [connId, db])
 
   const save = async () => {
@@ -61,7 +61,7 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
     <div className="overlay">
       <div className="modal input-modal">
         <div className="modal-head"><Icon name="database" size={17} color="var(--accent)" /> {t('数据库属性')} · {db}
-          <div className="spacer" /><button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           {loading ? <div style={{ fontSize: 12, color: 'var(--fg-3)' }}>{t('正在读取…')}</div>

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Icon, DbTypeIcon } from './Icon'
 import { useI18n } from '../i18n'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import type { ConnectionConfig, HistoryEntry } from '@shared/types'
 
 /**
@@ -44,7 +45,7 @@ export function WelcomeScreen({
   onOpenSql: (h: HistoryEntry) => void
 }) {
   const { t } = useI18n()
-  const { connections, connectedIds } = useStore()
+  const { connections, connectedIds } = useStore(useShallow(s => ({ connections: s.connections, connectedIds: s.connectedIds })))
   const [history, setHistory] = useState<HistoryEntry[] | null>(null)
 
   useEffect(() => {

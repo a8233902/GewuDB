@@ -83,6 +83,31 @@ function tokenize(src: string): Tok[] {
       i++
       continue
     }
+    // MyBatis 占位 #{...} / ${...} 必须整段保留：拆成 # { name } 贴回 Mapper 就失效了。
+    // 当作字符串 token，关键字大写/子句切分都不会碰它，渲染时只补外侧空格。
+    if ((ch === '#' || ch === '$') && src[i + 1] === '{') {
+      const end = src.indexOf('}', i + 2)
+      const j = end < 0 ? n : end + 1
+      push('str', src.slice(i, j))
+      i = j
+      continue
+    }
+    // MyBatis 动态标签 <where>/<if test="...">/</foreach> 同样整段保留（含属性里的引号与 >），
+    // 否则 <where> 会被大写成 <WHERE>、还会被误认成 WHERE 子句头切段。
+    // 要求 < 后紧跟标签名（或 /标签名），a < b 这类比较不受影响。
+    if (ch === '<') {
+      const rest = src.slice(i)
+      const xmlComment = /^<!--[\s\S]*?-->/.exec(rest)
+      const cdata = /^<!\[CDATA\[[\s\S]*?\]\]>/.exec(rest)
+      // 只认 MyBatis 已知标签名，避免 a<b and b>0 这类比较被误吞成标签
+      const tag = /^<\/?(?:where|if|foreach|trim|set|choose|when|otherwise|bind|include|sql|select|insert|update|delete|mapper|resultMap|result|id|association|collection|discriminator|case|constructor|idArg|arg|cache|cache-ref|parameterMap|parameter)(?=[\s/>])(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*?)?\/?>/i.exec(rest)
+      const m = xmlComment || cdata || tag
+      if (m) {
+        push(xmlComment ? 'comment' : 'str', m[0])
+        i += m[0].length
+        continue
+      }
+    }
     if (ch === '-' && src[i + 1] === '-') {
       let j = i
       while (j < n && src[j] !== '\n') j++

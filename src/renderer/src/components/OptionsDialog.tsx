@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react'
 import { Icon } from './Icon'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import { applyAppearance, NAVICAT_EDITOR_COLORS, NAVICAT_EDITOR_FONT, NAVICAT_EDITOR_FONT_SIZE } from '../appearance'
-import { SHORTCUT_DEFS, SHORTCUT_GROUPS, DEFAULT_SHORTCUTS, resolveShortcuts, comboFromEvent, comboLabel, findConflicts, matchCombo } from '../shortcuts'
+import { SHORTCUT_DEFS, SHORTCUT_GROUPS, DEFAULT_SHORTCUTS, resolveShortcuts, comboFromEvent, comboLabel, findConflicts } from '../shortcuts'
 import { confirmAction } from './ConfirmDialog'
 import { isDirty } from '../utils/dirty'
 import type { AppSettings, StorageInfo, StorageKind } from '@shared/types'
@@ -147,7 +149,7 @@ function ShortcutSettings({ value, onChange }: { value?: Record<string, string>;
 
 /** 工具 → 选项：语言、主题及全部偏好设置 */
 export function OptionsDialog({ onClose }: { onClose: () => void }) {
-  const { settings, setSettings, toast } = useStore()
+  const { settings, setSettings, toast } = useStore(useShallow(s => ({ settings: s.settings, setSettings: s.setSettings, toast: s.toast })))
   const { t } = useI18n()
   const [section, setSection] = useState<Section>('general')
   // 菜单「关于 GewuDB」把设置面板切到关于页（避免与旧独立弹窗两套并存）
@@ -251,20 +253,8 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
     } finally { setApplying(false) }
   }
 
-  /** 关闭对话框的快捷键：走统一的快捷键表（默认 Esc，可在「快捷键」页改绑） */
-  const closeCombo = resolveShortcuts(settings.shortcuts).closeDialog
-  useEffect(() => {
-    // 捕获阶段监听：焦点在 select / 数字输入框里时，键事件也可能被子控件吞掉
-    const onKey = (e: KeyboardEvent) => {
-      // 快捷键录入态：Esc 归「取消录制」，不能顺手把面板关掉
-      if (document.querySelector('.sc-chip.rec')) return
-      if (!matchCombo(e, closeCombo)) return
-      e.preventDefault()
-      onClose()
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [onClose, closeCombo])
+  // 关闭键走统一 hook（快捷键表 closeDialog，默认 Esc；录入态自动让行）
+  useEscClose(onClose)
 
   const update = (patch: Partial<AppSettings>) => {
     // 取 store 里的最新值：连续快速点击时不会用旧闭包互相覆盖
@@ -609,7 +599,9 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
             <div className="field"><label>{t('导出向导默认格式')}</label>
               <select className="select" value={settings.exportFormat || 'xlsx'} onChange={e => update({ exportFormat: e.target.value as any })}>
                 <option value="xlsx">Excel (.xlsx)</option><option value="csv">CSV (.csv)</option>
-                <option value="json">JSON (.json)</option><option value="sql">{t('SQL 插入语句')}</option>
+                <option value="json">JSON (.json)</option><option value="xml">XML (.xml)</option>
+                <option value="tsv">TSV (.tsv)</option><option value="sql">{t('SQL 插入语句')}</option>
+                <option value="markdown">Markdown (.md)</option>
               </select>
             </div>
             <div className="field"><label>{t('数据页大小')}</label>

@@ -109,7 +109,7 @@ const api: IpcApi = {
   },
   generator: {
     recommend: (id, db, table) => invoke('generator:recommend', id, db, table),
-    preview: (id, db, table, configs, rows) => invoke('generator:preview', id, db, table, configs, rows),
+    preview: (id, db, table, configs, rows, truncate) => invoke('generator:preview', id, db, table, configs, rows, truncate),
     profiles: () => invoke('generator:profiles'),
     saveProfile: p => invoke('generator:saveProfile', p),
     deleteProfile: id => invoke('generator:deleteProfile', id)
@@ -143,8 +143,8 @@ const api: IpcApi = {
     /** 跨库/跨连接粘贴备份：把源库备份复制到目标库，返回目标文件名 */
     paste: (srcConnId, srcDb, name, dstConnId, dstDb) => invoke('backup:paste', srcConnId, srcDb, name, dstConnId, dstDb),
     extractAny: () => invoke('backup:extractAny'),
-    reveal: (connId, db) => invoke('backup:reveal', connId, db),
-    saveExtracted: (connId, db, name) => invoke('backup:saveExtracted', connId, db, name),
+    reveal: (connId, db, name) => invoke('backup:reveal', connId, db, name),
+    saveExtracted: (connId, db, name, format) => invoke('backup:saveExtracted', connId, db, name, format),
     tools: () => invoke('backup:tools'),
     physical: opts => invoke('backup:physical', opts)
   },
@@ -185,8 +185,6 @@ const api: IpcApi = {
     applyDataRoot: (dir, copy) => invoke('app:applyDataRoot', dir, copy),
     openStorageDir: kind => invoke('app:openStorageDir', kind),
     relaunch: () => invoke('app:relaunch'),
-    find: (text, next) => invoke('app:find', text, next),
-    endFind: () => invoke('app:endFind'),
     quit: () => invoke('app:quit'),
     quitNow: () => invoke('app:quitNow'),
     cancelQuit: () => invoke('app:cancelQuit'),

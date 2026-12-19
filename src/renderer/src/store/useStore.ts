@@ -72,9 +72,15 @@ type State = {
   alwaysOnTop: boolean
   treeRefreshToken: number
   connectionDialog: { open: boolean; cfg?: ConnectionConfig } | null
-  /** 状态栏信息（由查询/数据视图上报） */
+  /** 状态栏信息（非标签页的全局落点；查询/表数据标签走 statusByTab 隔离） */
   statusInfo: StatusInfo
-  setStatusInfo: (p: Partial<StatusInfo>) => void
+  /**
+   * 按标签隔离的状态栏（组D 10）：每个查询/表标签只写自己那份，
+   * 底部状态栏只读当前激活标签的那份。慢标签在后台跑完不会再覆盖
+   * 当前标签的运行时间/SQL/行数，切回慢标签时看到的也是它自己的结果。
+   */
+  statusByTab: Record<string, StatusInfo>
+  setStatusInfo: (p: Partial<StatusInfo> & { tabId?: string }) => void
   /** 格式命令通道（大写/小写/注释…） */
   formatCmd: { cmd: string; token: number; tabId: string } | null
   requestFormat: (cmd: string, tabId?: string) => void
@@ -88,8 +94,14 @@ type State = {
   pendingInsert: { tabId: string; text: string; token: number } | null
   requestInsert: (text: string, tabId?: string) => void
   clearPendingInsert: () => void
-  /** toast 的文本落点：只显示在底部状态栏，不做右下角浮层 */
+  /** toast 的文本落点：状态栏一行（历史入口）+ 右下角独立浮层堆叠 */
   notice: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } | null
+  /** 右下角 toast 浮层队列（最多 3 条；错误停留 12s，成功 3s，可手动关闭/复制） */
+  toasts: Array<{ text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number }>
+  dismissToast: (id: number) => void
+  /** 消息历史浮层开关（状态栏隐藏时由 toast 区的历史按钮打开，仍可回看） */
+  msgHistoryOpen: boolean
+  setMsgHistoryOpen: (open: boolean) => void
   /** 消息历史：状态栏提示 4 秒消失，这里保留最近 50 条供回看（含取消/失败等提示） */
   noticeHistory: Array<{ text: string; kind: 'ok' | 'err' | 'info'; at: number }>
   /** 复制成功浮层：与状态栏 notice 并存，自动淡出 */
@@ -158,6 +170,7 @@ export const useStore = create<State>((set) => ({
     editorFontFamily: '"Consolas"', editorFontSize: 13
   },
   statusInfo: {},
+  statusByTab: {},
   pendingInsert: null,
   formatCmd: null,
   favorites: [],
@@ -171,6 +184,10 @@ export const useStore = create<State>((set) => ({
   treeRefreshToken: 0,
   connectionDialog: null,
   notice: null,
+  toasts: [],
+  dismissToast: id => set(s => ({ toasts: s.toasts.filter(x => x.id !== id) })),
+  msgHistoryOpen: false,
+  setMsgHistoryOpen: open => set({ msgHistoryOpen: open }),
   noticeHistory: [],
   copyToast: null,
   flashCopyToast: (text) => {
@@ -218,7 +235,9 @@ export const useStore = create<State>((set) => ({
     // 清理该标签关联的临时通道状态
     const pendingInsert = s.pendingInsert?.tabId === id ? null : s.pendingInsert
     const formatCmd = s.formatCmd?.tabId === id ? null : s.formatCmd
-    return { tabs, activeTab: s.activeTab === id ? fallback : s.activeTab, pendingInsert, formatCmd }
+    const statusByTab = { ...s.statusByTab }
+    delete statusByTab[id]
+    return { tabs, activeTab: s.activeTab === id ? fallback : s.activeTab, pendingInsert, formatCmd, statusByTab }
   }),
   // 断开连接时一并关掉该连接下的所有标签页（查询 / 表 / 备份 / 对象列表）。
   // 只保留其它连接的标签；当前激活的标签被关掉时，优先切到原位置右侧的标签，没有再往左找。
@@ -236,7 +255,8 @@ export const useStore = create<State>((set) => ({
     const pendingInsert = s.pendingInsert && removed.has(s.pendingInsert.tabId) ? null : s.pendingInsert
     const formatCmd = s.formatCmd && removed.has(s.formatCmd.tabId) ? null : s.formatCmd
     const objectSel = s.objectSel?.connId === connId ? null : s.objectSel
-    return { tabs, activeTab, pendingInsert, formatCmd, objectSel }
+    const statusByTab = Object.fromEntries(Object.entries(s.statusByTab).filter(([k]) => !removed.has(k)))
+    return { tabs, activeTab, pendingInsert, formatCmd, objectSel, statusByTab }
   }),
   // 切换/新建标签时关闭查找条：它是查询/表数据窗口的全局横幅，
   // 留在备份、表列表等窗口会像混进了一条查询工具栏
@@ -246,13 +266,19 @@ export const useStore = create<State>((set) => ({
   })),
   setTreeSel: treeSel => set({ treeSel }),
   setObjectSel: objectSel => set({ objectSel }),
-  updateTab: (id, patch) => set(s => ({ tabs: s.tabs.map(t => t.id === id ? { ...t, ...patch } : t) })),
+  // 同值 patch 直接返回原 state：编辑器防抖同步/重复上报时不触发整树重渲染（Top12 #4）
+  updateTab: (id, patch) => set(s => {
+    const cur = s.tabs.find(t => t.id === id)
+    if (!cur) return s
+    if (Object.entries(patch).every(([k, v]) => (cur as any)[k] === v)) return s
+    return { tabs: s.tabs.map(t => t.id === id ? { ...t, ...patch } : t) }
+  }),
   setTabs: (tabs, activeTab) => set(() => {
     // 会话恢复时可能带入重复 id 的标签（历史会话），按 id 去重后再挂载，避免多个同 id pane 同时 active
     const seen = new Set<string>()
     const uniq = tabs.filter(t => (seen.has(t.id) ? false : (seen.add(t.id), true)))
     const active = activeTab && uniq.some(t => t.id === activeTab) ? activeTab : (uniq[uniq.length - 1]?.id || null)
-    return { tabs: uniq, activeTab: active }
+    return { tabs: uniq, activeTab: active, statusByTab: {} }
   }),
   setSettings: settings => set({ settings }),
   // 右侧「对象信息」常驻，只切换展示的目标对象
@@ -271,8 +297,13 @@ export const useStore = create<State>((set) => ({
   refreshTree: () => set(s => ({ treeRefreshToken: s.treeRefreshToken + 1 })),
   setConnectionDialog: connectionDialog => set({ connectionDialog }),
   // 关闭全部：清空所有页签（含「表列表」），回到启动首页
-  closeAllTabs: () => set(() => ({ tabs: [], activeTab: null })),
-  setStatusInfo: p => set(s => ({ statusInfo: { ...s.statusInfo, ...p } })),
+  closeAllTabs: () => set(() => ({ tabs: [], activeTab: null, statusByTab: {}, statusInfo: {} })),
+  setStatusInfo: p => set(s => {
+    const { tabId, ...rest } = p
+    return tabId
+      ? { statusByTab: { ...s.statusByTab, [tabId]: { ...s.statusByTab[tabId], ...rest } } }
+      : { statusInfo: { ...s.statusInfo, ...rest } }
+  }),
   requestInsert: (text, tabId) => set(s => {
     const id = tabId || (s.activeTab && s.tabs.find(t => t.id === s.activeTab && t.kind === 'query') ? s.activeTab : s.tabs.filter(t => t.kind === 'query').slice(-1)[0]?.id)
     return id ? { pendingInsert: { tabId: id, text, token: Date.now() + Math.random() } } : {}
@@ -294,7 +325,9 @@ export const useStore = create<State>((set) => ({
     return { favorites: list }
   }),
   clearFavorites: () => set(() => { try { localStorage.setItem('gewudb.favorites', '[]') } catch { /* ignore */ } return { favorites: [] } }),
-  // 右下角浮层提醒已移除：toast 只写底部状态栏的一行提示，4 秒后自动清掉
+  // toast 三处落点：右下角浮层（主反馈，独立于状态栏开关）+ 状态栏一行 + 消息历史（可回看）。
+  // 错误停留 12s 并可手动关闭/复制原文，成功 3s、提示 4s；浮层最多堆 3 条，
+  // 溢出时先挤掉最旧的非错误条，错误不被成功提示顶掉。
   toast: (text, kind = 'info') => {
     const id = Date.now() + Math.random()
     // 统一解码主进程 DBI18N 双语标记：调用方有的已用 m() 解过（幂等），
@@ -302,12 +335,22 @@ export const useStore = create<State>((set) => ({
     let entry: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } = { text, kind, id, at: Date.now() }
     set(s => {
       entry = { ...entry, text: tr(normLang(s.settings.language), text) }
+      let toasts = [...s.toasts, entry]
+      while (toasts.length > 3) {
+        const drop = toasts.findIndex(x => x.kind !== 'err')
+        toasts = toasts.filter((_, i) => i !== (drop >= 0 ? drop : 0))
+      }
       return {
         notice: entry,
+        toasts,
         noticeHistory: [...s.noticeHistory, { text: entry.text, kind, at: entry.at }].slice(-50)
       }
     })
-    setTimeout(() => set(s => (s.notice?.id === id ? { notice: null } : {})), 4000)
+    const life = kind === 'err' ? 12000 : kind === 'ok' ? 3000 : 4000
+    setTimeout(() => set(s => ({
+      notice: s.notice?.id === id ? null : s.notice,
+      toasts: s.toasts.filter(x => x.id !== id)
+    })), life)
   },
   clearNoticeHistory: () => set({ noticeHistory: [] }),
 }))

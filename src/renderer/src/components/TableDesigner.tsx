@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
 import { ContextMenu } from './ContextMenu'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { ColumnDef, TableMeta, TableDesignPlan, CheckConstraint, PartitionInfo } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 
@@ -55,8 +57,9 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
   onClose: () => void
   onSaved: () => void
 }) {
-  const { connections, toast } = useStore()
+  const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
   const { t, m } = useI18n()
+  useEscClose(onClose)
   const conn = connections.find(c => c.id === connId)
   const isMongo = conn?.type === 'mongodb'
   const types = TYPES[conn?.type || 'mysql'] || TYPES.mysql
@@ -160,7 +163,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
   /** 默认值预设的菜单项（在渲染外构造，避免 JSX 属性里嵌太深的对象字面量） */
   const presetItems = (i: number) => defaultPresets(rows[i]?.type || '').map(p => ({
     id: `preset-${p.value}`,
-    label: p.label,
+    label: t(p.label),
     onClick: () => { patch(i, { defaultValue: p.value }); setDefMenu(null) }
   }))
   const addRow = () => setRows(list => [...list, { name: `column_${list.length + 1}`, type: types.includes('VARCHAR(255)') ? 'VARCHAR(255)' : types[0], nullable: true, primaryKey: false, autoIncrement: false, comment: '', _new: true }])
@@ -283,7 +286,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
           {table ? t('设计表：{name}', { name: table }) : t('新建表')}
           <span style={{ color: 'var(--fg-3)', fontSize: 11, marginLeft: 8 }}>{database}</span>
           <div className="spacer" />
-          <button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           <div className="row" style={{ marginBottom: 12 }}>

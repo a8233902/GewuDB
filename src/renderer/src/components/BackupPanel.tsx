@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import type { BackupFile } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 import { getBackupClipboard, setBackupClipboard, onBackupClipboardChange } from '../backupClipboard'
+import { TextViewDialog } from './TextViewDialog'
 
 /**
  * 备份工作区：点击左侧树「备份」分类或双击备份条目打开。
@@ -24,7 +26,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
   onRestoreDialog?: () => void
 }) {
   const { t } = useI18n()
-  const { toast, connections } = useStore()
+  const { toast, connections } = useStore(useShallow(s => ({ toast: s.toast, connections: s.connections })))
   const conn = connections.find(c => c.id === connId)
   const [items, setItems] = useState<BackupFile[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -33,6 +35,7 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
   const [filter, setFilter] = useState('')
   const [renaming, setRenaming] = useState<{ name: string; value: string } | null>(null)
   const [ctx, setCtx] = useState<{ x: number; y: number; target: 'row' | 'blank' } | null>(null)
+  const [textDlg, setTextDlg] = useState<{ title: string; text: string } | null>(null)
   /** 备份剪贴板内容（跨库复制的来源），与左侧对象树共享同一份 */
   const [clip, setClip] = useState(getBackupClipboard())
   const panelRef = useRef<HTMLDivElement>(null)
@@ -169,6 +172,29 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
     } catch (e: any) { toast(t('重命名失败：{msg}', { msg: String(e?.message || e) }), 'err') }
   }
 
+  /** 同库创建副本（backup.duplicate），新文件自动选中并通知侧栏树同步 */
+  const doDuplicate = async () => {
+    if (!sel) return
+    setBusy(true)
+    try {
+      const name = await window.api.backup.duplicate(connId, db, sel.name)
+      await load(name)
+      window.dispatchEvent(new CustomEvent('gewudb:backup-changed', { detail: { connId, db, select: name } }))
+      toast(t('已创建副本'), 'ok')
+    } catch (e: any) { toast(String(e?.message || e), 'err') } finally { setBusy(false) }
+  }
+
+  /** 查看备份正文（backup.read，nb3 解包后的 SQL），大文件只显示前 512 KB */
+  const doView = async () => {
+    if (!sel) return
+    setBusy(true)
+    try {
+      const text = await window.api.backup.read(connId, db, sel.name)
+      const LIMIT = 512 * 1024
+      setTextDlg({ title: baseName(sel.name), text: text.length > LIMIT ? text.slice(0, LIMIT) + '\n\n' + t('（内容过大，仅显示前 512 KB；完整内容请用「提取 SQL」导出）') : text })
+    } catch (e: any) { toast(String(e?.message || e), 'err') } finally { setBusy(false) }
+  }
+
   const doRestore = () => { if (sel) onRestore(sel.path) }
   const reveal = () => void window.api.backup.reveal(connId, db, sel?.name)
 
@@ -179,6 +205,8 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
     { id: 'del', label: t('删除备份'), icon: 'trash', onClick: () => void doDelete() },
     { kind: 'sep' },
     { id: 'extract', label: t('提取 SQL'), icon: 'code', onClick: () => void doExtract() },
+    { id: 'view', label: t('查看备份内容'), icon: 'book', onClick: () => void doView() },
+    { id: 'duplicate', label: t('创建副本'), icon: 'copy', onClick: () => void doDuplicate() },
     { kind: 'sep' },
     {
       id: 'group', label: t('管理组'), icon: 'folder', children: [
@@ -311,5 +339,6 @@ export function BackupPanel({ connId, db, refreshToken = 0, initialFile, fileTok
     </div>
 
     {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={ctx.target === 'row' ? rowMenu() : blankMenu()} onClose={() => setCtx(null)} />}
+    {textDlg && <TextViewDialog title={textDlg.title} text={textDlg.text} onClose={() => setTextDlg(null)} />}
   </div>
 }

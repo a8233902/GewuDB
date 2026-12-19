@@ -18,9 +18,13 @@ import { insertPairHighlight } from '../insertPair'
 import type { QueryResult } from '@shared/types'
 import { adoptResult } from '../resultWire'
 import { DataGrid, type ExportFmt } from './DataGrid'
+import { ExportFormatButton, lastExportFormat, rememberExportFormat } from './ExportFormatMenu'
 import { StatementGrid } from './StatementGrid'
 import { copyToClipboard } from '../utils/clipboard'
 import { setFocusArea } from '../utils/uiFocus'
+import { resolveShortcuts, matchCombo, comboToCodeMirror } from '../shortcuts'
+import { confirmOk } from './ConfirmDialog'
+import { findDangerousStatements, type DangerKind } from '@shared/dangerousSql'
 
 /** 全库表名索引的一条记录：补全的「表名候选 / 表→库定位」都基于它 */
 type TableIdxEntry = { database: string; name: string; kind: string; comment?: string }
@@ -537,7 +541,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     setResult(null); setResultSets([]); setActiveRs(0)
     setError(null); setMessage(''); setEditCtx(null); setEditWhy(''); setPendingSql('')
     setPage(1); setPendingCount(0); setEditDirty(false); setElapsed(0); setLiveRows(0)
-    useStore.getState().setStatusInfo({ sql: '', message: '', durationMs: undefined, rowCount: undefined })
+    useStore.getState().setStatusInfo({ tabId, sql: '', message: '', durationMs: undefined, rowCount: undefined })
   }, [connId])
 
   // 连接切换后重新读取该连接的数据库列表（先取侧栏缓存，保证下拉秒开）
@@ -562,6 +566,15 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       }
       // 查询窗口默认不选库：SQL 里直接写 "库名".表 或 库名.表 即可。
       // 这里只登记库列表供补全使用，绝不替用户自动选库。
+      // 例外（问题 15b）：已选库与服务器真实库名仅大小写不同（SQL Server 默认库
+      // 手填 firsthealth vs 实际 FirstHealth1）时规范化为真实写法，否则下拉里
+      // 会同时出现两个同名库、补全/对象树也对不上。仅限 mssql（其库名不分大小写；
+      // MySQL/PG 库名大小写敏感，不能这样合并）。
+      const cur = useStore.getState().tabs.find(x => x.id === tabId)?.database || ''
+      if (cur && useStore.getState().connections.find(c => c.id === connId)?.type === 'mssql') {
+        const actual = (list as string[]).find(d => d.toLowerCase() === cur.toLowerCase())
+        if (actual && actual !== cur) updateTab(tabId, { database: actual })
+      }
     }).catch((e: any) => {
       // 连接没建起来（密码解不开 / 网络不通）时库列表必然为空：把原因留在下拉里，别让用户对着空白框猜
       if (cancelled) return
@@ -600,7 +613,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     setError(null); setMessage(''); setEditCtx(null); setEditWhy(''); setPendingSql('')
     setElapsed(0); setLiveRows(0); setPage(1); setPendingCount(0); setEditDirty(false); lastSqlRef.current = ''
     // 状态栏也别再挂着上一个连接的结果
-    useStore.getState().setStatusInfo({ sql: '', message: '', durationMs: undefined, rowCount: undefined })
+    useStore.getState().setStatusInfo({ tabId, sql: '', message: '', durationMs: undefined, rowCount: undefined })
     useStore.getState().toast(t('已切换到 {n}', { n: target?.name || nextId }), 'ok')
   }
   const switchDb = (db: string) => {
@@ -639,7 +652,31 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     }
   }, [formatCmd])
 
-  useEffect(() => { updateTab(tabId, { sql: sqlText }) }, [sqlText, tabId, updateTab])
+  /**
+   * SQL 防抖同步（Top12 #4）：每键写全局 store 会让订阅 tabs 的 App/对象树
+   * 整树重渲染。本地 sqlText 即时更新（编辑器/执行/脏标记都用它），
+   * 停顿 300ms 后才同步 store；卸载、窗口失焦、以及主界面关闭/保存前
+   * 广播的 gewudb:flush-sql 都立即 flush，保证 tab.sql 不丢最后几键。
+   */
+  const sqlSyncTimer = useRef<number | null>(null)
+  const pendingSqlRef = useRef<string | null>(null)
+  useEffect(() => {
+    pendingSqlRef.current = sqlText
+    if (sqlSyncTimer.current) window.clearTimeout(sqlSyncTimer.current)
+    sqlSyncTimer.current = window.setTimeout(() => {
+      sqlSyncTimer.current = null
+      if (pendingSqlRef.current !== null) { updateTab(tabId, { sql: pendingSqlRef.current }); pendingSqlRef.current = null }
+    }, 300)
+  }, [sqlText, tabId, updateTab])
+  useEffect(() => {
+    const flush = () => {
+      if (sqlSyncTimer.current) { window.clearTimeout(sqlSyncTimer.current); sqlSyncTimer.current = null }
+      if (pendingSqlRef.current !== null) { updateTab(tabId, { sql: pendingSqlRef.current }); pendingSqlRef.current = null }
+    }
+    window.addEventListener('gewudb:flush-sql', flush)
+    window.addEventListener('blur', flush)
+    return () => { window.removeEventListener('gewudb:flush-sql', flush); window.removeEventListener('blur', flush); flush() }
+  }, [tabId, updateTab])
 
   // 「选项 → 编辑器」改了字号：清掉 Ctrl+滚轮留下的内联字号，让设置真正生效
   useEffect(() => {
@@ -1119,24 +1156,31 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // （对象名 | 「库.表  [类型]  -- 注释」），不再单开定宽注释列
       optionClass: (c: any) => `q-opt q-opt-${c.type || 'text'}`
     }),
-    // 必须抢在 CodeMirror 默认 Mod-Enter（插入换行）之前，否则 Ctrl+Enter 会先塞空行
-    Prec.highest(keymap.of([
-      // 必须排在 Mod-Enter 之前：忽略选区、强制跑整个面板（文档里的 Ctrl+Shift+Enter）
-      { key: 'Mod-Shift-Enter', run: () => { runRef.current('all'); return true } },
-      { key: 'Mod-Enter', run: () => { runRef.current('auto'); return true } },
-      // 「运行」也是 Ctrl+R（实测句柄：Ctrl+R 才会执行，F5 只刷新）
-      { key: 'Mod-r', run: () => { runRef.current('auto'); return true } },
-      // 编辑器快捷键：Ctrl+/ 注释、Ctrl+Shift+U/L 大小写
-      { key: 'Mod-/', run: toggleComment },
-      { key: 'Mod-Shift-u', run: caseSel(true) },
-      { key: 'Mod-Shift-l', run: caseSel(false) }
-    ])),
+    // 编辑器命令键位来自快捷键定义表（选项→快捷键可改绑/解绑，默认 Ctrl+Shift+Enter /
+    // Ctrl+Enter / Ctrl+R / Ctrl+/ / Ctrl+Shift+U / Ctrl+Shift+L）。
+    // 必须抢在 CodeMirror 默认 Mod-Enter（插入换行）之前，否则执行键会先塞空行；
+    // 解绑（空串）则不注册，恢复编辑器默认行为。顺序即优先级：执行全部排最前。
+    Prec.highest(keymap.of((() => {
+      const sc = resolveShortcuts(settings.shortcuts)
+      const bind = (id: string, run: (view: any) => boolean) => {
+        const key = comboToCodeMirror(sc[id] || '')
+        return key ? [{ key, run }] : []
+      }
+      return [
+        ...bind('runAll', () => { runRef.current('all'); return true }),
+        ...bind('runCurrent', () => { runRef.current('auto'); return true }),
+        ...bind('runQuery', () => { runRef.current('auto'); return true }),
+        ...bind('toggleComment', toggleComment),
+        ...bind('caseUpper', caseSel(true)),
+        ...bind('caseLower', caseSel(false))
+      ]
+    })())),
     ...(settings.editorWordWrap !== false ? [EditorView.lineWrapping] : []),
     editorFindQuery,
     editorFindActive,
     editorFindDeco,
     ...sqlEditorExtensions(effectiveTheme(settings) === 'dark', syntaxOff, onZoom)
-  ], [dialect, completion, tableHover, settings.autoComplete, settings.theme, settings.editorWordWrap, syntaxOff, onZoom])
+  ], [dialect, completion, tableHover, settings.autoComplete, settings.theme, settings.editorWordWrap, settings.shortcuts, syntaxOff, onZoom])
 
   /**
    * 取出要执行的部分：
@@ -1260,7 +1304,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         ? t(picked.scope === 'selection' ? '选区内没有可执行的语句' : '请输入要执行的 SQL')
         : t('没有可执行的语句（只有注释）')
       setError(null); setMessage(msg)
-      useStore.getState().setStatusInfo({ message: msg, durationMs: undefined, rowCount: undefined })
+      useStore.getState().setStatusInfo({ tabId, message: msg, durationMs: undefined, rowCount: undefined })
       useStore.getState().toast(msg, 'info')
       return
     }
@@ -1274,7 +1318,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 执行前校验属于查询错误：走结果区内联错误条，不能只靠 toast（查询页里会被状态栏覆盖）
       const msg = t('请先在左上角选择连接')
       setError(msg); setMessage(msg)
-      useStore.getState().setStatusInfo({ sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg, durationMs: undefined, rowCount: undefined })
+      useStore.getState().setStatusInfo({ tabId, sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg, durationMs: undefined, rowCount: undefined })
       return
     }
     // 没选默认库时，只有「确实引用了未限定表名」才拦下来给可操作提示。
@@ -1300,8 +1344,38 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (conn && ['mysql', 'mariadb', 'mssql', 'postgres'].includes(conn.type) && !database && !qualified && !noDbNeeded) {
       const msg = t('请先在左上角选择数据库，或写成 库名.表名 再执行')
       setError(msg); setMessage(msg); setFailedSql(text)
-      useStore.getState().setStatusInfo({ sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg, durationMs: undefined, rowCount: undefined })
+      useStore.getState().setStatusInfo({ tabId, sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg, durationMs: undefined, rowCount: undefined })
       return
+    }
+    // 危险语句二次确认（组D 13b）：DROP/TRUNCATE/无 WHERE 的 DELETE·UPDATE
+    // （及 Redis FLUSH*/Mongo drop）执行前必须确认；确认框默认焦点与回车
+    // 都落在「取消」（ConfirmDialog 对 warning 的既有行为），误触回车不会删。
+    // 框里写清目标连接/库，顺带防「继承了上一标签连接却没察觉」误执行到错库。
+    const dangers = findDangerousStatements(text)
+    if (dangers.length) {
+      const reasonOf = (k: DangerKind) => t(
+        k === 'drop' ? 'DROP 会删除对象且不可撤销'
+          : k === 'truncate' ? 'TRUNCATE 会清空整张表且不可撤销'
+            : k === 'delete-no-where' ? 'DELETE 没有 WHERE，会删除整张表的数据'
+              : k === 'update-no-where' ? 'UPDATE 没有 WHERE，会修改整张表的数据'
+                : k === 'flush' ? 'FLUSH 会清空 Redis 数据且不可撤销'
+                  : 'drop 会删除集合/数据库且不可撤销')
+      const target = `${conn?.name || connId}${database ? ' / ' + database : ''}`
+      const ok = await confirmOk({
+        tone: 'warning',
+        title: t('危险语句确认'),
+        message: t('即将在 {target} 执行 {n} 条危险语句，确定继续吗？', { target, n: dangers.length }),
+        detail: dangers.map(d => `${reasonOf(d.kind)}：${d.statement}`).join('\n'),
+        buttons: [
+          { id: 'ok', label: t('仍要执行'), variant: 'danger-solid' },
+          { id: 'cancel', label: t('取消') }
+        ]
+      })
+      if (!ok) {
+        setMessage(t('已取消执行危险语句'))
+        useStore.getState().setStatusInfo({ tabId, sql: text.replace(/\s+/g, ' ').slice(0, 120), message: t('已取消执行危险语句'), durationMs: undefined, rowCount: undefined })
+        return
+      }
     }
     const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     // 第一次从「无结果」变成「有结果」：把结果区拉大一点；
@@ -1349,7 +1423,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // keep-alive：小结果集缓存进 tab，标签被 LRU 卸载后切回仍能看到结果；大结果集不缓存（内存优先）
       updateTab(tabId, { cachedResult: nextResult && nextResult.rows.length <= 2000 ? nextResult : undefined })
       setPage(1)
-      useStore.getState().setStatusInfo({
+      useStore.getState().setStatusInfo({ tabId,
         sql: text.replace(/\s+/g, ' ').slice(0, 120),
         durationMs: r.durationMs,
         rowCount: r.rowCount,
@@ -1365,7 +1439,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (stoppingRef.current && /connection|closed|lost|socket|aborted|取消/i.test(msg)) {
         setMessage(t('已停止'))
         setCancelled(true)
-        useStore.getState().setStatusInfo({ sql: text.replace(/\s+/g, ' ').slice(0, 120), message: t('已停止'), durationMs: undefined, rowCount: undefined })
+        useStore.getState().setStatusInfo({ tabId, sql: text.replace(/\s+/g, ' ').slice(0, 120), message: t('已停止'), durationMs: undefined, rowCount: undefined })
         return
       }
       setError(msg)
@@ -1374,7 +1448,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 整条查询直接失败（建连失败、第一条就报错…）：清掉上一次的结果，
       // 否则下面还挂着上一轮的数据，看着像是这次跑出来的
       setResult(null); setResultSets([]); setBatches([]); setActiveRs(-1)
-      useStore.getState().setStatusInfo({ sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg.split('\n')[0].slice(0, 160), durationMs: undefined, rowCount: undefined })
+      useStore.getState().setStatusInfo({ tabId, sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg.split('\n')[0].slice(0, 160), durationMs: undefined, rowCount: undefined })
     } finally {
       // 已被切换连接 / 新执行取代时不要动状态，否则会把新一次的「执行中」关掉
       if (runIdRef.current === runId) { setRunning(false); setStopping(false); stoppingRef.current = false; setQueuePos(0); setLastMs(Date.now() - startedAtRef.current) }
@@ -1475,7 +1549,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (!text || !text.replace(/--[^\n]*/g, '').replace(/#[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').trim()) {
       const msg = t(text ? '没有可执行的语句（只有注释）' : '请输入要执行的 SQL')
       setError(msg); setMessage(msg)
-      useStore.getState().setStatusInfo({ message: msg, durationMs: undefined, rowCount: undefined })
+      useStore.getState().setStatusInfo({ tabId, message: msg, durationMs: undefined, rowCount: undefined })
       return
     }
     setRunning(true); setError(null); setResult(null); setEditCtx(null); setEditWhy(''); setPendingSql('')
@@ -1485,20 +1559,24 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 解释完状态栏还挂着上一次「执行」的语句（看着像解释了别的东西）
       lastSqlRef.current = 'EXPLAIN ' + text
       setResult(r); setPage(1)
-      useStore.getState().setStatusInfo({ sql: 'EXPLAIN ' + text.replace(/\s+/g, ' ').slice(0, 100), durationMs: r.durationMs, rowCount: r.rowCount })
+      useStore.getState().setStatusInfo({ tabId, sql: 'EXPLAIN ' + text.replace(/\s+/g, ' ').slice(0, 100), durationMs: r.durationMs, rowCount: r.rowCount })
     } catch (e: any) {
       const msg = m(errText(e))
       setError(msg)
-      useStore.getState().setStatusInfo({ message: msg.split('\n')[0].slice(0, 160), durationMs: undefined, rowCount: undefined })
+      useStore.getState().setStatusInfo({ tabId, message: msg.split('\n')[0].slice(0, 160), durationMs: undefined, rowCount: undefined })
     }
     finally { setRunning(false) }
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      // 编辑器内部由 CodeMirror keymap 处理（否则会同时插入换行 + 执行两次）
+    // 「执行选区/全部」键（默认 Ctrl+Enter，可改绑）在编辑器外（结果区等）也生效
+    const combo = resolveShortcuts(useStore.getState().settings.shortcuts).runCurrent
+    if (combo && matchCombo(e.nativeEvent, combo)) {
+      // 编辑器内部由 CodeMirror keymap 处理（否则会同时插入换行 + 执行两次）；
+      // 输入控件内不抢键。stopPropagation 防止冒泡到全局分发再执行一遍。
       if ((e.target as HTMLElement)?.closest?.('.cm-editor, input, textarea, select')) return
       e.preventDefault()
+      e.stopPropagation()
       void run()
     }
   }
@@ -1527,22 +1605,21 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }
 
   /** 切换结果页签：换成对应结果集 */
-  const selectResultSet = (i: number) => {
+  const selectResultSet = async (i: number) => {
     const set = resultSets[i]
-    if (!set) return
+    if (!set || i === activeRs) return
+    if (!(await confirmDiscardPending(t('切换结果集')))) return
     setActiveRs(i)
     setResult(set.result)
     setPage(1)
     // 状态栏跟随当前结果集，显示这条语句而不是整段脚本
     lastSqlRef.current = set.sql
-    if (useStore.getState().activeTab === tabId) {
-      useStore.getState().setStatusInfo({
-        sql: set.sql.replace(/\s+/g, ' ').slice(0, 200),
-        durationMs: set.result.durationMs,
-        rowCount: set.result.rowCount,
-        message: ''
-      })
-    }
+    useStore.getState().setStatusInfo({ tabId,
+      sql: set.sql.replace(/\s+/g, ' ').slice(0, 200),
+      durationMs: set.result.durationMs,
+      rowCount: set.result.rowCount,
+      message: ''
+    })
     void resolveEditable(set.sql, set.result.columns)
   }
 
@@ -1559,8 +1636,21 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const pageStart = (curPage - 1) * pageScale
   // 用 useMemo 固定引用：否则每次父组件重渲染都会生成新数组，DataGrid 里的暂存编辑会被重置
   const pagedRows = useMemo(() => (result ? result.rows.slice(pageStart, pageStart + pageScale) : []), [result, pageStart, pageScale])
-  const gotoPage = (p: number) => setPage(Math.max(1, Math.min(pageCount, p)))
-  const changePageSize = (n: number) => {
+  /** 结果网格有暂存修改时，翻页/改页大小/切结果集会冲掉暂存，先确认（组D 交叉） */
+  const confirmDiscardPending = async (action: string) => {
+    const n = pendingCount + (editDirty ? 1 : 0)
+    if (!n) return true
+    return await confirmOk({
+      tone: 'warning',
+      message: t('有 {n} 处修改尚未应用，{action}会丢弃这些修改，继续吗？', { n, action })
+    })
+  }
+  const gotoPage = async (p: number) => {
+    if (!(await confirmDiscardPending(t('翻页')))) return
+    setPage(Math.max(1, Math.min(pageCount, p)))
+  }
+  const changePageSize = async (n: number) => {
+    if (!(await confirmDiscardPending(t('切换每页行数')))) return
     setPageSize(n)
     setPage(1)
     localStorage.setItem('gewudb.resultPageSize', String(n))
@@ -1592,9 +1682,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     : undefined
   useEffect(() => {
     const st = useStore.getState()
-    // 只有当前激活的查询标签才写状态栏，否则多个查询标签会互相覆盖
-    if (st.activeTab !== tabId) return
-    st.setStatusInfo({
+    // 状态栏按标签隔离（组D 10）：本标签只写自己那份，后台跑完/计时
+    // 不会覆盖当前标签；切回本标签时状态栏读的正是这份
+    st.setStatusInfo({ tabId,
       mode: 'query',
       // 有暂存修改时，在状态栏左侧直接显示即将执行的 UPDATE，这里照做
       sql: ((pendingCount > 0 || editDirty) && pendingSql ? pendingSql : lastSqlRef.current).replace(/\s+/g, ' ').slice(0, 200),
@@ -1644,7 +1734,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 只响应当前活动标签的右键菜单，避免别的查询标签跟着导出
       const pane = rootRef.current?.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
-      if (result) void exportResult(result, 'xlsx', editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)
+      if (result) void exportResult(result, lastExportFormat(['xlsx', 'csv', 'json', 'sql', 'markdown']) as ExportFmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)
     }
     window.addEventListener('gewudb:export-table', onExport)
     return () => window.removeEventListener('gewudb:export-table', onExport)
@@ -1660,7 +1750,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           <Icon name="save" size={12} /> {t('保存')}
         </button>
         <span className="qt-sep" />
-        <label className="q-target" title={t('连接')}>
+        <label className="q-target" title={t('当前连接：{target}', { target: conn?.name || t('（未选择连接）') })}>
+          <span className="q-target-label">{t('连接')}</span>
           <Icon name="database" size={12} color="var(--fg-3)" />
           <select className="q-pick" value={connId} onChange={e => switchConn(e.target.value)}>
             {!conn && <option value="">{t('（未选择连接）')}</option>}
@@ -1668,7 +1759,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           </select>
           <Icon name="chevron" size={11} color="var(--fg-3)" />
         </label>
-        {conn?.type !== 'sqlite' && <label className="q-target" title={dbErr || t('数据库')}>
+        {conn?.type !== 'sqlite' && <label className="q-target" title={dbErr || t('当前数据库：{target}', { target: database || t('（不指定数据库）') })}>
+          <span className="q-target-label">{t('数据库')}</span>
           <Icon name="cylinderW" size={12} color="var(--fg-3)" />
           <select className="q-pick" value={database || ''} onChange={e => switchDb(e.target.value)}>
             <option value="">{t('（不指定数据库）')}</option>
@@ -1819,7 +1911,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
 
           {/* 结果网格：脚本中间某条失败时，前面成功的结果集仍然要能看（错误由顶部提示带承担） */}
           {result && !showStmt && <DataGrid columns={result.columns} rows={pagedRows}
-            readOnly={!editCtx} ctx={editCtx || undefined} virtual
+            readOnly={!editCtx} readOnlyWhy={editWhy || undefined} ctx={editCtx || undefined} virtual
             tableName={editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result'} durationMs={result.durationMs}
             onExport={fmt => void exportResult(result, fmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)}
             columnTypeMap={result.columnTypes}
@@ -1845,12 +1937,12 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'cancelPending' } }))}>
                 <Icon name="close" size={14} strokeWidth={3} />
               </button>
-              {/* 导出放在网格自己的底栏（＋ − ✓ ✕ 同排，右端）：多结果集时跟着当前网格走，不会认错 */}
-              <button className="ge-export" disabled={running}
-                title={t('导出当前结果集（Excel / CSV / JSON / INSERT 语句）')}
-                onClick={() => window.dispatchEvent(new CustomEvent('gewudb:export-table'))}>
-                <Icon name="download" size={14} /> {t('导出')}
-              </button>
+              {/* 导出放在网格自己的底栏（＋ − ✓ ✕ 同排，右端）：多结果集时跟着当前网格走，不会认错。
+                  先选格式（记住上次选择）再进保存框，不再直达保存框默认 xlsx */}
+              <ExportFormatButton className="ge-export" disabled={running}
+                title={t('导出当前结果集（先选择格式）')}
+                formats={['xlsx', 'csv', 'json', 'sql', 'markdown']}
+                onPick={fmt => { if (result) void exportResult(result, fmt as ExportFmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type) }} />
             </div>}
             onCellPatched={(ri, col, v) => {
               // 只改目标那一行：大结果集的 rows 是惰性数组（列式传输），整表 map 会把几万行全部物化一遍
@@ -1874,8 +1966,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
 
 async function exportResult(r: QueryResult, fmt: ExportFmt = 'xlsx', tableName = 'result', dialect?: string) {
   const stamp = new Date().toISOString().slice(0, 10)
-  // 默认名按表名 + 日期，默认格式 Excel（最常用的去向就是 Excel）
-  const path = await window.api.file.savePath(`${tableName}_${stamp}.${fmt}`, [
+  // 默认名按表名 + 日期，扩展名按所选格式
+  const path = await window.api.file.savePath(`${tableName}_${stamp}.${fmt === 'markdown' ? 'md' : fmt}`, [
     { name: tPlain('Excel 工作簿'), extensions: ['xlsx'] },
     { name: 'CSV', extensions: ['csv'] },
     { name: 'JSON', extensions: ['json'] },
@@ -1886,7 +1978,8 @@ async function exportResult(r: QueryResult, fmt: ExportFmt = 'xlsx', tableName =
   const lower = path.toLowerCase()
   // 用户在对话框里改了扩展名就按扩展名写；没改就按点进来的那个格式
   const format = lower.endsWith('.json') ? 'json' : lower.endsWith('.xlsx') || lower.endsWith('.xls') ? 'xlsx'
-    : lower.endsWith('.sql') ? 'sql' : lower.endsWith('.md') ? 'markdown' : fmt === 'json' ? 'json' : 'csv'
+    : lower.endsWith('.sql') ? 'sql' : lower.endsWith('.md') ? 'markdown' : lower.endsWith('.csv') ? 'csv' : fmt
+  rememberExportFormat(format)
   // rows 可能是惰性数组代理：导出走 IPC 前先摊平成普通数组，保证跨 contextBridge 克隆可靠
   const allRows = Array.isArray(r.rows) ? [...r.rows] : []
   const res = await window.api.file.writeData(path, allRows, format as any, tableName, dialect, r.columnTypes)

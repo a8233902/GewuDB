@@ -97,17 +97,19 @@ const paths: Record<string, React.ReactNode> = {
 }
 
 /**
- * 图标统一最小尺寸。
- * 交付实测里工具栏/树节点图标以 14px 为主，投影与截图下几乎看不清；
- * 统一抬到 16px（线性图标语言一致）。逐个改调用点易遗漏，
- * 这里在组件层设下限，调用方无需改动；数据网格行内图标也同步升一档。
+ * 图标尺寸按调用方写的 size 原样渲染，恢复 11–20px 的尺寸层级
+ * （菜单勾/树节点小、工具栏中、弹窗标题大）。
+ * 旧版 ICON_MIN=16 把 83% 写了 11–15px 的调用点全部钳成 16px，
+ * 调小图标毫无变化、层级被抹平，已去掉钳制（ICON_MIN 保留为 0 兼容旧引用）。
+ * 小尺寸下按比例补偿线宽，避免 12px 图标细线发虚（UX-12）。
  */
-export const ICON_MIN = 16
-export function Icon({ name, size = 16, color, style, strokeWidth = 1.7 }: { name: string; size?: number; color?: string; style?: React.CSSProperties; strokeWidth?: number }) {
+export const ICON_MIN = 0
+export function Icon({ name, size = 16, color, style, strokeWidth }: { name: string; size?: number; color?: string; style?: React.CSSProperties; strokeWidth?: number }) {
   const s = Math.max(ICON_MIN, size)
+  const sw = strokeWidth ?? (s <= 12 ? 2.2 : s <= 14 ? 2.0 : 1.8)
   return (
-    <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={color || 'currentColor'} strokeWidth={strokeWidth}
-      strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, ...style }}>
+    <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={color || 'currentColor'} strokeWidth={sw}
+      strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, ...style }} aria-hidden="true" focusable="false">
       {paths[name] || paths.info}
     </svg>
   )

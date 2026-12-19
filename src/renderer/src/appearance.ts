@@ -34,13 +34,13 @@ export const NAVICAT_EDITOR_FONT = '"Consolas"'
 export const NAVICAT_EDITOR_FONT_SIZE = 13
 export const NAVICAT_EDITOR_COLORS: NonNullable<AppSettings['editorColors']> = {
   normal: '#f0f0f0', keyword: '#79c4f0', string: '#ff6a88',
-  number: '#aaff6a', comment: '#707070', background: '#282828'
+  number: '#aaff6a', comment: '#8f8f8f', background: '#282828'
 }
 
 export function applyAppearance(s: Partial<AppSettings>): void {
   const root = document.documentElement
   root.setAttribute('data-theme', resolveTheme((s.theme as any) || 'dark'))
-  root.setAttribute('data-accent', s.accent || 'blue')
+  root.setAttribute('data-accent', s.accent || 'auto')
   root.setAttribute('data-palette', s.palette || 'pearl')
   root.setAttribute('data-radius', s.radius || 'default')
   root.setAttribute('data-density', s.density || 'default')

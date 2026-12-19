@@ -2,16 +2,22 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { useStore, tableKey } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
 import { confirmOk } from './ConfirmDialog'
 import { getFocusArea, setFocusArea } from '../utils/uiFocus'
 import { copyToClipboard } from '../utils/clipboard'
 import type { SortKey } from '@shared/types'
+import { rememberExportFormat } from './ExportFormatMenu'
 
 type Props = {
   columns: string[]
   rows: Record<string, any>[]
   readOnly?: boolean
+  /** 只读原因（双击/F2 想编辑时提示，而不是毫无反应，组D 14a） */
+  readOnlyWhy?: string
+  /** total 为估算值：底栏标「约」（组D 15c） */
+  totalEstimated?: boolean
   /** 表数据模式下的上下文 */
   ctx?: { connId: string; database: string; table: string }
   total?: number
@@ -72,13 +78,14 @@ type Props = {
 }
 
 /** 结果集可导出的格式（CSV / JSON / SQL 都走同一个原生保存对话框） */
-export type ExportFmt = 'xlsx' | 'csv' | 'json' | 'sql'
+export type ExportFmt = 'xlsx' | 'csv' | 'json' | 'sql' | 'markdown'
 
 const EXPORT_FILTERS = [
   { name: 'Excel 工作簿', extensions: ['xlsx'] },
   { name: 'CSV', extensions: ['csv'] },
   { name: 'JSON', extensions: ['json'] },
-  { name: 'INSERT SQL', extensions: ['sql'] }
+  { name: 'INSERT SQL', extensions: ['sql'] },
+  { name: 'Markdown', extensions: ['md'] }
 ]
 
 /** 从保存对话框返回的路径反推真实格式：用户在对话框里改了扩展名就按文件名来 */
@@ -88,6 +95,7 @@ function formatOfPath(path: string, fallback: ExportFmt): ExportFmt {
   if (p.endsWith('.csv')) return 'csv'
   if (p.endsWith('.json')) return 'json'
   if (p.endsWith('.sql')) return 'sql'
+  if (p.endsWith('.md')) return 'markdown'
   return fallback
 }
 
@@ -164,8 +172,8 @@ function CellEditor({ initial, onInput, onCommit, onCancel }: {
   )
 }
 
-export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, columnCommentMap, onCellPatched, durationMs, stageEdits, onRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onViewCell, onExport }: Props) {
-  const { settings, toast } = useStore()
+export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, totalEstimated, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, columnCommentMap, onCellPatched, durationMs, stageEdits, onRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onViewCell, onExport }: Props) {
+  const { settings, toast } = useStore(useShallow(s => ({ settings: s.settings, toast: s.toast })))
   /** 本地显示行：暂存编辑先改这里，点「应用」才真正写库 */
   const [localRows, setLocalRows] = useState(sourceRows)
   useEffect(() => { setLocalRows(sourceRows) }, [sourceRows])
@@ -429,6 +437,44 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     previewTimer.current = window.setTimeout(() => pushPendingSqlRef.current(), 600)
   }
   const cancelEditing = () => { setEditing(null); setEditingDirty(false) }
+  /**
+   * 进入单元格编辑的统一入口（双击 / F2 / 右键「编辑单元格」共用，组D 14a）。
+   * 只读时明确提示原因——此前双击只读网格毫无反应，用户以为编辑功能坏了。
+   */
+  const beginEdit = (row: number, col: string) => {
+    if (readOnly || !ctx) {
+      toast(readOnlyWhy || t('当前结果为只读，不能编辑'), 'info')
+      return
+    }
+    if (delRows.includes(row)) { toast(t('该行已标记删除，取消删除标记后再编辑'), 'info'); return }
+    const v = rows[row]?.[col]
+    const init = v === null || v === undefined ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v))
+    draftRef.current = init
+    setEditingDirty(false)
+    setSelected(row)
+    setActiveCell({ row, col }); setCellAnchor({ row, col }); setSelMode('cell')
+    onActiveCell?.({ row, col })
+    setEditing({ row, col, initial: init })
+  }
+  /** F2 编辑当前活动单元格（与双击等价；焦点在输入框/编辑器/其它标签时不拦截） */
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== 'F2' || e.ctrlKey || e.metaKey || e.altKey) return
+      const el = scrollRef.current
+      if (!el || el.offsetParent === null) return
+      const pane = el.closest('.tab-pane')
+      if (pane && !pane.classList.contains('active')) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')) return
+      if (getFocusArea() !== 'grid') return
+      const cell = activeCell || (selected != null && visibleColumns[0] ? { row: selected, col: visibleColumns[0] } : null)
+      if (!cell) return
+      e.preventDefault(); e.stopPropagation()
+      beginEdit(cell.row, cell.col)
+    }
+    window.addEventListener('keydown', h, true)
+    return () => window.removeEventListener('keydown', h, true)
+  })
 
   /** 行号基准：查询结果分页时由外层给出（跨页连续），表数据视图按页码推算 */
   const baseOffset = rowOffset ?? (total != null ? (page - 1) * pageSize : 0)
@@ -1348,6 +1394,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     if (!menu) return []
     const writable = !readOnly && !!ctx
     return [
+      { id: 'editCell', label: t('编辑单元格'), icon: 'edit', shortcut: 'F2', disabled: !writable, onClick: () => beginEdit(menu.row, menu.col) },
       { id: 'copy', label: t('复制'), icon: 'copy', shortcut: 'Ctrl+C', onClick: copySelection },
       {
         id: 'copyAs', label: t('复制为'), icon: 'copy', children: [
@@ -1363,7 +1410,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
           { id: 'ex.xlsx', label: t('Excel 工作簿…'), onClick: () => void exportRows('xlsx') },
           { id: 'ex.csv', label: t('CSV 文件…'), onClick: () => void exportRows('csv') },
           { id: 'ex.json', label: t('JSON 文件…'), onClick: () => void exportRows('json') },
-          { id: 'ex.sql', label: t('INSERT 语句…'), onClick: () => void exportRows('sql') }
+          { id: 'ex.sql', label: t('INSERT 语句…'), onClick: () => void exportRows('sql') },
+          { id: 'ex.md', label: 'Markdown…', onClick: () => void exportRows('markdown') }
         ]
       },
       ...(onViewCell ? [{ kind: 'sep' as const }, { id: 'view', label: t('查看单元格内容'), icon: 'search' as const, onClick: onViewCell }] : [])
@@ -1503,9 +1551,10 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
     if (onExport) { onExport(fmt); return }
     const name = tableName || ctx?.table || 'result'
     const stamp = new Date().toISOString().slice(0, 10)
-    const path = await window.api.file.savePath(`${name}_${stamp}.${fmt}`, EXPORT_FILTERS)
+    const path = await window.api.file.savePath(`${name}_${stamp}.${fmt === 'markdown' ? 'md' : fmt}`, EXPORT_FILTERS)
     if (!path) return
     const real = formatOfPath(path, fmt)
+    rememberExportFormat(real)
     // INSERT 脚本的标识符引号要跟连接方言一致，否则 MySQL 上 `"t"` 会被当成字符串
     const dialect = useStore.getState().connections.find(c => c.id === ctx?.connId)?.type
     const res = await window.api.file.writeData(path, rows, real, name, dialect, columnTypes)
@@ -1562,14 +1611,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
           }}
           onMouseEnter={() => { if (dragSelect.current) selectCell(absoluteIndex, c, true) }}
           onContextMenu={e => openCellMenu(absoluteIndex, c, e)}
-          onDoubleClick={() => {
-            // 双击进入编辑（查询结果集在可定位主键时同样可改）
-            if (readOnly || !ctx) return
-            const init = d.isNull ? '' : d.text
-            draftRef.current = init
-            setEditingDirty(false)
-            setEditing({ row: absoluteIndex, col: c, initial: init })
-          }}>
+          onDoubleClick={() => beginEdit(absoluteIndex, c)}>
           {isEditing
             ? <CellEditor initial={editing?.initial ?? ''} onInput={onDraftInput} onCommit={() => void commit()} onCancel={cancelEditing} />
             : d.text}
@@ -1648,7 +1690,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         <span>{t('{n} 列', { n: visibleColumns.length })}</span>
         {durationMs != null && <><i>·</i><span>{durationMs} ms</span></>}
         <div className="spacer" />
-        {!readOnly && ctx && <span className="gs-hint">{pendingCount || editingDirty ? t('已暂存 {n} 处，点 ✓ 应用', { n: pendingCount + (editingDirty ? 1 : 0) }) : t('双击单元格可编辑，回车暂存')}</span>}
+        {!readOnly && ctx && <span className="gs-hint">{pendingCount || editingDirty ? t('已暂存 {n} 处，点 ✓ 应用', { n: pendingCount + (editingDirty ? 1 : 0) }) : t('双击或 F2 编辑单元格，回车暂存，点 ✓ 应用')}</span>}
         {readOnly && <span className="gs-hint">{t('右键单元格可复制为 JSON / INSERT')}</span>}
         {!readOnly && ctx && <>
           <button className="btn ghost icon" disabled={!pendingCount && !editingDirty} title={t('应用 ✓')} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()}><Icon name="check" size={13} color="var(--green)" /></button>
@@ -1671,13 +1713,14 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, ctx, total, page
         {/* 记录导航（网格底部工具栏） */}
         <button className="btn ghost icon" disabled={page <= 1} onClick={() => void goPage(1)} title={t('首页')}><Icon name="skipStart" size={13} /></button>
         <button className="btn ghost icon" disabled={page <= 1} onClick={() => void goPage(page - 1)} title={t('上一页')}><Icon name="chevronLeft" size={13} /></button>
-        <span className="rec-pos">{t('第 {i} 条记录（共 {n} 条）', { i: ((page - 1) * pageSize + 1).toLocaleString(), n: total.toLocaleString() })}</span>
+        <span className="rec-pos" title={totalEstimated ? t('总行数为估算值，与实际行数可能有偏差') : undefined}>{t('第 {i} 条记录（共 {n} 条）', { i: ((page - 1) * pageSize + 1).toLocaleString(), n: (totalEstimated ? t('约 {n}', { n: total.toLocaleString() }) : total.toLocaleString()) })}</span>
         <button className="btn ghost icon" disabled={page >= pages} onClick={() => void goPage(page + 1)} title={t('下一页')}><Icon name="chevron" size={13} /></button>
         <button className="btn ghost icon" disabled={page >= pages} onClick={() => void goPage(pages)} title={t('末页')}><Icon name="skipEnd" size={13} /></button>
         <span className="rec-pages">{t('第 {p} / {pages} 页', { p: page, pages })}</span>
         {!readOnly && ctx && <span className="mtb-sep" />}
         <div className="spacer" style={{ flex: 1 }} />
-        <span className="rec-count">{t('共 {total} 行', { total: total.toLocaleString() })}</span>
+        {!readOnly && ctx && <span className="form-stage-hint">{pendingCount || editingDirty ? t('已暂存 {n} 处，点 ✓ 应用', { n: pendingCount + (editingDirty ? 1 : 0) }) : t('双击或 F2 编辑单元格，回车暂存，点 ✓ 应用')}</span>}
+        <span className="rec-count" title={totalEstimated ? t('总行数为估算值，与实际行数可能有偏差') : undefined}>{totalEstimated ? t('共约 {total} 行', { total: total.toLocaleString() }) : t('共 {total} 行', { total: total.toLocaleString() })}</span>
         {onView && <div className="view-toggle">
           <button className={`vt-btn ${view !== 'form' ? 'on' : ''}`} title={t('网格视图')} onClick={() => void switchView('grid')}>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M3 15h18M9 9v11M15 9v11" /></svg>

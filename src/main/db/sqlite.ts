@@ -19,6 +19,65 @@ const uniqName = (base: string, taken: Set<string>): string => {
   return n
 }
 
+const MUTATING_HEADS = new Set([
+  'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER',
+  'TRUNCATE', 'VACUUM', 'REINDEX', 'ANALYZE', 'COMMIT', 'END'
+])
+
+/**
+ * 这条语句会不会改动库文件（决定要不要 persist 落盘）。
+ * 不能只看开头：`WITH ... INSERT/UPDATE/DELETE` 的写动词在 CTE 之后，
+ * 块注释/行注释打头也一样。做法是扫顶层（括号深度 0）的词，
+ * 跳过字符串/引用标识符/注释：
+ * - 首词是写动词 → 写；
+ * - 首词 WITH → CTE 体都在括号里被跳过，顶层第一个 INSERT/UPDATE/DELETE/SELECT/VALUES 定性；
+ * - PRAGMA x = y（赋值型）→ 写，只读 PRAGMA 不算；
+ * - EXPLAIN 开头不执行本体 → 不算。
+ */
+export function isMutatingSqliteSql(sqlText: string): boolean {
+  const src = String(sqlText || '')
+  let depth = 0
+  let first = true
+  let withCte = false
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    const next = src[i + 1]
+    if (ch === '-' && next === '-') { while (i < src.length && src[i] !== '\n') i++; continue }
+    if (ch === '/' && next === '*') { const end = src.indexOf('*/', i + 2); i = end < 0 ? src.length : end + 1; continue }
+    if (ch === "'" || ch === '"' || ch === '`' || ch === '[') {
+      const close = ch === '[' ? ']' : ch
+      i++
+      while (i < src.length) {
+        if (src[i] === close) { if (src[i + 1] === close) { i += 2; continue } break }
+        i++
+      }
+      first = false
+      continue
+    }
+    if (ch === '(') { depth++; continue }
+    if (ch === ')') { depth = Math.max(0, depth - 1); continue }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i
+      while (j < src.length && /[A-Za-z0-9_]/.test(src[j])) j++
+      const word = src.slice(i, j).toUpperCase()
+      i = j - 1
+      if (depth > 0) continue
+      if (first) {
+        first = false
+        if (word === 'WITH') { withCte = true; continue }
+        if (word === 'PRAGMA') return /=/.test(src.slice(j).split(';')[0])
+        return MUTATING_HEADS.has(word)
+      }
+      if (withCte) {
+        if (word === 'INSERT' || word === 'UPDATE' || word === 'DELETE' || word === 'REPLACE') return true
+        if (word === 'SELECT' || word === 'VALUES') return false
+      }
+      continue
+    }
+  }
+  return false
+}
+
 /**
  * SQLite 适配器（sql.js / WASM 实现，无原生依赖）。
  * 连接参数放在「数据库」字段里，填 .db / .sqlite 文件路径；文件不存在会自动创建。
@@ -64,6 +123,10 @@ export class SqliteAdapter extends BaseAdapter {
       if (v instanceof Uint8Array) return { __binary: true, size: v.length }
       return v
     }
+    // 落盘判定不能只靠调用方传的 persist：INSERT...RETURNING 有结果列、
+    // WITH...INSERT 写动词不在开头，旧逻辑两条路都漏 persist（界面成功、文件没写）。
+    // 这里统一以语句本身定性兜底，调用方显式要求 persist 时也照做。
+    const shouldPersist = persist || isMutatingSqliteSql(sqlText)
     const stmt = this.db.prepare(sqlText)
     const columns = stmt.getColumnNames()
     if (columns.length) {
@@ -77,12 +140,14 @@ export class SqliteAdapter extends BaseAdapter {
           rows.push(row)
         }
       } finally { stmt.free() }
-      return { columns, rows, affected: 0 }
+      const affected = this.db.getRowsModified()
+      if (shouldPersist) this.persist()
+      return { columns, rows, affected }
     }
     stmt.free()
     this.run0(sqlText, params)
     const affected = this.db.getRowsModified()
-    if (persist) this.persist()
+    if (shouldPersist) this.persist()
     return { columns: [], rows: [], affected }
   }
 
@@ -187,8 +252,7 @@ export class SqliteAdapter extends BaseAdapter {
 
   async query(sqlText: string, _database?: string): Promise<QueryResult> {
     const t0 = Date.now()
-    const mutating = /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|VACUUM)/i.test(sqlText)
-    const r = this.exec(sqlText, [], mutating)
+    const r = this.exec(sqlText, [], isMutatingSqliteSql(sqlText))
     if (r.columns.length) return { ...makeResult(r.rows, t0, { maxRows: this.maxRowsLimit }), columns: r.columns }
     return makeResult([], t0, {
       affectedRows: r.affected,

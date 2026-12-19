@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import { useStore } from '../store/useStore'
 import type { UpdateCheckResult, UpdateDownloadState } from '@shared/types'
 
@@ -15,6 +16,7 @@ import type { UpdateCheckResult, UpdateDownloadState } from '@shared/types'
  */
 export function UpdateDialog({ onClose, initial }: { onClose: () => void; initial?: UpdateCheckResult | null }) {
   const { t, m } = useI18n()
+  useEscClose(onClose)
   const { setSettings } = useStore()
   const [state, setState] = useState<UpdateCheckResult | null>(initial ?? null)
   const [loading, setLoading] = useState(!initial)

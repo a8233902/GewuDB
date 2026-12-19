@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
 import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { HistoryEntry } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
@@ -70,6 +71,7 @@ export function HistoryPanel({ active, onClose, onRestore }: {
   const [filter, setFilter] = useState<Filter>('all')
   const [q, setQ] = useState('')
   const [detail, setDetail] = useState<HistoryEntry | null>(null)
+  useEscClose(() => setDetail(null), !!detail)
   const saveOn = settings.historyEnabled !== false
 
   const load = useCallback(() => {

@@ -14,7 +14,7 @@ import { useI18n } from '../i18n'
 export type ConfirmButton = {
   id: string
   label: string
-  variant?: 'primary' | 'danger'
+  variant?: 'primary' | 'danger' | 'danger-solid'
   /** 回车默认触发的按钮 */
   enter?: boolean
 }
@@ -59,14 +59,31 @@ export function ConfirmHost() {
   curRef.current = cur
 
   const o = cur?.opts
-  const buttons: ConfirmButton[] = o?.buttons && o.buttons.length
+  // 危险确认（warning 语气或带 danger 按钮）：确定按钮红色实心，
+  // 默认焦点与回车都落在「取消」上——弹窗出现时正敲回车/打字也不会误删。
+  // 非危险确认（保存更改等）保持原样：主按钮默认聚焦、回车触发。
+  const danger = o?.tone === 'warning' || !!o?.buttons?.some(b => b.variant === 'danger' || b.variant === 'danger-solid')
+  const rawButtons: ConfirmButton[] = o?.buttons && o.buttons.length
     ? o.buttons
-    : [
-      { id: 'ok', label: t('确定'), variant: 'primary', enter: true },
-      { id: 'cancel', label: t('取消') }
-    ]
+    : danger
+      ? [
+        { id: 'ok', label: t('确定'), variant: 'danger-solid' },
+        { id: 'cancel', label: t('取消') }
+      ]
+      : [
+        { id: 'ok', label: t('确定'), variant: 'primary', enter: true },
+        { id: 'cancel', label: t('取消') }
+      ]
+  const buttons: ConfirmButton[] = danger
+    ? rawButtons.map(b => (b.variant === 'primary' ? { ...b, variant: 'danger-solid' as const } : b))
+    : rawButtons
   const cancelId = o?.cancelId || (buttons.some(b => b.id === 'cancel') ? 'cancel' : buttons[buttons.length - 1].id)
-  const enterBtn = buttons.find(b => b.enter) || buttons[0]
+  const cancelBtn = buttons.find(b => b.id === cancelId) || buttons[buttons.length - 1]
+  const enterCandidate = buttons.find(b => b.enter) || buttons[0]
+  // 回车永不触发危险按钮：危险确认回车 = 取消（即使调用方标了 enter）
+  const enterBtn = danger || enterCandidate.variant === 'danger' || enterCandidate.variant === 'danger-solid'
+    ? cancelBtn
+    : enterCandidate
 
   const done = (id: string) => {
     const c = curRef.current
@@ -81,7 +98,7 @@ export function ConfirmHost() {
   }, [])
 
   useEffect(() => {
-    // 每个确认框出现时把焦点交给回车默认按钮
+    // 每个确认框出现时把焦点交给回车默认按钮（危险确认即「取消」）
     if (!cur) return
     const id = window.setTimeout(() => enterRef.current?.focus(), 30)
     return () => window.clearTimeout(id)
@@ -103,11 +120,11 @@ export function ConfirmHost() {
 
   return (
     <div className="overlay cfm-overlay" onMouseDown={e => { if (e.target === e.currentTarget) done(cancelId) }}>
-      <div className="modal cfm-modal" role="dialog" aria-modal="true">
+      <div className="modal cfm-modal" role={danger ? 'alertdialog' : 'dialog'} aria-modal="true">
         <div className="modal-head">
           <span className="cfm-head-title">{o.title || t('确认')}</span>
           <div className="spacer" />
-          <button className="btn ghost icon" onClick={() => done(cancelId)} title={t('关闭')}>
+          <button className="btn ghost icon" onClick={() => done(cancelId)} title={t('关闭')} aria-label={t('关闭')}>
             <Icon name="close" size={13} />
           </button>
         </div>

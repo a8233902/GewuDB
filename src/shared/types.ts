@@ -653,6 +653,9 @@ export interface DataQueryOptions {
 /** 数据页结果 */
 export interface DataPageResult extends QueryResult {
   total: number
+  /** total 来自元数据估算（MySQL TABLE_ROWS / PG reltuples / MSSQL partitions / Mongo estimated）而非 COUNT(*)：
+      界面必须标「约」，否则用户会把估算当精确行数对账（组D 15c） */
+  totalEstimated?: boolean
 }
 
 /** 主键定位（用于更新/删除行） */
@@ -751,7 +754,7 @@ export interface JobConfig {
   sql?: string
   /** 备份/导出文件路径 */
   filePath?: string
-  format?: 'sql' | 'json' | 'csv' | 'xlsx' | 'xml' | 'tsv'
+  format?: 'sql' | 'json' | 'csv' | 'xlsx' | 'xml' | 'tsv' | 'markdown'
   /** 同步键 */
   keys?: string[]
   options?: Record<string, any>
@@ -858,8 +861,8 @@ export interface AppSettings {
   minimizeToTray: boolean
   /** 计划任务失败时弹出系统通知 */
   notifyOnFailure: boolean
-  /** 导出向导默认格式 */
-  exportFormat?: 'xlsx' | 'csv' | 'json' | 'sql'
+  /** 导出默认格式（导出向导与各导出按钮共用，记住上次选择） */
+  exportFormat?: 'xlsx' | 'csv' | 'json' | 'xml' | 'tsv' | 'sql' | 'markdown'
   /** 新建备份默认使用物理备份（原生工具） */
   backupPhysical?: boolean
   // —— 外观（仅影响渲染层，不改变任何业务逻辑） ——
@@ -1037,7 +1040,7 @@ export interface IpcApi {
     /** 复制表（结构 + 可选数据）；targetDb 用于粘贴到同连接的另一数据库 */
     copyTable(connId: string, database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<{ ok: boolean; message: string; sql?: string }>
     /** 表维护：检查 / 优化 / 分析 / 修复 */
-    maintainTable(connId: string, database: string, table: string, op: MaintainOp): Promise<{ ok: boolean; message: string; sql?: string }>
+    maintainTable(connId: string, database: string, table: string, op: MaintainOp): Promise<{ ok: boolean; message: string; sql?: string[]; lines: string[] }>
   }
   // 服务器信息（监控 / 权限 / 执行计划）
   server: {
@@ -1131,7 +1134,7 @@ export interface IpcApi {
     /** 按字段名/类型推荐生成规则 */
     recommend(connId: string, database: string, table: string): Promise<GeneratorConfig[]>
     /** 预览若干行 */
-    preview(connId: string, database: string, table: string, configs: GeneratorConfig[], rows: number): Promise<{ columns: string[]; rows: Array<Record<string, any>> }>
+    preview(connId: string, database: string, table: string, configs: GeneratorConfig[], rows: number, truncate?: boolean): Promise<{ columns: string[]; rows: Array<Record<string, any>> }>
     /** 保存的生成配置 */
     profiles(): Promise<GeneratorProfile[]>
     saveProfile(p: GeneratorProfile): Promise<GeneratorProfile>
@@ -1240,9 +1243,7 @@ mapping: {
     /** 重启应用（数据目录变更后使用） */
     /** 保存数据目录后重启进程；spawn 失败时返回 ok:false（此时应用不会退出） */
     relaunch(): Promise<{ ok: boolean; message?: string }>
-    /** 在页面内查找文本，返回匹配数量 */
-    find(text: string, next?: boolean): Promise<number>
-    endFind(): Promise<void>
+    /** 页面内查找由渲染层自绘高亮实现（整页 findInPage 会误涂侧栏/状态栏），不设 IPC */
     quit(): Promise<void>
     /** 未保存检查通过后真正退出（放行主进程的 before-quit） */
     quitNow(): Promise<void>

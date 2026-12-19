@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { Icon } from './Icon'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import { OptionsDialog } from './OptionsDialog'
 import { copyToClipboard } from '../utils/clipboard'
 
@@ -10,6 +12,7 @@ export type PanelKind = 'settings' | 'help' | 'about' | null
 
 export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () => void }) {
   const { t } = useI18n()
+  useEscClose(onClose, kind === 'help' || kind === 'about')
   const [version, setVersion] = useState('')
   const [dataDir, setDataDir] = useState('')
 
@@ -24,7 +27,7 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
 
   if (kind === 'help') return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal wide">
-      <div className="modal-head"><Icon name="info" size={17} color="var(--accent)" /> {t('使用文档')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button></div>
+      <div className="modal-head"><Icon name="info" size={17} color="var(--accent)" /> {t('使用文档')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button></div>
       <div className="modal-body">
         <div className="form-section-title">{t('快速开始')}</div>
         <div className="msg ok">
@@ -36,7 +39,7 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
             ['Ctrl + N', t('新建查询')], ['Ctrl + W', t('关闭标签')], ['Ctrl + F', t('查找')],
             ['F3', t('查找下一个')], ['Ctrl + Enter', t('执行')], ['Ctrl + ,', t('选项')],
             ['Alt + F / E / V / T / H', t('打开对应菜单')], ['右键标题栏', t('打开完整菜单')], ['Ctrl + B', t('显示/隐藏侧边栏')],
-            ['Ctrl + Shift + I', t('显示/隐藏信息窗格')], ['F5', t('刷新对象')]
+            ['F5', t('刷新对象')]
           ].map(([k, v]) => <div className="shortcut-row" key={k}><kbd>{k}</kbd><span>{v}</span></div>)}
         </div>
         <div className="form-section-title">{t('功能一览')}</div>
@@ -51,7 +54,7 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
 
   if (kind === 'about') return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal narrow">
-      <div className="modal-head"><Icon name="info" size={17} color="var(--accent)" /> {t('关于 GewuDB')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button></div>
+      <div className="modal-head"><Icon name="info" size={17} color="var(--accent)" /> {t('关于 GewuDB')}<div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button></div>
       <div className="modal-body" style={{ textAlign: 'center' }}>
         <div style={{ width: 54, height: 54, borderRadius: 14, background: 'linear-gradient(135deg, var(--accent), var(--accent-2))', display: 'grid', placeItems: 'center', margin: '8px auto 14px', color: 'white', fontSize: 22, fontWeight: 800 }}>DB</div>
         <h2 style={{ margin: '0 0 4px' }}>GewuDB</h2>
@@ -74,7 +77,7 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
 type InfoTab = 'general' | 'columns' | 'indexes' | 'fks' | 'ddl' | 'deps'
 
 export function InfoPane() {
-  const { infoTarget, tableMeta, connections } = useStore()
+  const { infoTarget, tableMeta, connections } = useStore(useShallow(s => ({ infoTarget: s.infoTarget, tableMeta: s.tableMeta, connections: s.connections })))
   const { t } = useI18n()
   const [tab, setTab] = useState<InfoTab>('general')
   const [deps, setDeps] = useState<{ referrers: any[]; references: any[] } | null>(null)

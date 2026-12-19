@@ -1,17 +1,20 @@
 ﻿import React, { useEffect, useMemo, useState } from 'react'
 import { Icon, dbGlyph } from './Icon'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { DbObject, GeneratorConfig, GeneratorProfile, GeneratorType, JobProgress, TableMeta } from '@shared/types'
-import { GENERATOR_LABELS, generatorFields } from '@shared/generator-meta'
+import { GENERATOR_LABELS, generatorFields, previewSampleCount } from '@shared/generator-meta'
 import { confirmOk } from './ConfirmDialog'
 
 /** 数据生成：按列配置生成器 → 预览 → 批量写入（「数据生成」核心子集） */
 export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onClose }: {
   initialConn?: string; initialDb?: string; initialTable?: string; onClose: () => void
 }) {
-  const { connections, toast } = useStore()
+  const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
   const { t, m, lang } = useI18n()
+  useEscClose(onClose)
   const [step, setStep] = useState(0)
 
   const [connId, setConnId] = useState(initialConn || '')
@@ -102,7 +105,8 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
   const previewNow = async () => {
     setBusy(true)
     try {
-      setPreview(await window.api.generator.preview(connId, database, table, configs, 12))
+      // 样例行数不超过实际生成行数（生成 10 行不再预览 12 行）；truncate 影响序列起点校准
+      setPreview(await window.api.generator.preview(connId, database, table, configs, previewSampleCount(rows), truncate))
     } catch (e: any) { toast(t('预览失败：{msg}', { msg: m(e?.message) }), 'err') }
     finally { setBusy(false) }
   }
@@ -173,7 +177,7 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
           {t('数据生成')}
           <span style={{ fontSize: 11, color: 'var(--fg-3)', marginLeft: 8 }}>{t('按列规则批量生成测试数据')}</span>
           <div className="spacer" />
-          <button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           <div className="wizard-steps">
@@ -270,7 +274,7 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
                 <div className="field" style={{ flex: 0 }}>
                   <button className="btn" onClick={() => void previewNow()} disabled={busy}>{busy ? <span className="spinner" /> : <Icon name="search" size={13} />} {t('刷新预览')}</button>
                 </div>
-                <div className="field"><span className="hint">{t('预览为随机样例，实际写入会重新生成。共 {n} 行 → {table}', { n: rows, table })}</span></div>
+                <div className="field"><span className="hint">{t('预览为前 {s} 行样例（序列值与实际写入一致，其余随机值会重新生成）。共生成 {n} 行 → {table}', { s: preview?.rows.length ?? previewSampleCount(rows), n: rows, table })}</span></div>
               </div>
               {preview && <div className="gen-preview">
                 <table className="dtable">

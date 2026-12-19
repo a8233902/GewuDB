@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 
 /**
  * 「保存为」对话框：
@@ -16,6 +17,7 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
   onClose: () => void
 }) {
   const { t } = useI18n()
+  useEscClose(onClose)
   const connections = useStore(s => s.connections)
   const [name, setName] = useState(defaultName)
   const [conn, setConn] = useState(connId || connections[0]?.id || '')
@@ -61,10 +63,9 @@ export function SaveQueryDialog({ defaultName, connId, database, onConfirm, onCl
     <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className="modal saveq-modal" onKeyDown={e => {
         if (e.key === 'Enter') { e.preventDefault(); confirm() }
-        else if (e.key === 'Escape') { e.preventDefault(); onClose() }
       }}>
         <div className="modal-head"><Icon name="save" size={16} color="var(--accent)" /> {t('保存为')}
-          <div className="spacer" /><button className="btn ghost icon" onClick={onClose}><Icon name="close" size={13} /></button>
+          <div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" size={13} /></button>
         </div>
         <div className="modal-body saveq-body">
           <label className="saveq-row">

@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon, dbGlyph, dbLabel } from './Icon'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { BackupFile, JobProgress, RestoreInspection, RestoreOptions } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
+import { restoreConfirmText } from '@shared/restore-confirm'
 
 type Tab = 'general' | 'objects' | 'advanced' | 'log'
 type ObjKind = 'table' | 'view' | 'function' | 'event'
@@ -38,7 +41,7 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
   initialConn?: string; initialDb?: string; initialFile?: string; onClose: () => void
 }) {
   const { t } = useI18n()
-  const { connections, toast } = useStore()
+  const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
   const [tab, setTab] = useState<Tab>('general')
   const [connId, setConnId] = useState(initialConn || '')
   const [database, setDatabase] = useState(initialDb || '')
@@ -75,6 +78,8 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
   const [jobId, setJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState<JobProgress | null>(null)
   const [running, setRunning] = useState(false)
+  useEscClose(onClose, !running, true)
+  useEscClose(() => setConfirming(false), confirming)
   const [paused, setPaused] = useState(false)
   const [stopped, setStopped] = useState(false)
   const [now, setNow] = useState(Date.now())
@@ -465,7 +470,18 @@ export function RestoreDialog({ initialConn, initialDb, initialFile, onClose }: 
         <div className="nbd-confirm">
           <div className="nbd-confirm-body">
             <span className="nbd-confirm-icon"><Icon name="warning" size={16} color="#4a9eff" /></span>
-            <span>{t('你确定吗？警告：全部现有的表和数据将被备份替换。')}</span>
+            <span>{(() => {
+              // 文案按实际勾选对象生成：只还原 1 张表时不得称「全部替换」
+              const c = restoreConfirmText({
+                database,
+                picked: OBJ_TYPES.flatMap(k => picked[k.kind]),
+                overwrite: (picked.table.length > 0 && overwriteTables)
+                  || (picked.view.length > 0 && overwriteViews)
+                  || (picked.function.length > 0 && overwriteFunctions)
+                  || (picked.event.length > 0 && overwriteEvents)
+              })
+              return t(c.key, c.params)
+            })()}</span>
           </div>
           <div className="nbd-confirm-foot">
             <button className="nbd-btn wide" onClick={() => void start()}>{t('确定')}</button>

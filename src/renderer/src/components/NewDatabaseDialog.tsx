@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 
 /**
  * 新建数据库：名称 + 字符集 / 排序规则。
@@ -13,6 +14,7 @@ export function NewDatabaseDialog({ connId, onClose, onCreated }: {
   onCreated: (message: string, name: string) => void
 }) {
   const { t, m } = useI18n()
+  useEscClose(onClose)
   const [name, setName] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -42,9 +44,7 @@ export function NewDatabaseDialog({ connId, onClose, onCreated }: {
       setNote(m(e?.message || String(e)))
     })
     inputRef.current?.focus()
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
-    window.addEventListener('keydown', onKey, true)
-    return () => { alive = false; window.removeEventListener('keydown', onKey, true) }
+    return () => { alive = false }
   }, [connId])
 
   const create = async () => {
@@ -66,7 +66,7 @@ export function NewDatabaseDialog({ connId, onClose, onCreated }: {
     <div className="overlay">
       <div className="modal input-modal" onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void create() } }}>
         <div className="modal-head"><Icon name="database" size={17} color="var(--accent)" /> {t('新建数据库')}
-          <div className="spacer" /><button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <div className="spacer" /><button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           {!loading && note && <div style={{ fontSize: 12, color: 'var(--fg-3)', marginBottom: 8 }}>{note}</div>}

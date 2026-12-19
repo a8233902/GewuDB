@@ -1,16 +1,21 @@
 ﻿import React, { useEffect, useState } from 'react'
 import { Icon, dbLabel, dbGlyph } from './Icon'
 import { useStore } from '../store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 import type { JobConfig, JobProgress, ConnectionConfig, DbObject, SyncPreview, FieldMapping, ImportInspection } from '@shared/types'
+import { confirmOk } from './ConfirmDialog'
+import { exportExt, rememberExportFormat, type AnyExportFormat } from './ExportFormatMenu'
 
 export type WizardKind = 'import' | 'export' | 'backup' | 'transfer' | 'sync' | 'structsync' | 'datagen' | 'restore'
 
 export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose }: {
   kind: WizardKind; initialConn?: string; initialDb?: string; initialTable?: string; onClose: () => void
 }) {
-  const { connections, toast } = useStore()
+  const { connections, toast } = useStore(useShallow(s => ({ connections: s.connections, toast: s.toast })))
   const { t, m } = useI18n()
+  useEscClose(onClose)
   const titles: Record<WizardKind, string> = { import: t('导入数据'), export: t('导出数据'), backup: t('备份数据库'), transfer: t('数据传输'), sync: t('数据同步'), structsync: t('结构同步'), datagen: t('数据生成'), restore: t('还原备份') }
   const steps = kind === 'backup' ? [t('选择范围'), t('设置文件'), t('执行')] : [t('选择对象'), t('配置选项'), t('执行')]
 
@@ -25,7 +30,7 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
   const [targetDbs, setTargetDbs] = useState<string[]>([])
   const [targetTable, setTargetTable] = useState('')
   const [filePath, setFilePath] = useState('')
-  const [format, setFormat] = useState<'xlsx' | 'csv' | 'json' | 'sql'>((useStore.getState().settings.exportFormat as any) || 'xlsx')
+  const [format, setFormat] = useState<AnyExportFormat>((useStore.getState().settings.exportFormat as AnyExportFormat) || 'xlsx')
   const [mode, setMode] = useState('append')
   const [preflight, setPreflight] = useState<{ ok: boolean; message: string; preview?: string[] } | null>(null)
   const [syncKeys, setSyncKeys] = useState('')
@@ -44,10 +49,14 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
   const [jobId, setJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState<JobProgress | null>(null)
   const [busy, setBusy] = useState(false)
+  const [selectedProfile, setSelectedProfile] = useState('')
+  const [jobHistory, setJobHistory] = useState<Array<{ id: string; kind: string; name: string; at: number; success: boolean; message: string }>>([])
+  const loadHistory = () => { void window.api.job.list().then(setJobHistory).catch(() => {}) }
+  useEffect(loadHistory, [])
 
   useEffect(() => { void window.api.transfer.profiles().then(setProfiles) }, [])
 
-  useEffect(() => window.api.onJobProgress(p => { if (jobId && p.jobId === jobId) setProgress(p) }), [jobId])
+  useEffect(() => window.api.onJobProgress(p => { if (jobId && p.jobId === jobId) { setProgress(p); if (p.done) loadHistory() } }), [jobId])
 
   useEffect(() => {
     if (!sourceConn) return
@@ -151,6 +160,14 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
     finally { setBusy(false) }
   }
 
+  /** 取消正在运行的作业（job.cancel）：已写入的数据不回滚，先确认 */
+  const cancelJob = async () => {
+    if (!jobId) return
+    if (!(await confirmOk({ tone: 'warning', message: t('确定要取消正在运行的任务吗？已写入的数据不会回滚。') }))) return
+    try { await window.api.job.cancel(jobId); toast(t('已请求取消任务'), 'info') }
+    catch (e: any) { toast(m(e.message), 'err') }
+  }
+
   const done = progress?.done
   const failed = !!progress?.error
   const pct = progress && progress.total ? Math.round(progress.current / progress.total * 100) : 0
@@ -162,7 +179,7 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
           <Icon name={kind === 'import' ? 'upload' : kind === 'export' || kind === 'backup' ? 'download' : 'swap'} size={17} color="var(--accent)" />
           {titles[kind]}
           <div className="spacer" />
-          <button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">
           <div className="wizard-steps">
@@ -229,19 +246,20 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
             {(kind === 'import' || kind === 'export' || kind === 'backup') && <>
               <div className="field"><label>{kind === 'import' ? t('源文件') : t('保存路径')}</label>
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <input className="input" style={{ flex: 1 }} value={filePath} readOnly placeholder={kind === 'import' ? t('点击浏览选择文件') : t('点击浏览选择保存位置')} />
+                  <input className="input" style={{ flex: 1 }} value={filePath} readOnly title={kind === 'import' ? t('路径只读，请点「浏览…」选择文件') : t('路径只读，请点「浏览…」选择保存位置')} placeholder={kind === 'import' ? t('路径只读，请点「浏览…」选择文件') : t('路径只读，请点「浏览…」选择保存位置')} />
                   <button className="btn" onClick={async () => {
                     const filters = kind === 'import'
                       ? [{ name: t('数据文件'), extensions: ['xlsx', 'xls', 'csv', 'json', 'xml', 'tsv'] }]
                       : kind === 'backup'
                         ? [{ name: t('SQL 脚本'), extensions: ['sql'] }]
-                        : [{ name: t('数据文件'), extensions: ['xlsx', 'csv', 'json', 'xml', 'tsv'] }]
+                        : [{ name: t('数据文件'), extensions: ['xlsx', 'csv', 'json', 'xml', 'tsv', 'sql', 'md'] }]
                     const p = kind === 'import'
                       ? await window.api.file.openPath(filters)
-                      : await window.api.file.savePath(`${kind === 'backup' ? sourceDb : sourceTable}.${kind === 'backup' ? 'sql' : format}`, filters)
-                    if (p) { setFilePath(p); const ext = p.split('.').pop()?.toLowerCase(); if (ext && ['xlsx', 'csv', 'json', 'sql'].includes(ext)) setFormat(ext as any); if (kind === 'import') await loadMapping(p) }
+                      : await window.api.file.savePath(`${kind === 'backup' ? sourceDb : sourceTable}.${kind === 'backup' ? 'sql' : exportExt(format)}`, filters)
+                    if (p) { setFilePath(p); const ext = p.split('.').pop()?.toLowerCase(); const f = ext === 'md' ? 'markdown' : ext; if (f && ['xlsx', 'csv', 'json', 'xml', 'tsv', 'sql', 'markdown'].includes(f)) { setFormat(f as AnyExportFormat); if (kind === 'export') rememberExportFormat(f as AnyExportFormat) } if (kind === 'import') await loadMapping(p) }
                   }}>{t('浏览…')}</button>
                 </div>
+                <div className="hint-line">{kind === 'import' ? t('路径只读，请点「浏览…」选择文件') : t('路径只读，请点「浏览…」选择保存位置')}</div>
               </div>
             </>}
             {kind === 'import' && mapInfo && <>
@@ -266,8 +284,8 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
               <span className="hint">{t('支持 Excel(.xlsx/.xls)、CSV、JSON、XML、TSV；首行须为字段名。目标表不存在时自动按数据推断建表。')}</span>
             </div>}
             {kind === 'export' && <div className="field"><label>{t('导出格式')}</label>
-              <select className="select" value={format} onChange={e => setFormat(e.target.value as any)}>
-                <option value="xlsx">{t('Excel 工作簿 (.xlsx)')}</option><option value="csv">CSV (.csv)</option><option value="json">JSON (.json)</option><option value="xml">XML (.xml)</option><option value="tsv">TSV (.tsv)</option>
+              <select className="select" value={format} onChange={e => { const f = e.target.value as AnyExportFormat; setFormat(f); rememberExportFormat(f) }}>
+                <option value="xlsx">{t('Excel 工作簿 (.xlsx)')}</option><option value="csv">CSV (.csv)</option><option value="json">JSON (.json)</option><option value="xml">XML (.xml)</option><option value="tsv">TSV (.tsv)</option><option value="sql">{t('SQL 插入语句 (.sql)')}</option><option value="markdown">Markdown (.md)</option>
               </select>
             </div>}
             {kind === 'export' && tableCols.length > 0 && <>
@@ -361,7 +379,8 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
               setProfileName('')
               toast(t('配置已保存'), 'ok')
             }}>{t('保存当前配置')}</button>
-            <select className="select" value="" onChange={e => {
+            <select className="select" value={selectedProfile} onChange={e => {
+              setSelectedProfile(e.target.value)
               const p = profiles.find(x => x.id === e.target.value)
               if (!p) return
               setFormat(p.format)
@@ -373,6 +392,15 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
               <option value="">{t('套用已保存配置…')}</option>
               {profiles.filter(x => x.kind === kind).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select>
+            <button className="btn" disabled={!selectedProfile} onClick={async () => {
+              const p = profiles.find(x => x.id === selectedProfile)
+              if (!p) return
+              if (!(await confirmOk({ tone: 'warning', message: t('确定要删除配置「{n}」吗？', { n: p.name }) }))) return
+              await window.api.transfer.deleteProfile(p.id)
+              setProfiles(await window.api.transfer.profiles())
+              setSelectedProfile('')
+              toast(t('配置已删除'), 'ok')
+            }}>{t('删除配置')}</button>
           </div>}
 
           {step === 2 && <>
@@ -389,6 +417,14 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
               {failed && <div className="msg err" style={{ marginTop: 10 }}>{m(progress?.error)}</div>}
               {done && !failed && <div className="msg ok" style={{ marginTop: 10 }}>✓ {m(progress?.message)}</div>}
             </div>}
+            {jobHistory.length > 0 && <div style={{ marginTop: 14 }}>
+              <div className="form-section-title">{t('最近任务')}</div>
+              {jobHistory.slice(0, 8).map(h => <div key={h.id} className="hint-line" style={{ display: 'flex', gap: 8 }}>
+                <span>{h.success ? '✓' : '✗'}</span><span>{m(h.name)}</span>
+                <span style={{ color: 'var(--fg-3)' }}>{new Date(h.at).toLocaleString()}</span>
+                <span style={{ color: 'var(--fg-3)' }}>{m(h.message)}</span>
+              </div>)}
+            </div>}
           </>}
         </div>
         <div className="modal-foot">
@@ -396,6 +432,7 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, onClose 
           {step > 0 && !jobId && <button className="btn" onClick={() => setStep(s => s - 1)}>{t('上一步')}</button>}
           {step < 2 && <button className="btn primary" onClick={() => void next()} disabled={busy}>{busy ? <span className="spinner" /> : null}{step === 1 ? t('下一步') : t('继续')}</button>}
           {step === 2 && !jobId && <button className="btn primary" onClick={() => void start()} disabled={busy}><Icon name="play" size={13} /> {t('开始执行')}</button>}
+          {step === 2 && jobId && !done && <button className="btn" onClick={() => void cancelJob()}><Icon name="stop" size={13} /> {t('取消任务')}</button>}
           <button className="btn" onClick={onClose}>{jobId && !done ? t('后台运行') : t('关闭')}</button>
         </div>
       </div>

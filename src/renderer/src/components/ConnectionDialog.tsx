@@ -3,6 +3,7 @@ import { Icon, dbLabel, DbBrandIcon } from './Icon'
 import type { ConnectionConfig, DbType } from '@shared/types'
 import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'
+import { useEscClose } from '../utils/useEscClose'
 
 const defaultPort: Record<DbType, number> = { mysql: 3306, mariadb: 3306, mssql: 1433, mongodb: 27017, postgres: 5432, sqlite: 0, redis: 6379 }
 const defaultUser: Partial<Record<DbType, string>> = { mysql: 'root', mariadb: 'root', mssql: 'sa', postgres: 'postgres', redis: '' }
@@ -57,6 +58,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
   const [secretLost, setSecretLost] = useState(!!edit?.credentialLost)
   const toast = useStore(s => s.toast)
   const { t, m } = useI18n()
+  useEscClose(onClose)
 
   const patch = (p: Partial<ConnectionConfig>) => setCfg(c => ({ ...c, ...p }))
   const isMongo = cfg.type === 'mongodb'
@@ -97,7 +99,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
             : <Icon name="database" size={17} color="var(--accent)" />}
           {edit ? t('编辑连接') : step === 'select' ? t('新建连接') : `${t('新建连接')} · ${dbLabel[cfg.type] || cfg.type}`}
           <div className="spacer" />
-          <button className="btn ghost icon" onClick={onClose}><Icon name="close" /></button>
+          <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
 
         {step === 'select' ? <>
@@ -218,7 +220,7 @@ export function ConnectionDialog({ edit, onClose, onSaved }: { edit?: Connection
                 <div className="field"><label>{t('SSH 用户')}</label><input className="input" disabled={!cfg.ssh?.enabled} value={cfg.ssh?.user || ''} onChange={e => patch({ ssh: { ...cfg.ssh!, user: e.target.value } })} /></div>
                 <div className="field"><label>{t('密码')}</label><input className="input" type="password" disabled={!cfg.ssh?.enabled} value={cfg.ssh?.password || ''} onChange={e => patch({ ssh: { ...cfg.ssh!, password: e.target.value } })} /></div>
               </div>
-              <div className="msg warn">{t('SSH 隧道配置已保存，当前版本直连优先；如目标库仅允许内网访问，请在网络层打通后使用。')}</div>
+              <div className="msg warn">{t('启用后连接将经 SSH 主机转发到数据库（本机随机端口本地转发）；与 HTTP 隧道同时开启时优先走 SSH。')}</div>
             </>}
 
             {tab === 'ssl' && <>

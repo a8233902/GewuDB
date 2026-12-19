@@ -12,10 +12,10 @@ import { storagePaths, ensureStorage, checkDir, copyDataTo, setDataRoot, dirSize
 import { JobEngine, previewSync } from './services/jobs'
 import { openTunnel, tunnelTarget, rewriteMongoUri, type Tunnel } from './services/tunnel'
 import { openHttpTunnel, type HttpTunnel } from './services/httpTunnel'
-import { writeRowsToFile, type ExportFormat } from './services/exporters'
+import { writeRowsToFileAsync, type ExportFormat } from './services/exporters'
 import { smartSplit, splitStatements, quoteIdent } from './db/base'
 import { compareStructures } from './services/structure'
-import { createContext, generateRows, loadForeignRefs, recommendAll } from './services/generators'
+import { applySequenceStarts, createContext, generateRows, loadForeignRefs, recommendAll } from './services/generators'
 import { inspectBackup } from './services/restore'
 import { readBackupBody } from './services/nb3'
 import { listBackups, backupPath, readBackup, deleteBackup, revealBackupDir, nextBackupName, renameBackup, duplicateBackup, copyBackupTo } from './services/backup'
@@ -588,12 +588,19 @@ function registerIpc(): void {
     const meta = await a.tableMeta(database, table)
     return recommendAll(meta.columns, cfg.type, meta.primaryKeys, meta.foreignKeys)
   })
-  handle('generator:preview', async (_e, id: string, database: string, table: string, configs: GeneratorConfig[], rows: number) => {
+  handle('generator:preview', async (_e, id: string, database: string, table: string, configs: GeneratorConfig[], rows: number, truncate?: boolean) => {
     const a = await ensureConnected(id)
     const ctx = createContext()
-    await loadForeignRefs(a, database, configs || [], ctx)
+    const cfgs = configs || []
+    await loadForeignRefs(a, database, cfgs, ctx)
+    // 与实际生成（jobs.runGenerate）同一套序列起点校准：预览样例的序列值
+    // 必须与实际写入一致，不能预览 101-112、实际却写 7-16。清空模式不校准。
+    if (!truncate) {
+      const cfg = store.listConnections().find(c => c.id === id)
+      if (cfg) await applySequenceStarts(a, database, table, cfgs, cfg.type)
+    }
     const count = Math.min(50, Math.max(1, Number(rows) || 10))
-    const data = generateRows(count, configs || [], ctx)
+    const data = generateRows(count, cfgs, ctx)
     return { columns: Object.keys(data[0] || {}), rows: data }
   })
 
@@ -669,7 +676,7 @@ function registerIpc(): void {
         // 用切分后的文本执行：脚本里可能带 DELIMITER / GO 这类客户端指令，原样发过去会报错
         sendStmt({ begin: true, index: 0, total: 1, sql: statements[0] ?? sql })
         const result = await runOne(a, statements[0] ?? sql, database)
-        writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
+        writeHistory(!result.error, result.rowCount, result.durationMs, result.error, result.affectedRows)
         // 单条语句也带一行清单：对单条 DELETE/UPDATE/INSERT 同样在「信息」页签
         // 记一行 `Affected rows: N`，DDL 记 `OK`。默认停在哪个页签由渲染进程按有无结果集决定
         const one = {
@@ -679,6 +686,12 @@ function registerIpc(): void {
           rowCount: result.rowCount,
           affectedRows: result.affectedRows,
           durationMs: result.durationMs ?? (Date.now() - started)
+        }
+        // Redis 多命令在适配器内逐条执行并自带 batches/resultSets（组D 15a）：
+        // 保留它逐条的清单，不要压成一行把中间结果藏掉
+        if (result.batches && (result.batches.length > 1 || result.error)) {
+          for (let i = 0; i < result.batches.length; i++) sendStmt({ index: i, total: result.batches.length, batch: result.batches[i] })
+          return result
         }
         sendStmt({ index: 0, total: 1, batch: one })
         return {
@@ -1218,7 +1231,7 @@ function registerIpc(): void {
   handle('file:writeData', async (e, filePath: string, rows: any[], format: ExportFormat, tableName?: string, dialect?: string, columnTypes?: Record<string, string>) => {
     requireOwn(e)
     try {
-      writeRowsToFile(safePath(filePath), rows || [], format, tableName || 'result', dialect, columnTypes)
+      await writeRowsToFileAsync(safePath(filePath), rows || [], format, tableName || 'result', dialect, columnTypes)
       return { ok: true, message: bi(`已写入 ${(rows || []).length} 行到 ${filePath}`, `${(rows || []).length} row(s) written to ${filePath}`) }
     } catch (err: any) { return { ok: false, message: err?.message || String(err) } }
   })
@@ -1366,11 +1379,7 @@ function registerIpc(): void {
     setTimeout(() => { isQuitting = true; app.exit(0) }, 900)
     return { ok: true }
   })
-  handle('app:find', (_e, text: string, next = false) => {
-    const wc = BrowserWindow.getFocusedWindow()?.webContents
-    return wc && text ? wc.findInPage(text, { forward: true, findNext: !!next }) : 0
-  })
-  handle('app:endFind', () => BrowserWindow.getFocusedWindow()?.webContents.stopFindInPage('clearSelection'))
+  // app:find/endFind 已删除：查找由渲染层自绘高亮承担，Chromium 整页查找会误涂侧栏/状态栏
   handle('app:quit', () => app.quit())
   /** 渲染层处理完未保存查询、确认可以退出 → 放行 before-quit 并真正退出 */
   handle('app:quitNow', () => {

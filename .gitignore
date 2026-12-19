@@ -23,3 +23,6 @@ logs/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 单测编译产物
+.tmp-test/

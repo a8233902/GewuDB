@@ -3,6 +3,7 @@ import { createClient } from 'redis'
 import type { RedisClientType } from 'redis'
 import { BaseAdapter, makeResult } from './base'
 import { bi } from '../../shared/i18n'
+import { shapeRedisReply } from '../../shared/redisReply'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey, DbUser, ServerStatusItem
 } from '../../shared/types'
@@ -70,6 +71,12 @@ export class RedisAdapter extends BaseAdapter {
 
   private client: RedisClientType | null = null
   private curDb = 0
+  /**
+   * 顺序翻页的扫描续点（Top12 #9）：hash/set/stream 无随机定位，记住上一页的
+   * HSCAN/SSCAN 游标（含批次余量）/ stream 末尾 id，下一页直接续扫，
+   * 传输量恒为单页量级；跳页/回页则从头扫（语义与 SCAN 一致，弱一致）。
+   */
+  private scanCache = new Map<string, { page: number; pageSize: number; cursor: number; leftover: any[]; lastId?: string }>()
 
   async connect(): Promise<void> {
     const opts: any = {
@@ -191,36 +198,86 @@ export class RedisAdapter extends BaseAdapter {
     }
   }
 
-  /** 键内容 → 网格行*/
-  private async rowsOfKey(key: string, type: string): Promise<Record<string, any>[]> {
+  /**
+   * 键内容真分页（Top12 #9）：只取当前页，不再全量拉回内存 slice。
+   * hash/set 用 HSCAN/SSCAN 游标跳过前页（扫描序即展示序，与旧 HGETALL/SMEMBERS
+   * 的无序语义一致）；list/zset 用 LRANGE/ZRANGE 分段；stream 用 XRANGE COUNT
+   * 截到本页末尾（深页传输量随页码增长，但不再随键总量增长）；
+   * string 用 GETRANGE 截断预览，避免大值全量传输。
+   */
+  private async pageOfKey(key: string, type: string, start: number, pageSize: number): Promise<{ rows: Record<string, any>[]; total: number; note?: string }> {
     const c = this.c()
+    const lenCmd = type === 'hash' ? 'HLEN' : type === 'list' ? 'LLEN' : type === 'set' ? 'SCARD'
+      : type === 'zset' ? 'ZCARD' : type === 'stream' ? 'XLEN' : null
+    const total = lenCmd ? Number(await c.sendCommand([lenCmd, key])) || 0 : 0
     switch (type) {
-      case 'hash': {
-        const obj: any = await c.hGetAll(key)
-        return Object.entries(obj || {}).map(([field, value]) => ({ field, value }))
+      case 'hash':
+      case 'set': {
+        const cacheKey = `${this.curDb}:${key}:${type}`
+        const page = Math.floor(start / pageSize) + 1
+        const cached = this.scanCache.get(cacheKey)
+        const resume = cached && cached.page === page - 1 && cached.pageSize === pageSize ? cached : null
+        const rows: Record<string, any>[] = []
+        let cursor = resume ? resume.cursor : 0
+        let skipped = resume ? start : 0
+        const pending: any[] = resume ? [...resume.leftover] : []
+        const take = (item: any) => {
+          if (skipped < start) { skipped++; return }
+          if (rows.length < pageSize) rows.push(type === 'hash' ? { field: item.field, value: item.value } : { member: item })
+          else pending.push(item)
+        }
+        while (pending.length && rows.length < pageSize) take(pending.shift())
+        while (rows.length < pageSize && (cursor !== 0 || !resume && skipped === 0 && rows.length === 0)) {
+          const r: any = type === 'hash'
+            ? await c.hScan(key, cursor, { COUNT: Math.min(1000, Math.max(pageSize, 100)) })
+            : await c.sScan(key, cursor, { COUNT: Math.min(1000, Math.max(pageSize, 100)) })
+          cursor = Number(r?.cursor ?? 0)
+          for (const item of (type === 'hash' ? r?.tuples : r?.members) || []) take(item)
+          if (cursor === 0) break
+        }
+        this.scanCache.set(cacheKey, { page, pageSize, cursor, leftover: pending })
+        return { rows, total }
       }
       case 'list': {
-        const arr: any[] = await c.lRange(key, 0, -1)
-        return (arr || []).map((value, index) => ({ index, value }))
-      }
-      case 'set': {
-        const arr: any[] = await c.sMembers(key)
-        return (arr || []).map(member => ({ member }))
+        const arr: any[] = await c.lRange(key, start, start + pageSize - 1)
+        return { rows: (arr || []).map((value, i) => ({ index: start + i, value })), total }
       }
       case 'zset': {
-        const arr: any[] = await c.zRangeWithScores(key, 0, -1)
-        return (arr || []).map((it: any) => ({ member: it.value, score: it.score }))
+        const arr: any[] = await c.zRangeWithScores(key, start, start + pageSize - 1)
+        return { rows: (arr || []).map((it: any) => ({ member: it.value, score: it.score })), total }
       }
       case 'stream': {
-        const arr: any[] = await c.xRange(key, '-', '+')
-        return (arr || []).map((it: any) => ({
+        const cacheKey = `${this.curDb}:${key}:stream`
+        const page = Math.floor(start / pageSize) + 1
+        const cached = this.scanCache.get(cacheKey)
+        const resume = cached && cached.page === page - 1 && cached.pageSize === pageSize && cached.lastId ? cached : null
+        // 顺序翻页：从上一页末尾 id 之后（XRANGE '(' 排他）续取单页；
+        // 跳页/首屏：COUNT 截到本页末尾再切片，传输量随页码而非键总量增长
+        const arr: any[] = resume
+          ? await c.xRange(key, '(' + resume.lastId, '+', { COUNT: pageSize })
+          : await c.xRange(key, '-', '+', { COUNT: start + pageSize })
+        const slice = resume ? (arr || []) : (arr || []).slice(start, start + pageSize)
+        const rows = slice.map((it: any) => ({
           id: it.id,
           fields: Object.entries(it.message || {}).map(([k, v]) => `${k}=${v}`).join('  ')
         }))
+        this.scanCache.set(cacheKey, { page, pageSize, cursor: 0, leftover: [], lastId: slice.length ? String(slice[slice.length - 1].id) : resume?.lastId })
+        return { rows, total }
       }
       default: {
-        const v = await c.get(key).catch(() => null)
-        return v === null ? [] : [{ value: v }]
+        // string（及其它标量）：只取前 1MB 预览，超长截断并在 info 里注明
+        const CAP = 1024 * 1024
+        const len = Number(await c.sendCommand(['STRLEN', key]).catch(() => 0)) || 0
+        if (!len) {
+          const v = await c.get(key).catch(() => null)
+          return { rows: v === null ? [] : [{ value: v }], total: v === null ? 0 : 1 }
+        }
+        const v = await c.getRange(key, 0, CAP - 1).catch(() => null)
+        if (v === null) return { rows: [], total: 0 }
+        return {
+          rows: [{ value: v }], total: 1,
+          note: len > CAP ? bi(`值共 ${len} 字节，仅预览前 ${CAP} 字节`, `value is ${len} bytes, previewing first ${CAP}`) : undefined
+        }
       }
     }
   }
@@ -230,58 +287,72 @@ export class RedisAdapter extends BaseAdapter {
     await this.use(database)
     const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'))
     if (!lines.length) return makeResult([], t0)
-    let last: any = null
-    let lastCmd = ''
+    // 多命令：每条命令一个结果集 + 一行信息清单，中间结果（GET/HGETALL…）
+    // 不再被最后一条覆盖（组D 15a）。单命令保持原有单结果集形态。
+    const resultSets: NonNullable<QueryResult['resultSets']> = []
+    const batches: NonNullable<QueryResult['batches']> = []
     let affected = 0
+    let error: string | undefined
     for (const line of lines) {
       const args = splitCommand(line)
       if (!args.length) continue
       const cmd = args[0].toUpperCase()
+      const c0 = Date.now()
       this.lastSql.push(line)
-      const reply: any = await this.c().sendCommand(args as any)
-      last = reply
-      lastCmd = cmd
-      if (['SET', 'DEL', 'HSET', 'LPUSH', 'RPUSH', 'SADD', 'ZADD', 'EXPIRE', 'INCR', 'DECR'].includes(cmd)) {
-        affected += Number(reply) || 0
+      try {
+        const reply: any = await this.c().sendCommand(args as any)
+        const shape = shapeRedisReply(cmd, reply)
+        if (shape.affected != null) affected += shape.affected
+        const one = makeResult(shape.rows, c0, {
+          maxRows: this.maxRowsLimit,
+          columns: shape.columns,
+          affectedRows: shape.affected,
+          info: shape.info ? bi(shape.info.zh, shape.info.en) : undefined
+        })
+        resultSets.push({ sql: line, result: one })
+        batches.push({ sql: line, ok: true, status: 'ok', rowCount: one.rowCount, affectedRows: shape.affected, durationMs: Date.now() - c0 })
+      } catch (e: any) {
+        // 中间命令失败：保留已完成命令的结果，剩余命令标未执行，不再整段抛错丢结果
+        const msg = e?.message || String(e)
+        batches.push({ sql: line, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
+        error = bi(`第 ${batches.length} 条命令执行失败：${msg}`, `Command #${batches.length} failed: ${msg}`)
+        for (const rest of lines.slice(batches.length)) {
+          if (splitCommand(rest).length) batches.push({ sql: rest, ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
+        }
+        break
       }
     }
-    // SCAN 的原生回复是 [cursor, keys[]] 的嵌套数组，必须取出内层 keys 再 map：
-    // 第 1 行变成 {index:0, value:'0'}（游标被当成数据），第 2 行是 keys 数组经
-    // sanitizeReply 变成 {0:'k1',1:'k2'} —— 两行列结构不同，DataGrid 补出 NULL 占位列。
-    // 这里按命令语义展开 keys，统一输出 {index, value} 行。
-    if (lastCmd === 'SCAN' && Array.isArray(last) && last.length === 2 && Array.isArray(last[1])) {
-      const keys = last[1] as any[]
-      const rows = keys.map((k, i) => ({ index: i, value: sanitizeReply(k) }))
-      return makeResult(rows, t0, { maxRows: this.maxRowsLimit, info: bi(`游标 ${last[0]} · 共 ${keys.length} 个键`, `cursor ${last[0]} · ${keys.length} key(s)`) })
+    if (lines.length === 1 && !error && resultSets.length === 1) {
+      return { ...resultSets[0].result, durationMs: Date.now() - t0, affectedRows: affected || resultSets[0].result.affectedRows }
     }
-    // 结果整形：数组 → 行；对象 → 单行；标量 → 单行单列
-    if (Array.isArray(last)) {
-      const rows = last.map((v, i) => (v && typeof v === 'object' ? sanitizeReply(v) : { index: i, value: sanitizeReply(v) }))
-      return makeResult(rows, t0, { maxRows: this.maxRowsLimit, info: bi(`共 ${last.length} 项`, `${last.length} item(s)`) })
+    const first = resultSets[0]?.result
+    const done = batches.filter(b => b.status === 'ok').length
+    return {
+      columns: first?.columns || [],
+      rows: first?.rows || [],
+      rowCount: first?.rowCount || 0,
+      affectedRows: affected || undefined,
+      durationMs: Date.now() - t0,
+      truncated: resultSets.some(r => r.result.truncated),
+      info: error || bi(`已执行 ${done} 条命令`, `${done} command(s) executed`),
+      statements: lines.length,
+      executed: batches.filter(b => b.status !== 'skipped').length,
+      batches,
+      resultSets,
+      ...(error ? { error } : {})
     }
-    if (last && typeof last === 'object') return makeResult([sanitizeReply(last)], t0, { maxRows: this.maxRowsLimit })
-    // GET 不存在的键返回 nil：保留空列头，让前端渲染成带列的空网格。
-    // 用户会误以为查询没执行。改为带 value 表头的空网格（0 行），语义清晰。
-    if (last === null || last === undefined) {
-      if (lastCmd === 'GET' || lastCmd === 'HGET' || lastCmd === 'LINDEX') {
-        return makeResult([], t0, { columns: ['value'], info: bi('键不存在或已过期', 'Key does not exist or has expired') })
-      }
-      return makeResult([], t0, { affectedRows: affected || undefined })
-    }
-    return makeResult([{ result: String(last) }], t0, { maxRows: this.maxRowsLimit, affectedRows: affected || undefined })
   }
 
   async page(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
     await this.use(opts.database)
     const type = await this.typeOf(opts.table)
-    const all = await this.rowsOfKey(opts.table, type)
-    const pageSize = opts.pageSize || 100
+    const pageSize = Math.max(1, opts.pageSize || 100)
     const page = Math.max(1, opts.page || 1)
     const start = (page - 1) * pageSize
-    const slice = all.slice(start, start + pageSize)
-    const result = makeResult(slice, t0, { maxRows: this.maxRowsLimit, info: `${type} · ${all.length}` })
-    return { ...result, total: all.length }
+    const { rows, total, note } = await this.pageOfKey(opts.table, type, start, pageSize)
+    const result = makeResult(rows, t0, { maxRows: this.maxRowsLimit, info: `${type} · ${total}${note ? ' · ' + note : ''}` })
+    return { ...result, total }
   }
 
   async insert(): Promise<{ ok: boolean; message: string }> {
@@ -342,18 +413,6 @@ export class RedisAdapter extends BaseAdapter {
     } catch (e) { log.warn('redis', e); /* 权限不足时返回空 */ }
     return out
   }
-}
-
-/** 命令返回的对象里可能是嵌套数组，统一转成可读字符串 */
-function sanitizeReply(v: any): any {
-  if (v === null || v === undefined) return null
-  if (Array.isArray(v)) return v.map(sanitizeReply)
-  if (typeof v === 'object') {
-    const out: Record<string, any> = {}
-    for (const [k, val] of Object.entries(v)) out[k] = sanitizeReply(val)
-    return out
-  }
-  return typeof v === 'bigint' ? v.toString() : v
 }
 
 /** 引用占位，避免 RowKey 未使用告警 */

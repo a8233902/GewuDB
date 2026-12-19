@@ -10,6 +10,7 @@
     "dev": "electron-vite dev",
     "typecheck": "tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
     "build": "electron-vite build",
+    "test": "tsc -p tsconfig.test.json && node --test \".tmp-test/tests/*.test.js\"",
     "preview": "electron-vite preview",
     "dist:win": "electron-builder --win nsis --x64",
     "dist:dir": "electron-builder --win --dir"

@@ -234,6 +234,18 @@ export abstract class BaseAdapter {
   async ping(): Promise<boolean> { return true }
 }
 
+/** PostgreSQL pg_trigger.tgtype 位掩码解码：1=ROW 2=BEFORE 4=INSERT 8=DELETE 16=UPDATE 32=TRUNCATE 64=INSTEAD OF */
+export function pgTriggerTimingEvent(tgtype: number): { timing: string; event: string } {
+  const t = Number(tgtype) || 0
+  const timing = (t & 64) ? 'INSTEAD OF' : (t & 2) ? 'BEFORE' : 'AFTER'
+  const events: string[] = []
+  if (t & 4) events.push('INSERT')
+  if (t & 16) events.push('UPDATE')
+  if (t & 8) events.push('DELETE')
+  if (t & 32) events.push('TRUNCATE')
+  return { timing, event: events.join(' OR ') }
+}
+
 /** 把字段定义转成 DDL 片段（通用实现，方言差异由 quote / 自增语法参数控制） */
 /** 字段类型白名单：只允许 字母开头 + 可选 (数字[,数字]) + 可选 unsigned 等后缀，防止 DDL 注入 */
 function safeColumnType(t: string): string {
@@ -457,14 +469,37 @@ export function quoteIdent(name: string, quote = '"'): string {
   return `${quote}${String(name).replaceAll(quote, quote + quote)}${quote}`
 }
 
+export interface SplitOptions {
+  /**
+   * 字符串里反斜杠是否转义下一个字符（MySQL 默认 sql_mode 下 \' 是转义引号，不是字符串结束）。
+   * PostgreSQL 普通字符串 / SQLite / SQL Server 里反斜杠只是普通字符，传 false；
+   * PG 的 E'...' 串无论此项如何都按转义处理。缺省 true：备份还原等无方言上下文的
+   * 调用方面对的多是 MySQL 导出脚本，漏认 \' 会把语句切碎。
+   */
+  backslashEscapes?: boolean
+  /** # 是否是行注释（MySQL 是；PG 里 # 是运算符，MyBatis #{} 占位也不能吞） */
+  hashComment?: boolean
+}
+
+/** 引号前是不是独立的 E（PG E'...' 转义串） */
+function isEscapeStringPrefix(sql: string, quoteAt: number): boolean {
+  if (quoteAt < 1) return false
+  const e = sql[quoteAt - 1]
+  if (e !== 'E' && e !== 'e') return false
+  const before = sql[quoteAt - 2]
+  return before === undefined || !/[A-Za-z0-9_$]/.test(before)
+}
+
 /**
  * 语句切分：忽略单引号/双引号/反引号/方括号内的分隔符，忽略行注释与块注释内的分号，
  * 支持 PostgreSQL 美元引号。`delimiter` 可为多字符（MySQL 的 `DELIMITER $$`）。
  */
-export function smartSplit(sql: string, delimiter = ';'): string[] {
+export function smartSplit(sql: string, delimiter = ';', opts: SplitOptions = {}): string[] {
+  const backslashEscapes = opts.backslashEscapes !== false
   const parts: string[] = []
   let cur = ''
   let quote: string | null = null
+  let quoteEscapes = false
   let lineComment = false
   let blockComment = false
   let dollarTag: string | null = null
@@ -488,12 +523,16 @@ export function smartSplit(sql: string, delimiter = ';'): string[] {
     }
     if (quote) {
       cur += ch
+      // 反斜杠转义（MySQL \' / PG E'...'）：被转义的引号不结束字符串，
+      // 否则含转义引号的字面量会被误切成两条。反引号/方括号标识符不认反斜杠。
+      if (quoteEscapes && ch === '\\' && next !== undefined) { cur += next; i++; continue }
       if (ch === quote) {
         if (next === quote) { cur += quote; i++ } else quote = null
       }
       continue
     }
     if (ch === '-' && next === '-') { lineComment = true; cur += ch; continue }
+    if (opts.hashComment && ch === '#' && next !== '{') { lineComment = true; cur += ch; continue }
     if (ch === '/' && next === '*') { blockComment = true; cur += ch; continue }
     if (ch === '$') {
       // 自定义分隔符本身就是 $$（MySQL DELIMITER）时，别把它当成 PostgreSQL 美元引号，
@@ -504,8 +543,13 @@ export function smartSplit(sql: string, delimiter = ';'): string[] {
         if (m) { dollarTag = m[0]; cur += m[0]; i += m[0].length - 1; continue }
       }
     }
-    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; cur += ch; continue }
-    if (ch === '[') { quote = ']'; cur += ch; continue }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      quoteEscapes = ch !== '`' && (backslashEscapes || (ch === "'" && isEscapeStringPrefix(sql, i)))
+      cur += ch
+      continue
+    }
+    if (ch === '[') { quote = ']'; quoteEscapes = false; cur += ch; continue }
     // 多字符分隔符（DELIMITER $$ / //）：按整串比较，命中后跳过分隔符本身
     if (delimiter.length === 1 ? ch === delimiter : sql.startsWith(delimiter, i)) {
       if (delimiter.length > 1) i += delimiter.length - 1
@@ -524,8 +568,10 @@ export function smartSplit(sql: string, delimiter = ';'): string[] {
  * 不然 `-- 说明` 这种脚本会报 MySQL 1065 `Query was empty`。
  * 引号感知：`SELECT '--x'` 不会被误判成注释。
  */
-export function hasExecutableSql(text: string): boolean {
+export function hasExecutableSql(text: string, opts: SplitOptions = {}): boolean {
+  const backslashEscapes = opts.backslashEscapes !== false
   let quote: string | null = null
+  let quoteEscapes = false
   let lineComment = false
   let blockComment = false
   let dollarTag: string | null = null
@@ -535,15 +581,24 @@ export function hasExecutableSql(text: string): boolean {
     if (lineComment) { if (ch === '\n' || ch === '\r') lineComment = false; continue }
     if (blockComment) { if (ch === '*' && next === '/') { i++; blockComment = false } continue }
     if (dollarTag) { if (text.startsWith(dollarTag, i)) { i += dollarTag.length - 1; dollarTag = null } ; continue }
-    if (quote) { if (ch === quote) { if (next === quote) i++; else quote = null } ; continue }
+    if (quote) {
+      if (quoteEscapes && ch === '\\' && next !== undefined) { i++; continue }
+      if (ch === quote) { if (next === quote) i++; else quote = null }
+      continue
+    }
     if (ch === '-' && next === '-') { lineComment = true; i++; continue }
+    if (opts.hashComment && ch === '#' && next !== '{') { lineComment = true; i++; continue }
     if (ch === '/' && next === '*') { blockComment = true; i++; continue }
     if (ch === '$') {
       const m = /^\$[A-Za-z0-9_]*\$/.exec(text.slice(i))
       if (m) { dollarTag = m[0]; i += m[0].length - 1; continue }
     }
-    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue }
-    if (ch === '[') { quote = ']'; continue }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      quoteEscapes = ch !== '`' && (backslashEscapes || (ch === "'" && isEscapeStringPrefix(text, i)))
+      continue
+    }
+    if (ch === '[') { quote = ']'; quoteEscapes = false; continue }
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') continue
     return true
   }
@@ -561,16 +616,23 @@ export function hasExecutableSql(text: string): boolean {
  * 返回值已剔除纯注释语句。
  */
 export function splitStatements(sql: string, dialect?: string): string[] {
-  if (dialect === 'mssql') return splitByGo(sql)
+  // 反斜杠转义只有 MySQL 系默认开启；PG/SQLite/MSSQL 普通字符串里反斜杠是字面字符，
+  // 一律按转义处理会把含反斜杠结尾字面量的语句吞成一条。# 注释同理仅 MySQL 系。
+  const opts: SplitOptions = dialect === 'mysql' || dialect === 'mariadb'
+    ? { backslashEscapes: true, hashComment: true }
+    : dialect
+      ? { backslashEscapes: false }
+      : {}
+  if (dialect === 'mssql') return splitByGo(sql, opts)
   if (dialect === 'mysql' || dialect === 'mariadb') {
-    if (/^[ \t]*DELIMITER[ \t]+\S+/im.test(sql)) return splitByDelimiterDirective(sql)
+    if (/^[ \t]*DELIMITER[ \t]+\S+/im.test(sql)) return splitByDelimiterDirective(sql, opts)
     // 没有写 DELIMITER、但整段就是一条 CREATE PROCEDURE / FUNCTION / TRIGGER / EVENT：
     // 复合语句体里的分号不是语句分隔符，按分号拆只会得到 "…BEGIN SELECT 1" + "END" 两段，
     // 前一段必然语法错误，不能把「已执行 1/2 条语句」当成全部成功。
     // 服务端解析器本身认 BEGIN…END，整段发过去即可。
     if (MYSQL_COMPOUND_OBJECT.test(sql)) return [sql.trim()]
   }
-  return smartSplit(sql).filter(hasExecutableSql)
+  return smartSplit(sql, ';', opts).filter(s => hasExecutableSql(s, opts))
 }
 
 /** 整段是一条带 BEGIN…END 体的 MySQL 可编程对象（存储过程/函数/触发器/事件） */
@@ -580,25 +642,25 @@ const MYSQL_COMPOUND_OBJECT = /^\s*CREATE\s+(?:DEFINER\s*=\s*\S+\s+)?(?:PROCEDUR
  * SQL Server：`GO` 是批分隔符，批内仍用分号分隔语句。
  * `GO` 必须独占一行（允许前后空白与次数），字符串里的 "GO" 不受影响。
  */
-function splitByGo(sql: string): string[] {
+function splitByGo(sql: string, opts: SplitOptions = {}): string[] {
   const batches = sql.split(/^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:\r?\n|$)/im)
   const out: string[] = []
   for (const batch of batches) {
-    out.push(...smartSplit(batch, ';'))
+    out.push(...smartSplit(batch, ';', opts))
   }
-  return out.map(s => s.trim()).filter(s => s && hasExecutableSql(s))
+  return out.map(s => s.trim()).filter(s => s && hasExecutableSql(s, opts))
 }
 
 /** 把 `DELIMITER $$` 指令切开，每段用当时生效的分隔符再切 */
-function splitByDelimiterDirective(sql: string): string[] {
+function splitByDelimiterDirective(sql: string, opts: SplitOptions = {}): string[] {
   const chunks = sql.split(/^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*$/im)
   const out: string[] = []
   const first = chunks[0] ?? ''
-  out.push(...smartSplit(first, ';'))
+  out.push(...smartSplit(first, ';', opts))
   for (let i = 1; i < chunks.length; i += 2) {
     const delim = chunks[i] || ';'
     const seg = chunks[i + 1] ?? ''
-    out.push(...smartSplit(seg, delim))
+    out.push(...smartSplit(seg, delim, opts))
   }
-  return out.map(s => s.trim()).filter(s => s && hasExecutableSql(s))
+  return out.map(s => s.trim()).filter(s => s && hasExecutableSql(s, opts))
 }

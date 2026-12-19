@@ -1,9 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n, pluralize } from '../i18n'
 import { useStore, tableKey } from '../store/useStore'
-import type { DbObject } from '@shared/types'
+import { useShallow } from 'zustand/react/shallow'
+import type { DbObject, MaintainOp } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
+import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { InputDialog } from './InputDialog'
+import { TextViewDialog } from './TextViewDialog'
+import { copyToClipboard } from '../utils/clipboard'
 
 /**
  * 对象」窗格：在树里点「表 / 视图 / 函数 / …」分类后，
@@ -31,10 +36,13 @@ export function ObjectListPanel({ connId, database, category }: {
   category: string
 }) {
   const { t, lang } = useI18n()
-  const { toast, objectSel, setObjectSel } = useStore()
+  const { toast, objectSel, setObjectSel, treeRefreshToken } = useStore(useShallow(s => ({ toast: s.toast, objectSel: s.objectSel, setObjectSel: s.setObjectSel, treeRefreshToken: s.treeRefreshToken })))
   const [objs, setObjs] = useState<DbObject[] | null>(null)
   const [q, setQ] = useState('')
   const [busy, setBusy] = useState(false)
+  const [ctx, setCtx] = useState<{ x: number; y: number; obj: DbObject } | null>(null)
+  const [renameTarget, setRenameTarget] = useState<DbObject | null>(null)
+  const [textDlg, setTextDlg] = useState<{ title: string; text: string } | null>(null)
   // 加载慢才亮转圈：150ms 内返回的不闪一下（避免快速库出现「闪屏」）
   const [slow, setSlow] = useState(false)
   useEffect(() => {
@@ -49,9 +57,13 @@ export function ObjectListPanel({ connId, database, category }: {
   /** 英文名词按数量变形：1 Table / 5 Tables（词条里英文写单数） */
   const nounOf = (n: number) => pluralize(lang, n, t(meta.noun))
 
+  const loadStateRef = useRef({ inFlight: false, rerun: false })
   const load = async () => {
     // 启动时铺的那个空「对象」标签还没有连接/库，直接留空，别去打一个空查询
     if (!connId || !database) { setObjs([]); return }
+    // DDL 广播与 refreshTree 会先后触发两次刷新：合并成一次，在途时只记「再跑一遍」
+    if (loadStateRef.current.inFlight) { loadStateRef.current.rerun = true; return }
+    loadStateRef.current.inFlight = true
     setBusy(true)
     try {
       const all = await window.api.meta.objects(connId, database)
@@ -62,9 +74,22 @@ export function ObjectListPanel({ connId, database, category }: {
     } catch (e: any) {
       setObjs([])
       toast(t('加载对象失败：{msg}', { msg: String(e?.message || e) }), 'err')
-    } finally { setBusy(false) }
+    } finally {
+      setBusy(false)
+      loadStateRef.current.inFlight = false
+      if (loadStateRef.current.rerun) { loadStateRef.current.rerun = false; void load() }
+    }
   }
   useEffect(() => { setObjs(null); void load() }, [connId, database, category])
+  // 新建/删除/改名等 DDL 成功后主进程广播 tree:invalidated，main 转成 treeRefreshToken；
+  // 本列表有独立缓存，必须跟着重读，否则新建表要手动刷新才出现（问题 11）。
+  const loadRef = useRef(load); loadRef.current = load
+  const firstTokenRef = useRef(treeRefreshToken)
+  useEffect(() => {
+    if (treeRefreshToken === firstTokenRef.current) return
+    void loadRef.current()
+  }, [treeRefreshToken])
+  useEffect(() => window.api.onTreeInvalidated(() => { void loadRef.current() }), [])
 
   const list = useMemo(() => {
     const kw = q.trim().toLowerCase()
@@ -129,18 +154,73 @@ export function ObjectListPanel({ connId, database, category }: {
     useStore.getState().setInfo(true, { connId, database, table: o.name })
   }
 
-  const design = () => {
-    if (!picked) return
-    const name = picked.name
-    window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table: name } }))
+  const design = (target: DbObject | null = picked) => {
+    if (!target) return
+    if (isRoutine) { void openObject(target); return }
+    window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table: target.name } }))
   }
 
-  const drop = async () => {
-    if (!picked) return
-    if (!(await confirmOk({ tone: 'warning', message: (t('确定删除 {name} 吗？此操作不可撤销。', { name: picked.name })) }))) return
-    const r = await window.api.object.dropObject(connId, database, picked.kind, picked.name)
+  const drop = async (target: DbObject | null = picked) => {
+    if (!target) return
+    if (!(await confirmOk({ tone: 'warning', message: t('确定删除 {name} 吗？此操作不可撤销。', { name: target.name }) }))) return
+    const r = await window.api.object.dropObject(connId, database, target.kind, target.name)
     if (r.ok) { toast(t('已删除'), 'ok'); setObjectSel(null); await load() }
     else toast(r.message, 'err')
+  }
+
+  const truncate = async (target: DbObject) => {
+    if (!(await confirmOk({ tone: 'warning', message: t('确认清空表 {name} 的全部记录？', { name: target.name }) }))) return
+    const r = await window.api.object.truncateObject(connId, database, target.kind, target.name)
+    if (r.ok) { toast(t('已清空数据'), 'ok'); await load() } else toast(r.message, 'err')
+  }
+
+  const rename = async (target: DbObject, next: string) => {
+    if (!next || next === target.name) return
+    const r = await window.api.object.renameObject(connId, database, target.kind, target.name, next)
+    if (r.ok) {
+      toast(t('已重命名'), 'ok')
+      setObjectSel({ connId, db: database, category, name: next })
+      await load()
+    } else toast(r.message, 'err')
+  }
+
+  /** 表维护（检查/优化/分析/修复）：优化与修复会改表/锁表，先危险确认；结果逐行展示 */
+  const maintain = async (target: DbObject, op: MaintainOp) => {
+    const label = op === 'check' ? t('检查表') : op === 'optimize' ? t('优化表') : op === 'analyze' ? t('分析表') : t('修复表')
+    if ((op === 'optimize' || op === 'repair')
+      && !(await confirmOk({ tone: 'warning', message: t('确定要对表 {name} 执行「{op}」吗？该操作可能锁表，请避开业务高峰。', { name: target.name, op: label }) }))) return
+    setBusy(true)
+    try {
+      const r = await window.api.object.maintainTable(connId, database, target.name, op)
+      if (!r.ok) { toast(r.message, 'err'); return }
+      toast(r.message, 'ok')
+      setTextDlg({ title: `${label} · ${target.name}`, text: [...(r.sql || []), '', ...(r.lines || [])].join('\n') })
+      await load()
+    } catch (e: any) { toast(String(e?.message || e), 'err') } finally { setBusy(false) }
+  }
+
+  const rowMenu = (o: DbObject): ContextMenuItem[] => {
+    const items: ContextMenuItem[] = [
+      { id: 'open', label: t('打开'), icon: 'play', onClick: () => void openObject(o) }
+    ]
+    if (!isKey) items.push({ id: 'design', label: isRoutine ? t('编辑') : t('设计表'), icon: 'edit', onClick: () => design(o) })
+    if (o.kind === 'table') items.push({
+      id: 'maintain', label: t('维护'), icon: 'settings', children: [
+        { id: 'm.check', label: t('检查表'), onClick: () => void maintain(o, 'check') },
+        { id: 'm.optimize', label: t('优化表'), onClick: () => void maintain(o, 'optimize') },
+        { id: 'm.analyze', label: t('分析表'), onClick: () => void maintain(o, 'analyze') },
+        { id: 'm.repair', label: t('修复表'), onClick: () => void maintain(o, 'repair') }
+      ]
+    })
+    items.push({ kind: 'sep' })
+    if (!isRoutine) items.push({ id: 'new', label: t('新建{name}', { name: nounOf(1) }), icon: 'plus', onClick: () => window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table: '', category } })) })
+    items.push({ id: 'copyName', label: t('复制名称'), icon: 'copy', onClick: () => void copyToClipboard(o.name, t('已复制到剪贴板')) })
+    if (!isRoutine && !isKey) items.push({ id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => setRenameTarget(o) })
+    items.push({ id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void load() })
+    items.push({ kind: 'sep' })
+    if (o.kind === 'table' || o.kind === 'collection') items.push({ id: 'truncate', label: t('截断表'), icon: 'warning', danger: true, onClick: () => void truncate(o) })
+    items.push({ id: 'drop', label: t('删除'), icon: 'trash', danger: true, onClick: () => void drop(o) })
+    return items
   }
 
   //启动时主区就是一个空「对象」窗格（动作按钮全灰），这里保持一致的空白态
@@ -165,7 +245,7 @@ export function ObjectListPanel({ connId, database, category }: {
   return <div className="objlist">
     <div className="objlist-bar">
       <button className="tb-btn" disabled={!picked} onClick={() => picked && void openObject(picked)}><Icon name="play" size={13} /> {t('打开')}</button>
-      {!isKey && <button className="tb-btn" onClick={design} disabled={!picked} title={t('打开选中对象的设计器')}><Icon name="edit" size={13} /> {isRoutine ? t('编辑') : t('设计') + nounOf(1)}</button>}
+      {!isKey && <button className="tb-btn" onClick={() => design()} disabled={!picked} title={t('打开选中对象的设计器')}><Icon name="edit" size={13} /> {isRoutine ? t('编辑') : t('设计') + nounOf(1)}</button>}
       {!isKey && <button className="tb-btn" onClick={() => window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table: '', category } }))}>
         <Icon name="plus" size={13} /> {t('新建{name}', { name: nounOf(1) })}
       </button>}
@@ -193,6 +273,7 @@ export function ObjectListPanel({ connId, database, category }: {
       {list.map(o => <div key={`${o.kind}::${o.name}`}
         className={`objlist-row ${sel === o.name ? 'selected' : ''}`}
         onClick={() => setObjectSel({ connId, db: database, category, name: o.name })}
+        onContextMenu={e => { e.preventDefault(); setObjectSel({ connId, db: database, category, name: o.name }); setCtx({ x: e.clientX, y: e.clientY, obj: o }) }}
         onDoubleClick={() => void openObject(o)}
         title={`${o.name}${o.meta?.comment ? ' · ' + o.meta.comment : ''}`}>
         <span className="ol-name"><Icon name={meta.icon} size={13} color={meta.color} /> {o.name}</span>
@@ -203,6 +284,11 @@ export function ObjectListPanel({ connId, database, category }: {
       </div>)}
     </div>
 
+    {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={rowMenu(ctx.obj)} onClose={() => setCtx(null)} />}
+    {renameTarget && <InputDialog title={t('重命名')} defaultValue={renameTarget.name}
+      onClose={() => setRenameTarget(null)}
+      onConfirm={v => { const target = renameTarget; setRenameTarget(null); void rename(target, v) }} />}
+    {textDlg && <TextViewDialog title={textDlg.title} text={textDlg.text} onClose={() => setTextDlg(null)} />}
     <div className="objlist-foot">
       <span>{t('{n} 个{name}', { n: list.length, name: nounOf(list.length) })}</span>
       <div style={{ flex: 1 }} />

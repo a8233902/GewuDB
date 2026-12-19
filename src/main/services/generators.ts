@@ -1,7 +1,8 @@
 import { log } from './log'
-import type { ColumnMeta, ForeignKeyMeta, GeneratorConfig, GeneratorType } from '../../shared/types'
-import type { BaseAdapter } from '../db/base'
+import type { ColumnMeta, DbType, ForeignKeyMeta, GeneratorConfig, GeneratorType } from '../../shared/types'
+import { quoteIdent, type BaseAdapter } from '../db/base'
 import { bi } from '../../shared/i18n'
+import { effectiveSequenceMin } from '../../shared/generator-meta'
 
 /**
  * 数据生成器引擎。
@@ -303,6 +304,27 @@ export function generateRows(count: number, configs: GeneratorConfig[], ctx: Gen
     rows.push(row)
   }
   return rows
+}
+
+/**
+ * 追加模式下校准序列列起点（预览与实际生成共用，保证预览样例与实际写入一致）：
+ * 用户设的最小值优先，仅当会与现有最大值撞号时才抬高（见 effectiveSequenceMin）。
+ * 直接改 configs 的 min；查不到最大值（空表/不可比较）时沿用用户设定。
+ */
+export async function applySequenceStarts(
+  adapter: BaseAdapter, database: string, table: string,
+  configs: GeneratorConfig[], connType: DbType
+): Promise<void> {
+  if (connType === 'mongodb' || connType === 'redis') return
+  const q = (s: string) => quoteIdent(s, connType === 'mysql' || connType === 'mariadb' ? '`' : '"')
+  for (const c of configs) {
+    if (c.type !== 'sequence') continue
+    try {
+      const r = await adapter.query(`SELECT MAX(${q(c.column)}) AS m FROM ${q(database)}.${q(table)}`, database)
+      const cur = Number((r.rows?.[0] as any)?.m)
+      c.min = effectiveSequenceMin(c.min, c.step, Number.isFinite(cur) ? cur : null)
+    } catch (e) { log.warn('generators', e); /* 空表 / 不可比较的列：沿用用户起点 */ }
+  }
 }
 
 /** 载入外键候选值（用分页接口取，避免方言差异） */

@@ -8,11 +8,11 @@ import type { BaseAdapter } from '../db/base'
 import { quoteIdent, smartSplit } from '../db/base'
 import { store } from './store'
 import { bi } from '../../shared/i18n'
-import { createContext, generateRows, loadForeignRefs, recommendAll } from './generators'
+import { applySequenceStarts, createContext, generateRows, loadForeignRefs, recommendAll } from './generators'
 import { compareStructures, foreignKeyStatements, indexStatements, tablePlan } from './structure'
 import { stripSqlComments } from './restore'
-import { readTableFile, toTsvText, toXmlText } from './tabular'
-import { applyExcelTemporalCells } from './exporters'
+import { readTableFile, tsvChunks, xmlChunks } from './tabular'
+import { streamTextChunks, writeRowsToFileAsync } from './exporters'
 import { isNb3Name, packNb3, readBackupBody, readNb3Meta, type Nb3Entry, type Nb3Meta } from './nb3'
 import { formatMySqlDdl, mysqlViewCreate, numericVersion, routineCreate, triggerCreate } from './ddlFormat'
 
@@ -428,23 +428,23 @@ export class JobEngine {
       return out
     })
     this.p(id, bi('写入文件', 'Writing file'), 1, 2, bi(`${r.rowCount} 行${picked ? `（${picked.length} 列）` : ''}`, `${r.rowCount} rows${picked ? ` (${picked.length} columns)` : ''}`))
-    const XLSX = require('xlsx')
     // 以用户选的格式为准，扩展名只作兜底：用户在保存对话框把文件命名成 .sql / .dat 时，
     // 未知格式一律按 xlsx 处理前先落到「格式」上。
     const fmt = String(cfg.format || '').toLowerCase()
     const ext = (cfg.filePath || '').toLowerCase().split('.').pop() || ''
-    const kind = ['xlsx', 'csv', 'tsv', 'json', 'xml', 'sql'].includes(fmt) ? fmt : ext
+    const kind = ['xlsx', 'csv', 'tsv', 'json', 'xml', 'sql', 'markdown'].includes(fmt) ? fmt : ext === 'md' ? 'markdown' : ext
+    // 异步流式写出（Top12 #8）：分片序列化 + 流式落盘 / xlsx worker，
+    // 不再同步阻塞主进程事件循环冻结整个应用
     if (kind === 'xml') {
-      writeFileSync(cfg.filePath!, toXmlText(rows), 'utf8')
+      await streamTextChunks(cfg.filePath!, xmlChunks(rows))
     } else if (kind === 'tsv' || kind === 'txt') {
-      writeFileSync(cfg.filePath!, toTsvText(rows), 'utf8')
+      await streamTextChunks(cfg.filePath!, tsvChunks(rows))
     } else if (kind === 'csv') {
-      const wb = XLSX.utils.book_new()
-      const ws = XLSX.utils.json_to_sheet(rows)
-      XLSX.utils.book_append_sheet(wb, ws, 'Sheet1')
-      XLSX.writeFile(wb, cfg.filePath!, { bookType: 'csv' })
+      await writeRowsToFileAsync(cfg.filePath!, rows, 'csv', cfg.sourceTable || 'Sheet1')
     } else if (kind === 'json') {
-      writeFileSync(cfg.filePath!, JSON.stringify(rows, null, 2), 'utf8')
+      await writeRowsToFileAsync(cfg.filePath!, rows, 'json', cfg.sourceTable || 'result')
+    } else if (kind === 'markdown') {
+      await writeRowsToFileAsync(cfg.filePath!, rows, 'markdown', cfg.sourceTable || 'result')
     } else if (kind === 'sql') {
       // 导出为 INSERT 脚本（用户在保存对话框里显式给了 .sql 时不再产出二进制）
       const src = store.listConnections().find(c => c.id === cfg.sourceConnId)
@@ -452,16 +452,17 @@ export class JobEngine {
       const q = SQL_TYPES[type] || ((s: string) => s)
       const cols = (r.columns?.length ? r.columns : Object.keys(rows[0] || {})) as string[]
       const table = q(cfg.sourceTable || 'export')
-      const body = rows.length
-        ? rows.map(x => `(${cols.map(cl => sqlLiteral(x[cl], type)).join(', ')})`).join(',\n')
-        : ''
-      writeFileSync(cfg.filePath!, `INSERT INTO ${table} (${cols.map(q).join(', ')}) VALUES\n${body};\n`, 'utf8')
+      const sqlChunks = async function* (): AsyncGenerator<string> {
+        yield `INSERT INTO ${table} (${cols.map(q).join(', ')}) VALUES\n`
+        for (let i = 0; i < rows.length; i += 2000) {
+          yield (i ? ',\n' : '') + rows.slice(i, i + 2000)
+            .map(x => `(${cols.map(cl => sqlLiteral(x[cl], type)).join(', ')})`).join(',\n')
+        }
+        yield ';\n'
+      }
+      await streamTextChunks(cfg.filePath!, sqlChunks())
     } else {
-      const wb = XLSX.utils.book_new()
-      const ws = XLSX.utils.json_to_sheet(rows)
-      applyExcelTemporalCells(XLSX, ws, rows, colTypes)
-      XLSX.utils.book_append_sheet(wb, ws, cfg.sourceTable || 'Sheet1')
-      XLSX.writeFile(wb, cfg.filePath!, { bookType: 'xlsx' })
+      await writeRowsToFileAsync(cfg.filePath!, rows, 'xlsx', cfg.sourceTable || 'Sheet1', undefined, colTypes)
     }
     this.p(id, bi('完成', 'Completed'), 2, 2, bi(`已导出 ${r.rowCount} 行到 ${cfg.filePath}`, `Exported ${r.rowCount} rows to ${cfg.filePath}`), true)
   }
@@ -1007,17 +1008,10 @@ export class JobEngine {
     if (opts.truncate) {
       this.p(id, bi('清空目标表', 'Clearing target table'), 0, total, table)
       await a.truncateObject(db, conn.type === 'mongodb' ? 'collection' : 'table', table)
-    } else if (conn.type !== 'mongodb') {
-      // 追加模式：自增 / 序列列必须接着现有最大值，否则第一批就撞主键
-      const q = SQL_TYPES[conn.type] || ((s: string) => s)
-      for (const c of configs) {
-        if (c.type !== 'sequence') continue
-        try {
-          const r = await a.query(`SELECT MAX(${q(c.column)}) AS m FROM ${q(db)}.${q(table)}`, db)
-          const cur = Number((r.rows?.[0] as any)?.m) || 0
-          if (cur > 0) c.min = cur + (c.step ?? 1)
-        } catch (e) { log.warn('jobs', e); /* 空表 / 不可比较的列：沿用默认起点 */ }
-      }
+    } else {
+      // 追加模式：序列起点 = max(用户最小值, 现有最大值 + 步长)。
+      // 旧逻辑无条件用 MAX+步长覆盖，用户设最小值 101 实际却从 7 开始（预览还显示 101）。
+      await applySequenceStarts(a, db, table, configs, conn.type)
     }
 
     const batchSize = Math.min(2000, Math.max(50, Number(opts.batchSize) || 500))

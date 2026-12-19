@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs'
+import { writeFileSync, createWriteStream } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
 
 export type ExportFormat = 'csv' | 'json' | 'xlsx' | 'sql' | 'markdown'
 
@@ -61,7 +62,7 @@ function excelSerialOf(parts: { y: number; mo: number; d: number; h: number; mi:
  * 而不是纯文本——这样在 Excel 里能排序、筛选、按日期格式显示。
  * DATE 列用 yyyy-mm-dd，DATETIME 列用 yyyy-mm-dd hh:mm:ss；无法识别/带时区的值保持文本。
  */
-export function applyExcelTemporalCells(XLSX: any, ws: any, rows: Array<Record<string, any>>, columnTypes?: Record<string, string>): void {
+export function applyExcelTemporalCells(XLSX: any, ws: any, rows: Array<Record<string, any>>, columnTypes?: Record<string, string>, rowOffset = 0): void {
   if (!columnTypes || !rows.length) return
   const cols = Object.keys(rows[0] || {})
   cols.forEach((col, c) => {
@@ -75,7 +76,7 @@ export function applyExcelTemporalCells(XLSX: any, ws: any, rows: Array<Record<s
       if (!parts) continue
       const serial = excelSerialOf(parts)
       if (serial == null) continue
-      const addr = XLSX.utils.encode_cell({ r: i + 1, c })
+      const addr = XLSX.utils.encode_cell({ r: rowOffset + i + 1, c })
       const old = ws[addr]
       ws[addr] = { t: 'n', v: serial, z: fmt, ...(old && old.s ? { s: old.s } : {}) }
     }
@@ -158,21 +159,30 @@ function cleanRow(row: Record<string, any>): Record<string, any> {
   return out
 }
 
-/** CSV 文本（RFC 4180：含逗号/引号/换行的字段整体加引号） */
+/**
+ * CSV 单元格（RFC 4180：含逗号/引号/换行的字段整体加引号）。
+ * 空串与 NULL 必须可区分（往返保真）：NULL 写成不带引号的空字段，
+ * 空串写成带引号的 `""`；导入端（tabular.parseDelimited）按此还原。
+ */
+export function csvCell(v: any): string {
+  if (v === null || v === undefined) return ''
+  const s = v instanceof Date ? v.toISOString().slice(0, 19).replace('T', ' ') : String(v)
+  if (s === '') return '""'
+  return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
+}
+
+/** CSV 文本 */
 function toCsv(data: Array<Record<string, any>>): string {
   if (!data.length) return ''
   const cols = Object.keys(data[0])
-  const esc = (v: any) => {
-    const s = v === null || v === undefined ? '' : String(v)
-    return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
-  }
-  const lines = [cols.map(esc).join(',')]
-  for (const r of data) lines.push(cols.map(c => esc(r[c])).join(','))
+  const lines = [cols.map(csvCell).join(',')]
+  for (const r of data) lines.push(cols.map(c => csvCell(r[c])).join(','))
   return lines.join('\r\n')
 }
 
 function sqlLiteral(v: any): string {
-  if (v === null || v === undefined || v === '') return 'NULL'
+  // 空串是合法字符串值，必须写成 ''，不能与 NULL 混同（往返语义丢失）
+  if (v === null || v === undefined) return 'NULL'
   if (typeof v === 'number' || typeof v === 'boolean') return String(v)
   return `'${String(v).replaceAll("'", "''")}'`
 }
@@ -192,10 +202,233 @@ function identQuoter(dialect?: string): (n: string) => string {
   return n => '`' + n.replaceAll('`', '``') + '`'
 }
 
+/** Markdown 单元格：NULL 显式写 NULL（与空串区分），竖线转义，换行压成 <br> 不撑破表格 */
+export function markdownCell(v: any): string {
+  if (v === null || v === undefined) return 'NULL'
+  return String(v).replaceAll('|', '\\|').replace(/\r\n|\r|\n/g, '<br>')
+}
+
 function toMarkdown(rows: Array<Record<string, any>>, title: string): string {
   if (!rows.length) return `# ${title}\n\n(no rows)`
   const cols = Object.keys(rows[0])
-  const lines = [`# ${title}`, '', `| ${cols.join(' | ')} |`, `| ${cols.map(() => '---').join(' | ')} |`]
-  for (const r of rows) lines.push(`| ${cols.map(c => String(r[c] ?? '').replaceAll('|', '\\|')).join(' | ')} |`)
+  const lines = [`# ${title}`, '', `| ${cols.map(markdownCell).join(' | ')} |`, `| ${cols.map(() => '---').join(' | ')} |`]
+  for (const r of rows) lines.push(`| ${cols.map(c => markdownCell(r[c])).join(' | ')} |`)
   return lines.join('\n')
+}
+
+/* ================= 异步流式导出（Top12 #8） =================
+ * 旧 writeRowsToFile 全同步：10 万行 xlsx 在主进程冻结数秒，期间所有 IPC 无响应。
+ * 新路径：文本格式分片序列化 + createWriteStream 流式落盘，每片后 setImmediate
+ * 让出事件循环；xlsx 分片建表，大表再把「建表+压缩写出」整体放进 worker_thread
+ * （行数据分片 postMessage，避免一次性结构化克隆阻塞主进程），worker 不可用
+ * （如 asar 内 require 失败）时自动回落分片建表 + 异步写文件。 */
+
+const EXPORT_CHUNK = 2000
+/** 超过该行数 xlsx 走 worker；小表 worker 启动/克隆开销不划算 */
+const XLSX_WORKER_MIN_ROWS = 5000
+const yieldLoop = () => new Promise<void>(r => setImmediate(r))
+
+/** 分片写文本流：chunks 为惰性生成器，每片写完让出事件循环并处理背压 */
+export async function streamTextChunks(filePath: string, chunks: AsyncGenerator<string>): Promise<void> {
+  const ws = createWriteStream(filePath, { encoding: 'utf8' })
+  let failed: Error | null = null
+  ws.once('error', e => { failed = e })
+  try {
+    for await (const chunk of chunks) {
+      if (failed) throw failed
+      if (!ws.write(chunk)) await new Promise<void>(res => ws.once('drain', res))
+      await yieldLoop()
+    }
+    await new Promise<void>(res => ws.end(() => res()))
+    if (failed) throw failed
+  } catch (e) { ws.destroy(); throw e }
+}
+
+async function* textChunks(rows: Array<Record<string, any>>, format: string, tableName: string, dialect?: string): AsyncGenerator<string> {
+  const cols = rows.length ? Object.keys(rows[0]) : []
+  if (format === 'json') {
+    if (!rows.length) { yield '[]'; return }
+    yield '[\n'
+    for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
+      const part = rows.slice(i, i + EXPORT_CHUNK)
+        .map(r => JSON.stringify(r, null, 2).split('\n').map(l => '  ' + l).join('\n')).join(',\n')
+      yield (i ? ',\n' : '') + part
+    }
+    yield '\n]'
+    return
+  }
+  if (format === 'markdown') {
+    yield `# ${tableName}\n\n`
+    if (!rows.length) { yield '(no rows)'; return }
+    yield `| ${cols.map(markdownCell).join(' | ')} |\n| ${cols.map(() => '---').join(' | ')} |`
+    for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
+      yield '\n' + rows.slice(i, i + EXPORT_CHUNK)
+        .map(r => `| ${cols.map(c => markdownCell(r[c])).join(' | ')} |`).join('\n')
+    }
+    return
+  }
+  if (format === 'sql') {
+    const q = identQuoter(dialect)
+    for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
+      yield (i ? '\n' : '') + rows.slice(i, i + EXPORT_CHUNK)
+        .map(r => `INSERT INTO ${q(tableName)} (${cols.map(q).join(', ')}) VALUES (${cols.map(c => sqlLiteral(r[c])).join(', ')});`).join('\n')
+    }
+    return
+  }
+  // csv（带 BOM，与同步版一致；空串写 ""、NULL 写空字段，见 csvCell）
+  if (!rows.length) return
+  yield '\ufeff' + cols.map(csvCell).join(',')
+  for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
+    yield '\r\n' + rows.slice(i, i + EXPORT_CHUNK).map(r => cols.map(c => csvCell(r[c])).join(',')).join('\r\n')
+  }
+}
+
+/** 分片建表（进程内回落路径）：sheet_add_json 分段追加，段间让出事件循环 */
+async function buildWorkbookChunked(XLSX: any, rows: Array<Record<string, any>>, tableName: string, columnTypes?: Record<string, string>): Promise<any> {
+  const wb = XLSX.utils.book_new()
+  const ws: any = {}
+  if (!rows.length) {
+    XLSX.utils.sheet_add_json(ws, [], { cellDates: true })
+  }
+  for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
+    const part = rows.slice(i, i + EXPORT_CHUNK)
+    XLSX.utils.sheet_add_json(ws, part, i === 0 ? { cellDates: true } : { cellDates: true, skipHeader: true, origin: i + 1 })
+    applyExcelTemporalCells(XLSX, ws, part, columnTypes, i)
+    await yieldLoop()
+  }
+  applyLayout(XLSX, ws, rows)
+  XLSX.utils.book_append_sheet(wb, ws, sheetName(tableName))
+  return wb
+}
+
+/**
+ * worker 内执行的 xlsx 导出代码（eval 注入，避免打包后 worker 文件路径问题）。
+ * 日期单元格转换逻辑与 applyExcelTemporalCells 等价（worker 无法 import 本模块，
+ * 故内嵌一份精简实现；改时间列规则时两处同步）。
+ */
+const XLSX_WORKER_CODE = `
+const { parentPort, workerData } = require('node:worker_threads')
+const XLSX = require(workerData.xlsxPath)
+const rows = []
+parentPort.on('message', m => {
+  if (m.type === 'rows') { for (const r of m.rows) rows.push(r); return }
+  if (m.type !== 'done') return
+  try {
+    const ws = {}
+    const CH = 5000
+    const kindOf = t => {
+      const norm = String(t || '').trim().toLowerCase()
+      if (!norm) return null
+      const base = norm.split(/[(: ]/)[0] || ''
+      if (base === 'datetimeoffset' || base === 'timestamptz') return null
+      if (base === 'timestamp' && /with (local )?time zone/.test(norm)) return null
+      if (['date','date32','daten'].includes(base)) return 'date'
+      if (['datetime','datetime2','datetime4','datetime64','datetimen','smalldatetime','timestamp','timestampdty'].includes(base) || base.startsWith('timestamp_')) return 'datetime'
+      return null
+    }
+    const serialOf = raw => {
+      const text = String(raw).trim()
+      let y,mo,d,h=0,mi=0,s=0,ms=0
+      if (/^\\d{10}$/.test(text) || /^\\d{13}$/.test(text)) {
+        const dt = new Date(text.length === 10 ? Number(text)*1000 : Number(text))
+        y=dt.getFullYear(); if (y<1970||y>2100) return null
+        mo=dt.getMonth()+1; d=dt.getDate(); h=dt.getHours(); mi=dt.getMinutes(); s=dt.getSeconds(); ms=dt.getMilliseconds()
+      } else {
+        const mm = /^(\\d{4})[-\\/](\\d{1,2})[-\\/](\\d{1,2})(?:[ T](\\d{1,2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,9}))?)?)?$/.exec(text)
+        if (!mm) return null
+        y=+mm[1]; mo=+mm[2]; d=+mm[3]; h=+(mm[4]||0); mi=+(mm[5]||0); s=+(mm[6]||0)
+        ms = mm[7] ? Number(mm[7].slice(0,3).padEnd(3,'0')) : 0
+        const chk = new Date(Date.UTC(y,mo-1,d,h,mi,s,ms))
+        if (chk.getUTCFullYear()!==y||chk.getUTCMonth()!==mo-1||chk.getUTCDate()!==d||chk.getUTCHours()!==h||chk.getUTCMinutes()!==mi||chk.getUTCSeconds()!==s) return null
+      }
+      if (y < 1900) return null
+      let serial = (Date.UTC(y,mo-1,d,h,mi,s,ms) - Date.UTC(1899,11,31)) / 86400000
+      if (y > 1900 || (y === 1900 && mo >= 3)) serial += 1
+      return serial
+    }
+    const cols = rows.length ? Object.keys(rows[0]) : []
+    const temporal = cols.map(c => workerData.columnTypes ? kindOf(workerData.columnTypes[c]) : null)
+    if (!rows.length) XLSX.utils.sheet_add_json(ws, [], { cellDates: true })
+    for (let i = 0; i < rows.length; i += CH) {
+      const part = rows.slice(i, i + CH)
+      XLSX.utils.sheet_add_json(ws, part, i === 0 ? { cellDates: true } : { cellDates: true, skipHeader: true, origin: i + 1 })
+      cols.forEach((c, ci) => {
+        const kind = temporal[ci]; if (!kind) return
+        const fmt = kind === 'date' ? 'yyyy-mm-dd' : 'yyyy-mm-dd hh:mm:ss'
+        part.forEach((r, ri) => {
+          if (typeof r[c] !== 'string') return
+          const serial = serialOf(r[c]); if (serial == null) return
+          const addr = XLSX.utils.encode_cell({ r: i + ri + 1, c: ci })
+          const old = ws[addr]
+          ws[addr] = { t: 'n', v: serial, z: fmt, ...(old && old.s ? { s: old.s } : {}) }
+        })
+      })
+    }
+    if (workerData.cols) ws['!cols'] = workerData.cols
+    if (workerData.autofilter) ws['!autofilter'] = workerData.autofilter
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, workerData.sheet)
+    XLSX.writeFile(wb, workerData.filePath, { bookType: 'xlsx', cellDates: true })
+    parentPort.postMessage({ ok: true })
+  } catch (e) { parentPort.postMessage({ ok: false, error: String(e && e.message || e) }) }
+})
+`
+
+async function writeXlsxInWorker(filePath: string, rows: Array<Record<string, any>>, tableName: string, columnTypes?: Record<string, string>): Promise<void> {
+  const { Worker } = await import('node:worker_threads')
+  const XLSX = require('xlsx')
+  // 列宽/筛选只看前 500 行，主进程算好传给 worker（与 applyLayout 一致）
+  const probe: any = {}
+  applyLayout(XLSX, probe, rows)
+  const worker = new Worker(XLSX_WORKER_CODE, {
+    eval: true,
+    workerData: {
+      xlsxPath: require.resolve('xlsx'), filePath, sheet: sheetName(tableName),
+      columnTypes: columnTypes || null, cols: probe['!cols'] || null, autofilter: probe['!autofilter'] || null
+    }
+  })
+  try {
+    const done = new Promise<void>((res, rej) => {
+      worker.once('message', (m: any) => m?.ok ? res() : rej(new Error(m?.error || 'xlsx worker failed')))
+      worker.once('error', rej)
+      worker.once('exit', code => { if (code !== 0) rej(new Error(`xlsx worker exit ${code}`)) })
+    })
+    // 分片发送：一次性 postMessage 10 万行结构化克隆会阻塞主进程数百 ms
+    for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
+      worker.postMessage({ type: 'rows', rows: rows.slice(i, i + EXPORT_CHUNK) })
+      await yieldLoop()
+    }
+    worker.postMessage({ type: 'done' })
+    await done
+  } finally {
+    await worker.terminate().catch(() => { /* 已退出 */ })
+  }
+}
+
+/** 异步流式导出：主进程事件循环不再被整表序列化/写盘冻结（Top12 #8） */
+export async function writeRowsToFileAsync(filePath: string, rows: Array<Record<string, any>>, format: ExportFormat, tableName = 'result', dialect?: string, columnTypes?: Record<string, string>): Promise<void> {
+  const ext = (filePath.toLowerCase().split('.').pop() || format) as string
+  const kind = format === 'json' || ext === 'json' ? 'json'
+    : format === 'markdown' || ext === 'md' ? 'markdown'
+    : format === 'sql' || ext === 'sql' ? 'sql'
+    : format === 'csv' || ext === 'csv' ? 'csv' : 'xlsx'
+  // cleanRow 也分片做，避免大表 map 一次占满事件循环
+  const data: Array<Record<string, any>> = new Array(rows.length)
+  for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
+    const end = Math.min(rows.length, i + EXPORT_CHUNK)
+    for (let j = i; j < end; j++) data[j] = cleanRow(rows[j])
+    if (end < rows.length) await yieldLoop()
+  }
+  if (kind !== 'xlsx') {
+    await streamTextChunks(filePath, textChunks(data, kind, tableName, dialect))
+    return
+  }
+  if (data.length >= XLSX_WORKER_MIN_ROWS) {
+    try { await writeXlsxInWorker(filePath, data, tableName, columnTypes); return }
+    catch { /* worker 不可用（如 asar 内 require 失败）回落进程内分片建表 */ }
+  }
+  const XLSX = require('xlsx')
+  const wb = await buildWorkbookChunked(XLSX, data, tableName, columnTypes)
+  const buf: Buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'buffer', cellDates: true })
+  await writeFile(filePath, buf)
 }

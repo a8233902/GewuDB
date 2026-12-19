@@ -23,6 +23,7 @@ import { ContextMenu } from './components/ContextMenu'
 import { InputDialog } from './components/InputDialog'
 import { SaveQueryDialog } from './components/SaveQueryDialog'
 import { ConfirmHost, confirmAction } from './components/ConfirmDialog'
+import { ToastHost } from './components/ToastHost'
 import { BackupPanel } from './components/BackupPanel'
 import { ObjectListPanel } from './components/ObjectListPanel'
 import { WelcomeScreen } from './components/WelcomeScreen'
@@ -32,10 +33,12 @@ import { isDirty } from './utils/dirty'
 import { getFocusArea } from './utils/uiFocus'
 import type { ConnectionConfig, HistoryEntry, UpdateCheckResult } from '@shared/types'
 import { useStore } from './store/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { useI18n, pluralize } from './i18n'
 import { applyAppearance, watchSystemTheme } from './appearance'
-import { resolveShortcuts, matchCombo } from './shortcuts'
+import { resolveShortcuts, matchCombo, EDITOR_ONLY_SHORTCUTS } from './shortcuts'
 import { copyToClipboard } from './utils/clipboard'
+import { useEscClose } from './utils/useEscClose'
 import './styles.css'
 
 /**
@@ -70,10 +73,17 @@ function CopyToastHost() {
   </div>
 }
 
+/** 状态栏空切片共享常量：selector 返回新 {} 会让 useShallow 每次都判定变化 */
+const EMPTY_STATUS: Record<string, never> = {}
+
 export default function App() {
-  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, noticeHistory, clearNoticeHistory, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore()
-  /** 状态栏「消息历史」浮层：toast 4 秒消失后仍可回看最近的提示 */
-  const [msgHistoryOpen, setMsgHistoryOpen] = useState(false)
+  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, noticeHistory, clearNoticeHistory, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore(useShallow(s => ({ tabs: s.tabs, activeTab: s.activeTab, setActiveTab: s.setActiveTab, closeTab: s.closeTab, closeAllTabs: s.closeAllTabs, addTab: s.addTab, updateTab: s.updateTab, tree: s.tree, connections: s.connections, connectedIds: s.connectedIds,
+    // 状态栏隔离（组D 10）：只订阅当前标签那份状态，后台标签计时/跑完
+    // 更新自己的切片不会连带整界面重渲染，也不会覆盖当前标签的显示
+    statusInfo: (() => { const at = s.tabs.find(x => x.id === s.activeTab); return at && (at.kind === 'query' || at.kind === 'table') ? (s.statusByTab[at.id] || EMPTY_STATUS) : s.statusInfo })(), favorites: s.favorites, settings: s.settings, setSettings: s.setSettings, sidebarOpen: s.sidebarOpen, setSidebar: s.setSidebar, toolbarOpen: s.toolbarOpen, setToolbar: s.setToolbar, statusBarOpen: s.statusBarOpen, setStatusBar: s.setStatusBar, findBarOpen: s.findBarOpen, setFindBar: s.setFindBar, alwaysOnTop: s.alwaysOnTop, setAlwaysOnTop: s.setAlwaysOnTop, refreshTree: s.refreshTree, setConnectionDialog: s.setConnectionDialog, toast: s.toast, notice: s.notice, noticeHistory: s.noticeHistory, clearNoticeHistory: s.clearNoticeHistory, setTabs: s.setTabs, find: s.find, setFindQuery: s.setFindQuery, findNext: s.findNext, closeFind: s.closeFind })))
+  /** 「消息历史」浮层：toast 消失后仍可回看最近的提示（开关在 store，状态栏隐藏时 toast 区也能打开） */
+  const msgHistoryOpen = useStore(s => s.msgHistoryOpen)
+  const setMsgHistoryOpen = useStore(s => s.setMsgHistoryOpen)
   /** 检查更新：标题栏按钮在发现新版本时变蓝色「更新」 */
   const [updateAvailable, setUpdateAvailable] = useState(false)
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
@@ -159,6 +169,7 @@ export default function App() {
    */
   const closeTabSafe = async (id?: string | null) => {
     if (!id) return
+    window.dispatchEvent(new Event('gewudb:flush-sql'))
     const tab = useStore.getState().tabs.find(x => x.id === id)
     if (tab && needsSavePrompt(tab)) {
       const r = await confirmAction({
@@ -178,6 +189,7 @@ export default function App() {
   }
   /** 关闭全部标签；返回 false 表示用户在某一步点了「取消」，调用方（如退出应用）要中止 */
   const closeAllTabsSafe = async (): Promise<boolean> => {
+    window.dispatchEvent(new Event('gewudb:flush-sql'))
     // 逐个询问：逐个「保存 / 不保存」才继续关下一个
     const targets = useStore.getState().tabs.filter(needsSavePrompt)
     for (const tb of targets) {
@@ -219,6 +231,7 @@ export default function App() {
    * 有未保存的查询逐个询问，选「取消」则整个断开动作中止（返回 false）。
    */
   const closeConnTabsSafe = async (connId: string): Promise<boolean> => {
+    window.dispatchEvent(new Event('gewudb:flush-sql'))
     const mine = useStore.getState().tabs.filter(x => x.connId === connId)
     for (const tb of mine.filter(needsSavePrompt)) {
       const r = await confirmAction({
@@ -325,7 +338,11 @@ export default function App() {
     // 于是每条查询都要手动选库。这里补一层连接配置默认库的兜底。
     const baseConn = connections.find(c => c.id === connId)
     const database = (selConn && sel ? sel.db : '') || baseConn?.database || ''
-    addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: t('新建查询'), connId, database, sql: '' })
+    // 连接来源必须显式可见（组D 13c）：新查询会继承树选中/首个已连接的连接，
+    // 标题带上连接与库、再 toast 一句，避免没察觉继承了 Redis 等连接就执行
+    const srcLabel = `${baseConn?.name || connId}${database ? ' / ' + database : ''}`
+    addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: `${t('新建查询')} @ ${srcLabel}`, connId, database, sql: '' })
+    toast(t('新查询已连接到 {target}，可在查询工具栏切换', { target: srcLabel }), 'info')
   }
 
   /** 首页「快速开始」：未连接则先连接，然后开一个查询标签 */
@@ -620,9 +637,9 @@ export default function App() {
       id: 'fav', label: t('收藏夹'), mnemonic: 'A', items: [
         { id: 'fav.add', label: t('添加到收藏夹') },
         { kind: 'sep' },
-        // 收藏夹按序号排列，Ctrl+1..9 直接打开对应收藏
+        // 收藏夹按序号排列，默认 Ctrl+1..9 打开对应收藏（可在选项→快捷键改绑，菜单显示跟随绑定）
         ...(favorites.length
-          ? favorites.slice(0, 9).map((f, i) => ({ id: 'fav.open.' + f.at, label: `${i + 1}. ${f.name}`, shortcut: `Ctrl+${i + 1}` }))
+          ? favorites.slice(0, 9).map((f, i) => ({ id: 'fav.open.' + f.at, label: `${i + 1}. ${f.name}`, shortcut: resolveShortcuts(settings.shortcuts)[`favorite${i + 1}`] || undefined }))
           : [1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => ({ id: `fav.empty.${n}`, label: `${n}. ` + t('（空）'), disabled: true }))),
         { kind: 'sep' },
         { id: 'fav.clear', label: t('清除收藏夹'), disabled: !favorites.length }
@@ -700,7 +717,8 @@ export default function App() {
 
   /** 文件 → 另存为外部文件：把当前查询 SQL 写到用户选择的文件 */
   const saveExternalSql = async () => {
-    const tab = tabs.find(x => x.id === activeTab && x.kind === 'query')
+    window.dispatchEvent(new Event('gewudb:flush-sql'))
+    const tab = useStore.getState().tabs.find(x => x.id === activeTab && x.kind === 'query')
     if (!tab) { toast(t('当前没有可保存的查询'), 'info'); return }
     const path = await window.api.file.savePath(`${tab.title || 'query'}.sql`, [{ name: 'SQL', extensions: ['sql'] }])
     if (!path) return
@@ -725,6 +743,7 @@ export default function App() {
 
   /** 保存指定标签；返回是否已保存（用户取消「保存为」→ false） */
   const saveQueryTab = async (tabId: string, forceAs = false): Promise<boolean> => {
+    window.dispatchEvent(new Event('gewudb:flush-sql'))
     const tab = useStore.getState().tabs.find(x => x.id === tabId)
     if (!tab || tab.kind !== 'query') return false
     if (!forceAs && tab.queryId) return await overwriteQuery(tabId)
@@ -955,23 +974,23 @@ export default function App() {
   // 组合键来自「选项 → 快捷键」，可自定义；这里只负责把命令分发到对应动作
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey
-      const k = e.key.toLowerCase()
       const st = useStore.getState()
       const map = resolveShortcuts(st.settings.shortcuts)
-      // 收藏夹 Ctrl+1..9 固定占用（与菜单里显示的序号一致，不参与自定义）
-      if (mod && !e.altKey && !e.shiftKey && /^[1-9]$/.test(k)) {
-        const fav = st.favorites[Number(k) - 1]
-        if (!fav) { e.preventDefault(); toast(t('收藏夹第 {n} 项为空', { n: k }), 'info'); return }
+      // closeDialog 由打开的浮层自己监听（useEscClose 等），全局不分发也不 preventDefault，
+      // 否则 Esc 会被这里吞掉，下拉菜单/单元格编辑等依赖 Esc 的默认行为全部失灵。
+      // 编辑器专属命令（注释/大小写）由 CodeMirror keymap 处理，全局同样不吞键。
+      const cmd = Object.keys(map).find(id => id !== 'closeDialog' && !EDITOR_ONLY_SHORTCUTS.has(id) && map[id] && matchCombo(e, map[id]))
+      if (!cmd) return
+      // 收藏夹 favorite1…9（默认 Ctrl+1…9）：空位也要提示，不能静默无反应
+      const favMatch = /^favorite([1-9])$/.exec(cmd)
+      if (favMatch) {
         e.preventDefault()
+        const fav = st.favorites[Number(favMatch[1]) - 1]
+        if (!fav) { toast(t('收藏夹第 {n} 项为空', { n: favMatch[1] }), 'info'); return }
         const cid = (connections.find(c => connectedIds.includes(c.id)) || connections[0])?.id || ''
         addTab({ id: 'q-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5), kind: 'query', title: fav.name, connId: cid, database: '', sql: fav.sql })
         return
       }
-      // closeDialog 由打开的浮层自己监听（OptionsDialog 等），全局不分发也不 preventDefault，
-      // 否则 Esc 会被这里吞掉，下拉菜单/单元格编辑等依赖 Esc 的默认行为全部失灵
-      const cmd = Object.keys(map).find(id => id !== 'closeDialog' && map[id] && matchCombo(e, map[id]))
-      if (!cmd) return
       // 查找下一个只在查找条打开时生效（否则 F3 会抢掉别的用途）
       if (cmd === 'findNext' && !st.findBarOpen) return
       /**
@@ -980,7 +999,7 @@ export default function App() {
        * 这里若再分发一次「运行」，同一个脚本会被执行两遍
        * —— 表现是 INSERT 报重复主键、sleep 耗时翻倍、DELETE 跑两次。
        */
-      if ((cmd === 'runQuery' || cmd === 'runAll') && (e.target as HTMLElement)?.closest?.('.cm-editor')) return
+      if ((cmd === 'runQuery' || cmd === 'runCurrent' || cmd === 'runAll') && (e.target as HTMLElement)?.closest?.('.cm-editor')) return
       e.preventDefault()
       switch (cmd) {
         case 'newConnection': st.setSidebar(true); st.setConnectionDialog({ open: true }); break
@@ -994,7 +1013,7 @@ export default function App() {
         case 'findNext': doFind(true); break
         case 'replace': openFind(); break
         case 'gotoRecord': gridOp('focus'); break
-        case 'runQuery': window.dispatchEvent(new CustomEvent('gewudb:query-run')); break
+        case 'runQuery': case 'runCurrent': window.dispatchEvent(new CustomEvent('gewudb:query-run')); break
         case 'runAll': window.dispatchEvent(new CustomEvent('gewudb:query-run-all')); break
         case 'stopQuery': window.dispatchEvent(new CustomEvent('gewudb:query-stop')); break
         case 'refreshTree': st.refreshTree(); break
@@ -1039,16 +1058,15 @@ export default function App() {
     return () => { window.removeEventListener('resize', sync); cancelAnimationFrame(raf) }
   }, [])
 
-  // 标题栏菜单：点击外部 / Esc 关闭
+  // 标题栏菜单：点击外部关闭；Esc 走统一浮层栈（只关最上层）
+  useEscClose(() => setMenuPop(null), !!menuPop)
   useEffect(() => {
     if (!menuPop) return
     const onDown = (e: MouseEvent) => {
       if (!(e.target as HTMLElement).closest('.tb-menu-pop, .menu-dropdown, .titlebar')) setMenuPop(null)
     }
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenuPop(null) }
     document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey) }
+    return () => { document.removeEventListener('mousedown', onDown) }
   }, [menuPop])
 
   // Alt + F/E/V/T/H… 直接展开对应菜单（菜单栏不再常驻，助记符保留）
@@ -1220,7 +1238,7 @@ export default function App() {
               {/* 查询标签：整条状态栏 —— 左「执行的 SQL」，右「只读 / 运行时间 / 第 N 条记录 / 分页 / 导航」 */}
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               {notice && <span className={`sb-msg ${notice.kind}`} title={notice.text}>{notice.text}</span>}
-              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(v => !v)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
+              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(!msgHistoryOpen)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
               {statusInfo.running && <span className="sb-live"><span className="spinner" /> {t('执行中')}</span>}
               <div className="spacer" />
               {statusInfo.running && statusInfo.rowCount != null && <span>{t('已取回 {n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
@@ -1250,7 +1268,7 @@ export default function App() {
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               <div className="spacer" />
               {(notice?.text || statusInfo.message) && <span className={`sb-msg ${notice?.kind || ''}`}>{notice?.text || statusInfo.message}</span>}
-              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(v => !v)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
+              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(!msgHistoryOpen)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
               {statusInfo.durationMs != null && <span>{t('运行时间:')} {statusInfo.durationMs} ms</span>}
               {statusInfo.rowCount != null && <span>{t('{n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
               {statusInfo.recordPos && <span>{statusInfo.recordPos}</span>}
@@ -1334,6 +1352,7 @@ export default function App() {
       {/* 全局确认框宿主（替代 window.confirm，样式跟随主题） */}
       <ConfirmHost />
       <CopyToastHost />
+      <ToastHost />
     </div>
   )
 }

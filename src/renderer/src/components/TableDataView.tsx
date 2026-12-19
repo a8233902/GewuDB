@@ -14,6 +14,7 @@ import {
 } from '@shared/filters'
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
+import { ExportFormatButton, exportExt, lastExportFormat, rememberExportFormat, type AnyExportFormat } from './ExportFormatMenu'
 
 /** 单元格内容显示格式 */
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
@@ -168,6 +169,11 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     }
   }
   const [formDraft, setFormDraft] = useState<Record<string, string>>({})
+  /** 网格暂存数（DataGrid 上报）：筛选/排序等绕过网格的操作前据此确认丢弃 */
+  const [gridPending, setGridPending] = useState(0)
+  const [gridEditingDirty, setGridEditingDirty] = useState(false)
+  /** 丢弃确认被取消时强制重渲染：排序下拉等受控控件的 DOM 值要回落到 state */
+  const [, setGuardTick] = useState(0)
   const { settings, tableMeta, toast } = useStore()
   const { t, m } = useI18n()
   const conn = useStore(s => s.connections.find(c => c.id === connId))
@@ -194,10 +200,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       }))
       if (seq !== loadSeq.current) return
       setData(r)
-      // 状态栏只由当前激活的表标签写；后台标签取数不污染底部
-      const pane = rootRef.current?.closest('.tab-pane')
-      const isActive = !pane || pane.classList.contains('active')
-      if (!isActive) return
+      // 状态栏按标签隔离（组D 10）：后台表标签取数只写自己那份，不污染当前标签
       // 状态栏回显执行的 SQL（底部同样显示带库名、WHERE 与 LIMIT 的语句）
       const qi = conn?.type === 'mysql' || conn?.type === 'mariadb' ? '`' : '"'
       const q = (s: string) => qi + s.replaceAll(qi, qi + qi) + qi
@@ -207,14 +210,14 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       const orderSql = sorts.length
         ? ' ORDER BY ' + sorts.map(s => `${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`).join(', ')
         : ''
-      useStore.getState().setStatusInfo({
+      useStore.getState().setStatusInfo({ tabId,
         // Redis 没有 SQL：状态栏显示「查看键 名称（dbN）」，避免出现假 SQL
         sql: conn?.type === 'redis'
           ? tPlain('查看键 {name}（{db}）', { name: table, db: database || 'db0' })
           : 'SELECT * FROM ' + (database ? q(database) + '.' : '') + q(table) + whereSql + orderSql + ` LIMIT ${offset},${pageSize}`,
         durationMs: r.durationMs,
         rowCount: r.rowCount,
-        recordPos: tPlain('第 {i} 条记录（共 {n} 条）', { i: (((page - 1) * pageSize) + 1).toLocaleString(), n: Number(r.total || 0).toLocaleString() })
+        recordPos: tPlain('第 {i} 条记录（共 {n} 条）', { i: (((page - 1) * pageSize) + 1).toLocaleString(), n: r.totalEstimated ? tPlain('约 {n}', { n: Number(r.total || 0).toLocaleString() }) : Number(r.total || 0).toLocaleString() })
       })
     } catch (e: any) { if (seq === loadSeq.current) setError(m(e?.message || String(e))) }
     finally { if (seq === loadSeq.current) setLoading(false) }
@@ -305,7 +308,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       return !pane || pane.classList.contains('active')
     }
     const clear = () => { if (!active()) return; setConds([]); setApplied([]); setFilterDirty(false); setSorts([]); setPage(1) }
-    const saveAs = () => { if (active()) void exportTable() }
+    const saveAs = (ev: any) => { if (active()) void exportTable(ev?.detail?.format) }
     window.addEventListener('gewudb:filter-clear', clear)
     window.addEventListener('gewudb:export-table', saveAs)
     return () => {
@@ -324,7 +327,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       const pane = rootRef.current?.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
       const d = ev.detail
-      if (d.op === 'viewMode') setView(d.mode === 'form' ? 'form' : d.mode === 'tree' ? 'tree' : 'grid')
+      if (d.op === 'viewMode') void switchViewRef.current(d.mode === 'form' ? 'form' : d.mode === 'tree' ? 'tree' : 'grid')
       else setCellFmt(d.fmt as CellFmt)
     }
     window.addEventListener('gewudb:grid-op', h as EventListener)
@@ -336,7 +339,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const safeIndex = Math.min(formRow, Math.max(0, rows.length - 1))
   const current = rows[safeIndex]
 
-  const formNav = (dir: -1 | 1) => {
+  const formNav = async (dir: -1 | 1) => {
+    if (!(await confirmDiscardStaged(t('切换记录')))) return
     const next = safeIndex + dir
     if (next < 0) return
     if (next >= rows.length) {
@@ -347,6 +351,42 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   }
 
   const columns = useMemo(() => data?.columns || [], [data])
+  /* —— 表单暂存语义（组D 14b）：与网格统一「改动先暂存、点应用才写库」，
+        失焦不再直接提交。formDirtyCols = 已改未应用的字段 —— */
+  const oldTextOf = (c: string) => {
+    const v = current?.[c]
+    return v === null || v === undefined ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v))
+  }
+  const formDirtyCols = current
+    ? columns.filter(c => !(isMongo && c === '_id') && formDraft[c] !== undefined && formDraft[c] !== oldTextOf(c))
+    : []
+  const stagedCount = gridPending + (gridEditingDirty ? 1 : 0) + formDirtyCols.length
+  const stagedRef = useRef(0)
+  stagedRef.current = stagedCount
+  /** 有暂存修改时，翻页/筛选/排序/切视图/刷新前先确认（默认取消，防白改一场） */
+  const confirmDiscardStaged = async (action: string) => {
+    const n = stagedRef.current
+    if (!n) return true
+    const ok = await confirmOk({
+      tone: 'warning',
+      message: t('有 {n} 处修改尚未应用，{action}会丢弃这些修改，继续吗？', { n, action })
+    })
+    if (!ok) setGuardTick(x => x + 1)
+    return ok
+  }
+  const switchViewGuarded = async (v: 'grid' | 'form' | 'tree') => {
+    if (v === view) return
+    // 菜单/表单底栏切视图走这里确认全部暂存；网格底栏切视图由 DataGrid
+    // 自己的 switchView 先确认后直达 setView，不经过这里，不会问两次
+    if (!(await confirmDiscardStaged(t('切换视图')))) return
+    setView(v)
+  }
+  // 离开网格视图后 DataGrid 卸载、不再上报暂存数：清零避免残留计数误拦后续操作
+  useEffect(() => {
+    if (view !== 'grid') { setGridPending(0); setGridEditingDirty(false) }
+  }, [view])
+  const switchViewRef = useRef(switchViewGuarded)
+  switchViewRef.current = switchViewGuarded
 
   /* —— 筛选面板（准则行 + 括号行 + 行尾 ＋/( )+ + 上移/下移/应用） —— */
   const fieldNames = useMemo(() => (columns.length ? columns : (tm?.columns.map(c => c.name) || [])), [columns, tm])
@@ -728,12 +768,16 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setFilterDirty(true)
   }
   /** 应用准则：查询照旧，括号结构由主进程按方言还原 */
-  const applyConds = () => {
+  const applyConds = async () => {
+    if (!(await confirmDiscardStaged(t('应用筛选')))) return
     setApplied(conds.map(c => ({ ...c })))
     setFilterDirty(false)
     setPage(1)
   }
-  const clearConds = () => { setConds([]); setApplied([]); setFilterDirty(false); setPage(1) }
+  const clearConds = async () => {
+    if (!(await confirmDiscardStaged(t('清除筛选')))) return
+    setConds([]); setApplied([]); setFilterDirty(false); setPage(1)
+  }
 
   /* —— 多组筛选条件：顶部标签切换 / 新建 / 双击重命名 / 删除 —— */
   const [renamingId, setRenamingId] = useState<string | null>(null)
@@ -748,8 +792,9 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setSug(null)
     setPage(1)
   }
-  const switchGroup = (id: string) => {
+  const switchGroup = async (id: string) => {
     if (id === activeGroup?.id) return
+    if (!(await confirmDiscardStaged(t('切换筛选组')))) return
     const g = groups.find(x => x.id === id)
     if (!g) return
     setActiveGroupId(id)
@@ -863,23 +908,31 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setFormDraft(d)
   }, [current, columns])
 
-  const commitField = async (col: string) => {
-    if (!current || !editable || lockedField(col)) return
+  /** 应用表单暂存：全部改动字段拼成一条 UPDATE 一次写库（与网格点 ✓ 等价） */
+  const applyForm = async () => {
+    if (!current || !editable || !formDirtyCols.length) return
     if (!tm?.primaryKeys?.length) { toast(t('该表没有主键，无法安全定位行；请在表设计器中设置主键后再编辑'), 'err'); return }
-    const raw = formDraft[col]
-    const old = current[col]
-    const oldText = old === null || old === undefined ? '' : (typeof old === 'object' ? JSON.stringify(old) : String(old))
-    if (raw === oldText) return
     const key: any = {}
-    const pks = tm.primaryKeys
-    for (const k of pks) key[k] = current[k]
-    const value = old === null && raw === '' ? null : raw
-    const res = await window.api.data.update(connId, database, table, key, { [col]: value })
+    for (const k of tm.primaryKeys) key[k] = current[k]
+    const patch: Record<string, any> = {}
+    for (const c of formDirtyCols) {
+      const raw = formDraft[c]
+      patch[c] = current[c] === null && raw === '' ? null : raw
+    }
+    const res = await window.api.data.update(connId, database, table, key, patch)
     toast(m(res.message), res.ok ? 'ok' : 'err')
     if (res.ok) void load()
   }
-
+  /** 取消表单暂存，恢复原值 */
+  const cancelForm = () => {
+    if (!current) return
+    const d: Record<string, string> = {}
+    for (const c of columns) d[c] = oldTextOf(c)
+    setFormDraft(d)
+    if (formDirtyCols.length) toast(t('已取消 {n} 处暂存修改', { n: formDirtyCols.length }), 'info')
+  }
   const addRecord = async () => {
+    if (!(await confirmDiscardStaged(t('添加记录')))) return
     if (isMongo) { toast(t('集合请使用网格视图新增文档'), 'info'); return }
     const row: Record<string, any> = {}
     for (const c of columns) row[c] = null
@@ -890,6 +943,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
   const deleteRecord = async () => {
     if (!current) return
+    if (formDirtyCols.length && !(await confirmDiscardStaged(t('删除记录')))) return
     if (!tm?.primaryKeys?.length) { toast(t('该表没有主键，无法安全定位行；请在表设计器中设置主键后再删除'), 'err'); return }
     const key: any = {}
     const pks = tm.primaryKeys
@@ -961,19 +1015,25 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setSortPos({ x: Math.max(6, Math.min(r.left - fieldIndent, window.innerWidth - w - 8)), y: r.bottom + 2 })
     setSortOpen(true)
   }
-  const addSort = () => {
+  const addSort = async () => {
+    if (!(await confirmDiscardStaged(t('重新排序')))) return
     const used = new Set(sorts.map(s => s.field))
     const free = sortFieldOptions().find(c => !used.has(c))
     if (!free) return
     setSorts([...sorts, { field: free, order: 'asc' }])
     setPage(1)
   }
-  const patchSort = (i: number, patch: Partial<SortKey>) => {
+  const patchSort = async (i: number, patch: Partial<SortKey>) => {
+    if (!(await confirmDiscardStaged(t('重新排序')))) return
     setSorts(sorts.map((s, k) => (k === i ? { ...s, ...patch } : s)))
     setPage(1)
   }
-  const removeSort = (i: number) => { setSorts(sorts.filter((_, k) => k !== i)); setPage(1) }
-  const moveSort = (i: number, d: -1 | 1) => {
+  const removeSort = async (i: number) => {
+    if (!(await confirmDiscardStaged(t('重新排序')))) return
+    setSorts(sorts.filter((_, k) => k !== i)); setPage(1)
+  }
+  const moveSort = async (i: number, d: -1 | 1) => {
+    if (!(await confirmDiscardStaged(t('重新排序')))) return
     const to = i + d
     if (to < 0 || to >= sorts.length) return
     const next = sorts.slice()
@@ -1013,10 +1073,10 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
   const viewToggle = (
     <div className="view-toggle">
-      <button className={`vt-btn ${view === 'grid' ? 'on' : ''}`} title={t('网格视图')} onClick={() => setView('grid')}>
+      <button className={`vt-btn ${view === 'grid' ? 'on' : ''}`} title={t('网格视图')} onClick={() => void switchViewGuarded('grid')}>
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M3 15h18M9 9v11M15 9v11" /></svg>
       </button>
-      <button className={`vt-btn ${view === 'form' ? 'on' : ''}`} title={t('表单视图')} onClick={() => setView('form')}>
+      <button className={`vt-btn ${view === 'form' ? 'on' : ''}`} title={t('表单视图')} onClick={() => void switchViewGuarded('form')}>
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>
       </button>
     </div>
@@ -1052,7 +1112,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           {t('排序')}<span className="tb-dd">▾</span>
         </button>
         <div className="tb-sep" />
-        <button className="tb-btn" onClick={() => void exportTable()}><Icon name="download" size={13} /> {t('导出')}</button>
+        <ExportFormatButton className="tb-btn" formats={['xlsx', 'csv', 'json', 'xml', 'tsv', 'sql', 'markdown']}
+          onPick={fmt => void exportTable(fmt)} />
         <div style={{ flex: 1 }} />
         {loading && <span className="spinner" />}
         <span className="tb-hint">{loading && !columns.length ? t('读取中…') : t('{n} 列', { n: columns.length })}</span>
@@ -1244,8 +1305,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       </div>}
 
       {mongoMode && <div className="tdata-filter">
-        <input className="input" style={{ flex: 1, fontFamily: 'var(--mono)' }} placeholder={'{"status": "active"}'} value={mongoFilter} onChange={e => setMongoFilter(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { setPage(1); void load() } }} />
-        <button className="btn primary" onClick={() => { setPage(1); void load() }}>{t('应用')}</button>
+        <input className="input" style={{ flex: 1, fontFamily: 'var(--mono)' }} placeholder={'{"status": "active"}'} value={mongoFilter} onChange={e => setMongoFilter(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void (async () => { if (await confirmDiscardStaged(t('应用筛选'))) { setPage(1); void load() } })() }} />
+        <button className="btn primary" onClick={() => void (async () => { if (await confirmDiscardStaged(t('应用筛选'))) { setPage(1); void load() } })()}>{t('应用')}</button>
       </div>}
 
       {error && <div className="msg err" style={{ margin: '8px 10px' }}><b>{t('加载失败：')}</b>{error}</div>}
@@ -1253,12 +1314,13 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         {data && view === 'grid' && <DataGrid columns={data.columns} rows={data.rows} ctx={{ connId, database, table }}
           stageEdits virtual
-          total={data.total} page={page} pageSize={pageSize} sorts={sorts}
+          total={data.total} totalEstimated={data.totalEstimated} page={page} pageSize={pageSize} sorts={sorts}
           filterFields={filteredFields}
           view="grid" onView={v => setView(v)} bottomSlot={cellViewer}
           onActiveCell={c => setActive(c)}
           onViewCell={() => setCellPanel(true)}
-          onExport={() => void exportTable()}
+          onExport={fmt => void exportTable(fmt)}
+          onPendingCount={setGridPending} onEditingDirty={setGridEditingDirty}
           onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => void load()} />}
 
         {data && view === 'tree' && <DocTreeView rows={data.rows} />}
@@ -1275,13 +1337,19 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
                 <div className="ff-label" title={c}>
                   {c}{tm?.primaryKeys?.includes(c) ? <Icon name="key" size={10} color="var(--amber)" /> : null}
                 </div>
-                <div className="ff-box">
+                <div className={`ff-box ${formDirtyCols.includes(c) ? 'dirty' : ''}`}>
                   {multi
                     ? <textarea className="ff-input mono" rows={Math.min(6, Math.max(2, val.split('\n').length))} value={val} readOnly={!editable || lockedField(c)}
-                      onChange={e => setFormDraft(d => ({ ...d, [c]: e.target.value }))} onBlur={() => void commitField(c)} />
+                      title={t('修改先暂存，点底部「应用」才写库；Esc 还原此字段')}
+                      onChange={e => setFormDraft(d => ({ ...d, [c]: e.target.value }))}
+                      onKeyDown={e => { if (e.key === 'Escape') setFormDraft(d => ({ ...d, [c]: oldTextOf(c) })) }} />
                     : <input className={`ff-input ${isNull ? 'null' : ''}`} value={isNull && val === '' ? '' : val} placeholder={isNull ? 'NULL' : ''} readOnly={!editable || lockedField(c)}
-                      onChange={e => setFormDraft(d => ({ ...d, [c]: e.target.value }))} onBlur={() => void commitField(c)}
-                      onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} />}
+                      title={t('修改先暂存，点底部「应用」才写库；Esc 还原此字段')}
+                      onChange={e => setFormDraft(d => ({ ...d, [c]: e.target.value }))}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+                        else if (e.key === 'Escape') setFormDraft(d => ({ ...d, [c]: oldTextOf(c) }))
+                      }} />}
                 </div>
               </div>
             })}
@@ -1290,15 +1358,20 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           <div className="rec-nav">
             <button className="btn ghost icon" title={t('添加记录 ＋')} onClick={() => void addRecord()}>＋</button>
             <button className="btn ghost icon" title={t('删除记录 −')} disabled={!current} onClick={() => void deleteRecord()}>−</button>
-            <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={() => void load()}>⟳</button>
+            <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={async () => { if (await confirmDiscardStaged(t('刷新'))) void load() }}>⟳</button>
             <span className="mtb-sep" />
-            <button className="btn ghost icon" disabled={page <= 1 && safeIndex === 0} onClick={() => { if (safeIndex === 0 && page > 1) { setPage(p => p - 1); setFormRow(pageSize - 1) } else formNav(-1) }} title={t('上一条记录')}>◀</button>
-            <span className="rec-pos">{t('第 {i} 条记录（共 {n} 条）', { i: (firstOfPage + safeIndex).toLocaleString(), n: total.toLocaleString() })}</span>
-            <button className="btn ghost icon" disabled={page >= totalPages && safeIndex >= rows.length - 1} onClick={() => formNav(1)} title={t('下一条记录')}>▶</button>
+            {formDirtyCols.length > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: formDirtyCols.length })}</span>}
+            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('应用 ✓')} onClick={() => void applyForm()}><Icon name="check" size={13} color="var(--green)" /></button>
+            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('取消 ✕')} onClick={cancelForm}><Icon name="close" size={12} /></button>
+            <span className="form-stage-hint">{formDirtyCols.length ? t('失焦只暂存，点 ✓ 应用才写库') : t('修改字段后先暂存，点 ✓ 应用才写库')}</span>
+            <span className="mtb-sep" />
+            <button className="btn ghost icon" disabled={page <= 1 && safeIndex === 0} onClick={async () => { if (safeIndex === 0 && page > 1) { if (await confirmDiscardStaged(t('切换记录'))) { setPage(p => p - 1); setFormRow(pageSize - 1) } } else void formNav(-1) }} title={t('上一条记录')}>◀</button>
+            <span className="rec-pos" title={data?.totalEstimated ? t('总行数为估算值，与实际行数可能有偏差') : undefined}>{t('第 {i} 条记录（共 {n} 条）', { i: (firstOfPage + safeIndex).toLocaleString(), n: data?.totalEstimated ? t('约 {n}', { n: total.toLocaleString() }) : total.toLocaleString() })}</span>
+            <button className="btn ghost icon" disabled={page >= totalPages && safeIndex >= rows.length - 1} onClick={() => void formNav(1)} title={t('下一条记录')}>▶</button>
             <span className="rec-pages">{t('第 {p} / {pages} 页', { p: page, pages: totalPages })}</span>
             <div style={{ flex: 1 }} />
-            <button className="btn ghost icon" disabled={page <= 1} onClick={() => { setPage(1); setFormRow(0) }} title={t('首记录')}>⏮</button>
-            <button className="btn ghost icon" disabled={page >= totalPages} onClick={() => { setPage(totalPages); setFormRow(0) }} title={t('末记录')}>⏭</button>
+            <button className="btn ghost icon" disabled={page <= 1} onClick={async () => { if (await confirmDiscardStaged(t('切换记录'))) { setPage(1); setFormRow(0) } }} title={t('首记录')}>⏮</button>
+            <button className="btn ghost icon" disabled={page >= totalPages} onClick={async () => { if (await confirmDiscardStaged(t('切换记录'))) { setPage(totalPages); setFormRow(0) } }} title={t('末记录')}>⏭</button>
             {viewToggle}
           </div>
         </div>}
@@ -1340,14 +1413,23 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     </div>
   )
 
-  async function exportTable() {
-    const path = await window.api.file.savePath(`${table}.xlsx`, [
+  async function exportTable(picked?: AnyExportFormat) {
+    // 先选格式再进保存框（默认上次选择），不再直达保存框默认 xlsx
+    const chosen = picked || lastExportFormat(['xlsx', 'csv', 'json', 'xml', 'tsv', 'sql', 'markdown'])
+    const allFilters = [
       { name: tPlain('Excel 工作簿'), extensions: ['xlsx'] }, { name: 'CSV', extensions: ['csv'] },
-      { name: 'JSON', extensions: ['json'] }, { name: 'XML', extensions: ['xml'] }, { name: 'TSV', extensions: ['tsv'] }
-    ])
+      { name: 'JSON', extensions: ['json'] }, { name: 'XML', extensions: ['xml'] }, { name: 'TSV', extensions: ['tsv'] },
+      { name: 'INSERT SQL', extensions: ['sql'] }, { name: 'Markdown', extensions: ['md'] }
+    ]
+    // 所选格式的过滤器放第一位，保存框默认按它过滤/补扩展名
+    const filters = [...allFilters].sort((a, b) =>
+      (b.extensions[0] === exportExt(chosen) ? 1 : 0) - (a.extensions[0] === exportExt(chosen) ? 1 : 0))
+    const path = await window.api.file.savePath(`${table}.${exportExt(chosen)}`, filters)
     if (!path) return
     const lower = path.toLowerCase()
-    const format = lower.endsWith('.csv') ? 'csv' : lower.endsWith('.json') ? 'json' : lower.endsWith('.xml') ? 'xml' : (lower.endsWith('.tsv') ? 'tsv' : 'xlsx')
+    const format = lower.endsWith('.csv') ? 'csv' : lower.endsWith('.json') ? 'json' : lower.endsWith('.xml') ? 'xml'
+      : lower.endsWith('.tsv') ? 'tsv' : lower.endsWith('.sql') ? 'sql' : lower.endsWith('.md') ? 'markdown' : 'xlsx'
+    rememberExportFormat(format as AnyExportFormat)
     const r = await window.api.job.start({
       kind: 'export', name: tPlain('导出 {table}', { table }), sourceConnId: connId, sourceDatabase: database, sourceTable: table, filePath: path, format
     })
