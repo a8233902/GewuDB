@@ -196,8 +196,32 @@ export interface QueryResult {
   affectedRows?: number
   /** 执行耗时（毫秒） */
   durationMs: number
-  /** 结果是否被截断（超过 maxRows） */
+  /**
+   * 结果是否被截断：不可分页语句单次取回超过 maxRows 总上限，后续数据未加载。
+   * 可分页查询翻页不受总上限卡，「本页之后还有行」看 hasMore，不要混用。
+   */
   truncated: boolean
+  /** 离散分页探针：本页之后还有行（canGoNext 优先看它） */
+  hasMore?: boolean
+  /** 本页末尾位置（pageOffset + 本页行数）；未分页时等于 rowCount。不是累计已加载 */
+  loadedRows?: number
+  /** 是否可服务端离散分页；undefined/false = 单页全量（不可分页语句/多结果集） */
+  pageable?: boolean
+  /**
+   * 真实总行数（原语句结果集大小，已还原原 LIMIT/TOP/OFFSET 语义，不钳 maxRows 上限）。
+   * 来源：结果耗尽时 = 本页末尾；未耗尽（hasMore/truncated）时渲染层首屏后
+   * 经 query:count 在同一会话串行异步 COUNT 回填（计数中状态栏「共 … 条」），
+   * 普通翻页保留该值、耗尽时以本页末尾校正，末页先重新 COUNT。
+   * 不可安全计数（锁读/INTO/副作用/Mongo/Redis 等）或 COUNT 失败时为 undefined，
+   * 状态栏明示失败、条带可重试，绝不拿已加载行数冒充总数。
+   */
+  totalRowsExact?: number
+  /** 本页在整个结果集中的起始偏移（=(page-1)*pageSize） */
+  pageOffset?: number
+  /** 本页请求的每页行数（limit） */
+  pageLimit?: number
+  /** 兼容旧字段：与 pageLimit 相同；旧主进程固定回 1000，渲染层据此识别未重启 */
+  fetchSize?: number
   /** 服务端返回的额外信息 */
   info?: string
   /** 本次执行包含的语句数量（多语句执行时 > 1） */
@@ -846,7 +870,10 @@ export interface AppSettings {
   theme: 'dark' | 'light' | 'system'
   /** 界面语言：zh 中文 / en English */
   language: 'zh' | 'en'
+  /** 查询结果总上限：只约束不可分页语句单次取回；可分页查询翻页不受此限；0 = 不限制 */
   maxRows: number
+  /** maxRows 语义修订号：<2 的旧持久化 1000 迁移到 100000，手动改回后不再迁移 */
+  maxRowsRev?: number
   pageSize: number
   autoComplete: boolean
   showRowNumbers: boolean
@@ -1051,7 +1078,15 @@ export interface IpcApi {
   query: {
     /** tabId 作为会话标识：同一连接的每个查询标签用独立物理会话，事务/临时表互不干扰 */
     /** continueOnError: 多语句脚本遇错时继续执行后续语句（默认遇错即停） */
-    run(connId: string, sql: string, database?: string, runId?: string, tabId?: string, continueOnError?: boolean): Promise<QueryResult>
+    run(connId: string, sql: string, database?: string, runId?: string, tabId?: string, continueOnError?: boolean, pageSize?: number): Promise<QueryResult>
+    /**
+     * 服务端离散分页取一页：offset=(page-1)*pageSize、limit=pageSize，
+     * 返回行替换当前页显示。只接受单条可分页 SELECT；多语句/锁读/INTO
+     * 等不可分页语句主进程直接报错，绝不重跑原语句冒充翻页。
+     */
+    page(connId: string, sql: string, database: string | undefined, offset: number, tabId?: string, limit?: number): Promise<QueryResult>
+    /** 真实总行数 COUNT（末页/计算总数）：失败返回 total=null + 原因，界面明示不静默 */
+    count(connId: string, sql: string, database: string | undefined, tabId?: string): Promise<{ total: number | null; error?: string }>
     cancel(connId: string, runId?: string, tabId?: string): Promise<void>
     history(limit?: number): Promise<HistoryEntry[]>
     clearHistory(): Promise<void>

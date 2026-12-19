@@ -1,6 +1,7 @@
 ﻿import sql from 'mssql'
 import { log } from '../services/log'
-import { BaseAdapter, makeResult, quoteIdent, type MaintainResult, columnDdl, buildWhere, orderBySql, isPlainBrowse } from './base'
+import { BaseAdapter, makeResult, quoteIdent, type MaintainResult, columnDdl, buildWhere, orderBySql, isPlainBrowse, sortKeys, type QueryExecOptions } from './base'
+import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
 import type {
   CheckConstraint,
@@ -38,19 +39,22 @@ function typesOfRecordset(rows: any): Record<string, string> | undefined {
 }
 
 export class MSSqlAdapter extends BaseAdapter {
+  /** 服务端分页续取：OFFSET/FETCH 改写（TOP 摘除后由 FETCH 钳制） */
+  protected pagingDialect = 'mssql' as const
   /** 建议值查询用 TOP 而不是 LIMIT，且表名是 db.schema.table 三段式，单独覆盖 */
-  async distinctValues(database: string, table: string, column: string, limit = 300): Promise<string[]> {
+  async distinctValuesFresh(database: string, table: string, column: string, limit = 300): Promise<string[]> {
     const parts = table.split('.')
     const schema = parts.length > 1 ? parts[0] : 'dbo'
     const name = parts.length > 1 ? parts.slice(1).join('.') : table
     const full = `${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(name)}`
     const col = quoteIdent(column)
-    const n = Math.max(1, Math.min(2000, limit))
-    const r = await this.query(
-      `SELECT DISTINCT TOP ${n} ${col} AS v FROM ${full} WHERE ${col} IS NOT NULL ORDER BY ${col}`,
-      database
+    const n = Math.max(1, Math.min(1000, limit))
+    // 走主池而非会话池：原 this.query 落在单连接会话池上，会被查询窗口慢 SQL
+    // 队头阻塞、还污染会话的当前库。基类超时竞速 + 主池隔离兜底。
+    const r = await this.req().query<any>(
+      `SELECT DISTINCT TOP ${n} ${col} AS v FROM ${full} WHERE ${col} IS NOT NULL ORDER BY ${col}`
     )
-    return (r.rows || [])
+    return (r.recordset || [])
       .map((x: any) => String(x.v ?? ''))
       .filter(v => v !== '' && v !== 'null')
   }
@@ -63,7 +67,9 @@ export class MSSqlAdapter extends BaseAdapter {
    */
   private sessionPool: sql.ConnectionPool | null = null
   /** 所有在途请求；停止时只取消当前连接上的在途请求，避免只取消「最后一个」 */
+  /** 会话池在途请求：cancel 只取消查询窗口的语句，不误杀元数据/分页 */
   private activeRequests = new Set<sql.Request>()
+  protected override onMetaInvalidated(): void { this.pkCache.clear() }
   /** 表主键缓存（分页稳定排序用） */
   private pkCache = new Map<string, string[]>()
 
@@ -110,7 +116,7 @@ export class MSSqlAdapter extends BaseAdapter {
         connectTimeout: 15000,
         requestTimeout: 0
       },
-      pool: { max: 3, min: 0, idleTimeoutMillis: 30000 }
+      pool: { max: 5, min: 0, idleTimeoutMillis: 30000 }
     }
     this.pool = await new sql.ConnectionPool(cfg).connect()
     // 单连接常驻池：min 1 让它一开始就建好；idleTimeout 拉到 24h，避免空闲回收导致 #temp 丢失
@@ -133,14 +139,20 @@ export class MSSqlAdapter extends BaseAdapter {
     try { await this.pool.request().query('SELECT 1'); return true } catch (e) { log.warn('mssql', e); return false }
   }
 
-  private makeReq(pool: sql.ConnectionPool | null): sql.Request {
+  private makeReq(pool: sql.ConnectionPool | null, track = false): sql.Request {
     if (!pool) throw new Error(bi('连接未建立', 'Not connected'))
     const r = pool.request()
-    this.activeRequests.add(r)
+    if (track) this.activeRequests.add(r)
     // 包装 query：无论成功失败，结束后从在途集合移除
     const orig = r.query.bind(r)
     ;(r as any).query = (...args: any[]) => {
       const p = (orig as any)(...args)
+      Promise.resolve(p).finally(() => this.activeRequests.delete(r)).catch(() => {})
+      return p
+    }
+    const origBatch = r.batch.bind(r)
+    ;(r as any).batch = (...args: any[]) => {
+      const p = (origBatch as any)(...args)
       Promise.resolve(p).finally(() => this.activeRequests.delete(r)).catch(() => {})
       return p
     }
@@ -154,7 +166,7 @@ export class MSSqlAdapter extends BaseAdapter {
 
   /** 会话池请求（查询窗口的 SQL，保证跨语句复用同一物理连接） */
   private sessionReq(): sql.Request {
-    return this.makeReq(this.sessionPool || this.pool)
+    return this.makeReq(this.sessionPool || this.pool, true)
   }
 
   /** 执行并记录 SQL（供 DDL 预览与错误定位） */
@@ -180,37 +192,35 @@ export class MSSqlAdapter extends BaseAdapter {
     return r.recordset.map((x: any) => x.name as string).filter((n: string) => !SYSTEM_DBS.has(n))
   }
 
-  async listObjects(database: string): Promise<DbObject[]> {
+  async listObjectsFresh(database: string): Promise<DbObject[]> {
     const db = quoteIdent(database)
-    const tables = await this.req().query<any>(
-      `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM ${db}.INFORMATION_SCHEMA.TABLES ORDER BY TABLE_NAME`
-    )
-    const procs = await this.req().query<any>(
-      `SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE FROM ${db}.INFORMATION_SCHEMA.ROUTINES ORDER BY ROUTINE_NAME`
-    )
-    // 表大小：sys.dm_db_partition_stats.used_page_count × 8KB（取不到权限时按 0 处理）
-    const sizes = new Map<string, number>()
-    try {
-      const sz = await this.req().query<any>(
+    // 表/过程/大小/修改日期 4 条互不依赖，主池并行（原串行 4 轮）
+    const empty = { recordset: [] as any[] }
+    const [tables, procs, sz, mt] = await Promise.all([
+      this.req().query<any>(
+        `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM ${db}.INFORMATION_SCHEMA.TABLES ORDER BY TABLE_NAME`
+      ),
+      this.req().query<any>(
+        `SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE FROM ${db}.INFORMATION_SCHEMA.ROUTINES ORDER BY ROUTINE_NAME`
+      ),
+      this.req().query<any>(
         `SELECT s.name AS sch, t.name AS tbl, SUM(p.used_page_count) * 8192 AS bytes
          FROM ${db}.sys.dm_db_partition_stats p
          JOIN ${db}.sys.tables t ON t.object_id = p.object_id
          JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
          GROUP BY s.name, t.name`
-      )
-      for (const r of sz.recordset) sizes.set(`${r.sch}.${r.tbl}`, Number(r.bytes) || 0)
-    } catch (e) { log.warn('mssql', e); /* 无权限或版本不支持时忽略 */ }
-    // 修改日期：sys.objects.modify_date（表/视图/过程/函数/触发器统一可取）
-    const mtimes = new Map<string, string>()
-    try {
-      const mt = await this.req().query<any>(
+      ).catch(e => { log.warn('mssql', e); return empty /* 无权限或版本不支持时忽略 */ }),
+      this.req().query<any>(
         `SELECT s.name AS sch, o.name AS obj, CONVERT(varchar(19), o.modify_date, 120) AS mtime
          FROM ${db}.sys.objects o
          JOIN ${db}.sys.schemas s ON s.schema_id = o.schema_id
          WHERE o.type IN ('U','V','P','FN','IF','TF','TR')`
-      )
-      for (const r of mt.recordset) mtimes.set(`${r.sch}.${r.obj}`, String(r.mtime || ''))
-    } catch (e) { log.warn('mssql', e); /* 权限不足时忽略 */ }
+      ).catch(e => { log.warn('mssql', e); return empty /* 权限不足时忽略 */ })
+    ])
+    const sizes = new Map<string, number>()
+    for (const r of sz.recordset) sizes.set(`${r.sch}.${r.tbl}`, Number(r.bytes) || 0)
+    const mtimes = new Map<string, string>()
+    for (const r of mt.recordset) mtimes.set(`${r.sch}.${r.obj}`, String(r.mtime || ''))
     const out: DbObject[] = []
     for (const r of tables.recordset) {
       out.push({
@@ -238,14 +248,14 @@ export class MSSqlAdapter extends BaseAdapter {
   /**
    * 表元数据。
    *
-   * 列/主键/类型合并为 1 次查询，索引与外键并行 2 次，往返控制在 2 轮。
+   * 列/索引/外键 3 条并行 1 轮（视图 DDL 再加 1 轮），结果与 tableProperties 共享缓存。
    * 列查询避免 COLUMNPROPERTY(object_id(...), ...) 逐行调用与 INFORMATION_SCHEMA
    * 三表 JOIN（NVARCHAR 参数与 VARCHAR 列比较触发隐式转换，走不了索引）。
    */
-  async tableMeta(database: string, table: string): Promise<TableMeta> {
+  async tableMetaFresh(database: string, table: string): Promise<TableMeta> {
     const [schema, name] = this.split(table)
     const db = quoteIdent(database)
-    const r = await this.req()
+    const colsTask = this.req()
       .input('schema', sql.NVarChar(128), schema)
       .input('table', sql.NVarChar(128), name)
       .query<any>(`SELECT c.name AS COLUMN_NAME, ty.name AS DATA_TYPE,
@@ -265,19 +275,6 @@ export class MSSqlAdapter extends BaseAdapter {
                      ON pk.object_id = i.object_id AND pk.index_id = i.index_id AND pk.column_id = c.column_id
                    WHERE s.name = @schema AND o.name = @table AND o.type IN ('U','V')
                    ORDER BY c.column_id`)
-    const columns: ColumnMeta[] = r.recordset.map((c: any) => ({
-      name: c.COLUMN_NAME,
-      type: this.typeText(c),
-      nullable: !!c.IS_NULLABLE,
-      defaultValue: c.COLUMN_DEFAULT ?? null,
-      primaryKey: c.IS_PK === 1,
-      autoIncrement: !!c.IS_IDENTITY,
-      comment: '',
-      ordinal: c.ORDINAL_POSITION
-    }))
-    const primaryKeys = columns.filter(c => c.primaryKey).map(c => c.name)
-    this.pkCache.set(`${database}.${table}`, primaryKeys)
-
     const ixTask = this.req()
       .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
       .query<any>(`SELECT i.name AS name, i.is_unique AS is_unique, i.is_primary_key AS is_pk, c.name AS col, ic.key_ordinal
@@ -333,7 +330,21 @@ export class MSSqlAdapter extends BaseAdapter {
       })
       .catch(e => { log.warn('mssql', e); return [] as ForeignKeyMeta[] /* ignore */ })
 
-    const [indexes, foreignKeys] = await Promise.all([ixTask, fkTask])
+    const [r, indexes, foreignKeys] = await Promise.all([colsTask, ixTask, fkTask])
+    const columns: ColumnMeta[] = r.recordset.map((c: any) => ({
+      name: c.COLUMN_NAME,
+      type: this.typeText(c),
+      nullable: !!c.IS_NULLABLE,
+      defaultValue: c.COLUMN_DEFAULT ?? null,
+      primaryKey: c.IS_PK === 1,
+      autoIncrement: !!c.IS_IDENTITY,
+      comment: '',
+      ordinal: c.ORDINAL_POSITION
+    }))
+    const primaryKeys = columns.filter(c => c.primaryKey).map(c => c.name)
+    this.pkCache.set(`${database}.${table}`, primaryKeys)
+
+
 
     const kind: TableMeta['kind'] = r.recordset[0]?.OBJ_TYPE === 'V' ? 'view' : 'table'
     const meta: TableMeta = { name: table, kind, columns, primaryKeys, indexes, foreignKeys, ddl: '' }
@@ -379,8 +390,7 @@ export class MSSqlAdapter extends BaseAdapter {
   }
 
   /** 表属性：sys.tables + 分区统计（大小/行数）+ sys.triggers */
-  override async tableProperties(database: string, table: string): Promise<TableProperties> {
-    const base = await super.tableProperties(database, table)
+  override async tablePropertiesFresh(database: string, table: string): Promise<TableProperties> {
     const [schema, name] = this.split(table)
     const db = quoteIdent(database)
     const num = (v: any) => (v === null || v === undefined || v === '' ? undefined : Number(v))
@@ -389,10 +399,11 @@ export class MSSqlAdapter extends BaseAdapter {
       const d = v instanceof Date ? v : new Date(v)
       return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('sv-SE').replace('T', ' ')
     }
-    try {
-      const r = await this.req()
-        .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
-        .query<any>(`SELECT t.create_date, t.modify_date,
+    const empty = { recordset: [] as any[] }
+    // 基础信息（共享 tableMeta 缓存）/ 统计 / 触发器三路并行（原串行）
+    const infoTask = this.req()
+      .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
+      .query<any>(`SELECT t.create_date, t.modify_date,
                             CAST(ep.value AS nvarchar(4000)) AS comment,
                             (SELECT SUM(p.rows) FROM ${db}.sys.partitions p
                               WHERE p.object_id = t.object_id AND p.index_id IN (0,1)) AS row_count,
@@ -407,23 +418,10 @@ export class MSSqlAdapter extends BaseAdapter {
                      LEFT JOIN ${db}.sys.extended_properties ep
                        ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
                      WHERE s.name = @schema AND t.name = @table`)
-      const row: any = r.recordset[0]
-      if (row) {
-        base.createdAt = dt(row.create_date)
-        base.updatedAt = dt(row.modify_date)
-        base.comment = row.comment || undefined
-        base.rowCount = num(row.row_count)
-        base.totalSize = num(row.total_size)
-        base.dataSize = num(row.data_size)
-        if (base.totalSize !== undefined && base.dataSize !== undefined) {
-          base.indexSize = Math.max(0, base.totalSize - base.dataSize)
-        }
-      }
-    } catch (e) { log.warn('mssql', e); /* 视图或权限不足时只显示基础信息 */ }
-    try {
-      const r = await this.req()
-        .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
-        .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def,
+      .catch(e => { log.warn('mssql', e); return empty /* 视图或权限不足时只显示基础信息 */ })
+    const trigTask = this.req()
+      .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
+      .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def,
                             tr.is_instead_of_trigger AS instead_of, tr.is_disabled AS disabled,
                             (SELECT STRING_AGG(te.type_desc, ' OR ') FROM ${db}.sys.trigger_events te
                               WHERE te.object_id = tr.object_id) AS events
@@ -432,37 +430,53 @@ export class MSSqlAdapter extends BaseAdapter {
                      JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
                      WHERE s.name = @schema AND t.name = @table AND tr.is_ms_shipped = 0
                      ORDER BY tr.name`)
-      base.triggers = r.recordset.map((x: any) => ({
+      .then(r => r.recordset.map((x: any) => ({
         name: x.name,
         timing: x.instead_of ? 'INSTEAD OF' : 'AFTER',
         event: [x.events || '', x.disabled ? '(disabled)' : ''].filter(Boolean).join(' '),
         statement: x.def || ''
-      }))
-      base.supported.triggers = true
-    } catch (e) {
-      // STRING_AGG 需 SQL Server 2017+；旧版/权限不足时回退到不带事件的查询，
-      // 至少把触发器名与定义列出来，而不是整页「暂不支持」（失败降级）
-      log.warn('mssql', e)
-      try {
-        const r = await this.req()
-          .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
-          .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def,
+      })))
+      .catch(async e => {
+        // STRING_AGG 需 SQL Server 2017+；旧版/权限不足时回退到不带事件的查询
+        log.warn('mssql', e)
+        try {
+          const r = await this.req()
+            .input('schema', sql.NVarChar(128), schema).input('table', sql.NVarChar(128), name)
+            .query<any>(`SELECT tr.name AS name, OBJECT_DEFINITION(tr.object_id) AS def,
                               tr.is_instead_of_trigger AS instead_of
                        FROM ${db}.sys.triggers tr
                        JOIN ${db}.sys.objects t ON t.object_id = tr.parent_id
                        JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
                        WHERE s.name = @schema AND t.name = @table AND tr.is_ms_shipped = 0
                        ORDER BY tr.name`)
-        base.triggers = r.recordset.map((x: any) => ({
-          name: x.name, timing: x.instead_of ? 'INSTEAD OF' : 'AFTER', statement: x.def || ''
-        }))
-        base.supported.triggers = true
-      } catch (e2) { log.warn('mssql', e2); /* 仍失败则保持 supported=false，面板显示暂不支持 */ }
+          return r.recordset.map((x: any) => ({
+            name: x.name, timing: x.instead_of ? 'INSTEAD OF' : 'AFTER', statement: x.def || ''
+          }))
+        } catch (e2) { log.warn('mssql', e2); return null /* 仍失败则保持 supported=false */ }
+      })
+    const [base, info, triggers] = await Promise.all([
+      super.tablePropertiesFresh(database, table), infoTask, trigTask
+    ])
+    const row: any = info.recordset[0]
+    if (row) {
+      base.createdAt = dt(row.create_date)
+      base.updatedAt = dt(row.modify_date)
+      base.comment = row.comment || undefined
+      base.rowCount = num(row.row_count)
+      base.totalSize = num(row.total_size)
+      base.dataSize = num(row.data_size)
+      if (base.totalSize !== undefined && base.dataSize !== undefined) {
+        base.indexSize = Math.max(0, base.totalSize - base.dataSize)
+      }
+    }
+    if (triggers) {
+      base.triggers = triggers
+      base.supported.triggers = true
     }
     return base
   }
 
-  async query(sqlText: string, database?: string): Promise<QueryResult> {
+  async queryFresh(sqlText: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
     // 会话池保证同一标签的连续执行落在同一条物理连接上，#temp / @变量 / SET 才能跨语句存活；
     // USE 仍然显式带上，切换标签里的目标库时不必依赖上一条语句的副作用。
@@ -474,6 +488,13 @@ export class MSSqlAdapter extends BaseAdapter {
     if (database && ownBatch) await this.runSession(`USE ${quoteIdent(database)};`)
     const prefix = database && !ownBatch ? `USE ${quoteIdent(database)};\n` : ''
     const batches = splitGoBatches(sqlText)
+    // 分页取数：单批可分页 SELECT 改写成 OFFSET/FETCH 只取一批；
+    // GO 多批 / 不可分页语句回落原路径按总上限截断
+    const plan = opts?.paged && batches.length <= 1 ? await this.planPageAsync(sqlText, database, opts.offset || 0, opts.limit) : null
+    if (plan) {
+      const r = await this.runSession(prefix + plan.sql)
+      return this.finalizePaged(this.shape(r, sqlText, t0, plan.fetch), plan, opts?.offset || 0)
+    }
     // 直接整段发过去会报语法错误，而且 CREATE VIEW / PROCEDURE 必须独占一个批次。
     if (batches.length > 1) {
       let last: QueryResult | null = null
@@ -493,7 +514,8 @@ export class MSSqlAdapter extends BaseAdapter {
   }
 
   /** 把一次 batch() 的结果整理成界面用的 QueryResult（多记录集保留成「结果 1/2…」） */
-  private shape(r: any, sqlText: string, t0: number): QueryResult {
+  private shape(r: any, sqlText: string, t0: number, capOverride?: number): QueryResult {
+    const cap = capOverride ?? this.maxRowsLimit
     // 前置 USE 会先产生一个空记录集，必须取「最后一个有数据的记录集」，否则 SELECT 结果会被丢掉
     const sets: any[] = (r.recordsets || []).filter((s: any) => Array.isArray(s))
     // 带列元数据的记录集才算「结果」；前置 USE 产生的空记录集没有列，要排除
@@ -502,10 +524,10 @@ export class MSSqlAdapter extends BaseAdapter {
     const rows = withRows.length ? withRows[withRows.length - 1] : (dataSets.length ? dataSets[dataSets.length - 1] : (r.recordset || []))
     /* 存储过程返回多个记录集时，之前只留下最后一个，前几段结果直接丢掉 */
     const multi: QueryResult['resultSets'] = dataSets.length > 1
-      ? dataSets.map(s => ({ sql: sqlText, result: makeResult(s, t0, { maxRows: this.maxRowsLimit, columnTypes: typesOfRecordset(s) }) }))
+      ? dataSets.map(s => ({ sql: sqlText, result: makeResult(s, t0, { maxRows: cap, homogeneous: true, columnTypes: typesOfRecordset(s) }) }))
       : undefined
     if (rows && rows.length) {
-      const one = makeResult(rows, t0, { maxRows: this.maxRowsLimit, columnTypes: typesOfRecordset(rows) })
+      const one = makeResult(rows, t0, { maxRows: cap, homogeneous: true, columnTypes: typesOfRecordset(rows) })
       return multi ? { ...one, resultSets: multi } : one
     }
     const affected = r.rowsAffected?.reduce((a: number, b: number) => a + b, 0) ?? 0
@@ -553,7 +575,6 @@ export class MSSqlAdapter extends BaseAdapter {
     const schema = parts.length > 1 ? parts[0] : 'dbo'
     const name = parts.length > 1 ? parts.slice(1).join('.') : opts.table
     const full = `${quoteIdent(opts.database)}.${quoteIdent(schema)}.${quoteIdent(name)}`
-    // 筛选面板准则（数值列也能「包含」：LIKE 前先 CAST 成字符串）
     const w = buildWhere(
       opts.conditions,
       { quote: f => quoteIdent(f), ph: i => `@p${i}`, like: 'LIKE', text: col => `CAST(${col} AS NVARCHAR(MAX))` },
@@ -564,59 +585,76 @@ export class MSSqlAdapter extends BaseAdapter {
     if (opts.whereSql && opts.whereSql.trim()) where.push('(' + opts.whereSql.trim() + ')')
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
     const bind = (req: any) => { w.params.forEach((v, i) => req.input(`p${i}`, sql.NVarChar, v == null ? null : String(v))) }
-    let sortSql: string
-    const explicitOrder = orderBySql(opts, s => quoteIdent(s))
-    if (explicitOrder) {
-      sortSql = explicitOrder
-    } else {
-      // 无显式排序时用主键稳定排序，避免 OFFSET/FETCH 翻页重复或漏行。
-      // 单条 sys 目录查询 + 缓存，命中缓存后零往返。
-      const pk = await this.pkOf(opts.database, opts.table)
-      sortSql = pk.length
-        ? ` ORDER BY ${pk.map(c => quoteIdent(c) + ' ASC').join(', ')}`
-        // 视图 / 无主键表用 ORDER BY (SELECT NULL)：SQL Server 允许 OFFSET/FETCH，且不产生额外排序
-        : ' ORDER BY (SELECT NULL)'
-    }
     const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
-    // 裸表浏览读 sys.partitions 的行数统计（元数据，毫秒级）；筛选时才 COUNT(*)
     const plain = isPlainBrowse(opts)
-    let total = 0
-    let totalEstimated = false
-    if (plain) {
-      try {
-        const c = this.req()
-        const parts = opts.table.split('.')
-        const schema = parts.length > 1 ? parts[0] : 'dbo'
-        const name = parts.length > 1 ? parts.slice(1).join('.') : opts.table
-        c.input('db', sql.NVarChar, opts.database).input('schema', sql.NVarChar, schema).input('table', sql.NVarChar, name)
-        const cr = await c.query<any>(
-          `SELECT SUM(p.rows) AS c FROM sys.partitions p
-           JOIN sys.tables t ON t.object_id = p.object_id
-           JOIN sys.schemas s ON s.schema_id = t.schema_id
-           WHERE DB_NAME() = @db AND s.name = @schema AND t.name = @table AND p.index_id IN (0,1)`
-        )
-        const v = Number(cr.recordset[0]?.c)
-        if (Number.isFinite(v) && v > 0) { total = v; totalEstimated = true }
-      } catch (e) { log.warn('mssql', e); /* 权限不足时回退 COUNT(*) */ }
+    const explicitOrder = orderBySql(opts, s => quoteIdent(s))
+    // 取页 SQL：深分页延迟关联（主键走 pkCache/tableMeta）；无显式排序时主键定序，
+    // 无主键用 ORDER BY (SELECT NULL) 满足 OFFSET/FETCH 且不产生额外排序
+    const rowsTask = (async () => {
+      let sqlText: string
+      if (offset >= DEEP_OFFSET) {
+        const pk = await this.pkOf(opts.database, opts.table)
+        const dj = deferredJoinSql({
+          tableRef: full, pkCols: pk, whereSql, sorts: sortKeys(opts),
+          quote: c => quoteIdent(c), offset, limit: opts.pageSize, dialect: 'mssql'
+        })
+        sqlText = dj || ''
+        if (!sqlText) {
+          const sortSql = explicitOrder || (pk.length
+            ? ` ORDER BY ${pk.map(c => quoteIdent(c) + ' ASC').join(', ')}`
+            : ' ORDER BY (SELECT NULL)')
+          sqlText = `SELECT * FROM ${full}${whereSql}${sortSql} OFFSET ${offset} ROWS FETCH NEXT ${opts.pageSize} ROWS ONLY`
+        }
+      } else if (explicitOrder) {
+        sqlText = `SELECT * FROM ${full}${whereSql}${explicitOrder} OFFSET ${offset} ROWS FETCH NEXT ${opts.pageSize} ROWS ONLY`
+      } else {
+        const pk = await this.pkOf(opts.database, opts.table)
+        const sortSql = pk.length
+          ? ` ORDER BY ${pk.map(c => quoteIdent(c) + ' ASC').join(', ')}`
+          : ' ORDER BY (SELECT NULL)'
+        sqlText = `SELECT * FROM ${full}${whereSql}${sortSql} OFFSET ${offset} ROWS FETCH NEXT ${opts.pageSize} ROWS ONLY`
+      }
+      const req = this.req()
+      bind(req)
+      return req.query<any>(sqlText)
+    })()
+    // 计数与取页并行；筛选计数 15s 缓存；裸表读 sys.partitions 估算（跨库用三段式目录）
+    const countTask = plain
+      ? (() => {
+          const c = this.req()
+          c.input('schema', sql.NVarChar, schema).input('table', sql.NVarChar, name)
+          const db = quoteIdent(opts.database)
+          return c.query<any>(
+            `SELECT SUM(p.rows) AS c FROM ${db}.sys.partitions p
+             JOIN ${db}.sys.tables t ON t.object_id = p.object_id
+             JOIN ${db}.sys.schemas s ON s.schema_id = t.schema_id
+             WHERE s.name = @schema AND t.name = @table AND p.index_id IN (0,1)`
+          ).then(cr => {
+            const v = Number(cr.recordset[0]?.c)
+            return Number.isFinite(v) && v > 0 ? { total: v, estimated: true } : null
+          }).catch(e => { log.warn('mssql', e); return null /* 权限不足时回退 COUNT(*) */ })
+        })()
+      : this.cachedCount(opts.database, opts.table, whereSql + JSON.stringify(w.params), async () => {
+          const c = this.req()
+          bind(c)
+          const cr = await c.query<any>(`SELECT COUNT(*) AS c FROM ${full}${whereSql}`)
+          return Number(cr.recordset[0]?.c || 0)
+        }).then(total => ({ total, estimated: false }))
+    const [counted, r] = await Promise.all([countTask, rowsTask])
+    let total = counted?.total ?? 0
+    let totalEstimated = counted?.estimated ?? false
+    if (!counted) {
+      total = await this.cachedCount(opts.database, opts.table, 'plain', async () => {
+        const cr = await this.req().query<any>(`SELECT COUNT(*) AS c FROM ${full}`)
+        return Number(cr.recordset[0]?.c || 0)
+      })
+      totalEstimated = false
     }
-    if (!plain || total <= 0) {
-      const cr = await (() => {
-        // 统计必须与筛选参数在同一 request 上，否则 @pN 未定义会报错
-        const c = this.req()
-        bind(c)
-        return c.query<any>(`SELECT COUNT(*) AS c FROM ${full}${whereSql}`)
-      })()
-      total = Number(cr.recordset[0]?.c || 0)
-    }
-    // 注意 params 在同一个 request 上，需重新构造
-    const req2 = this.req()
-    bind(req2)
-    const r = await req2.query<any>(`SELECT * FROM ${full}${whereSql}${sortSql} OFFSET ${offset} ROWS FETCH NEXT ${opts.pageSize} ROWS ONLY`)
     const res = makeResult(r.recordset, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
     return { ...res, total, totalEstimated }
   }
 
-  async insert(database: string, table: string, row: Record<string, any>) {
+  async insertFresh(database: string, table: string, row: Record<string, any>) {
     const keys = Object.keys(row)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
     const [schema, name] = this.split(table)
@@ -628,7 +666,7 @@ export class MSSqlAdapter extends BaseAdapter {
     catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async update(database: string, table: string, key: RowKey, row: Record<string, any>) {
+  async updateFresh(database: string, table: string, key: RowKey, row: Record<string, any>) {
     const keys = Object.keys(row)
     const kk = Object.keys(key)
     if (!keys.length) return { ok: false, message: bi('没有可更新的字段', 'No updatable columns') }
@@ -646,7 +684,7 @@ export class MSSqlAdapter extends BaseAdapter {
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async remove(database: string, table: string, key: RowKey) {
+  async removeFresh(database: string, table: string, key: RowKey) {
     const kk = Object.keys(key)
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
     const [schema, name] = this.split(table)
@@ -661,11 +699,12 @@ export class MSSqlAdapter extends BaseAdapter {
   }
 
   async cancel(): Promise<void> {
+    // 只取消会话池在途请求（查询窗口），主池元数据/分页不受影响
     for (const r of this.activeRequests) { try { r.cancel() } catch (e) { log.warn('mssql', e); /* ignore */ } }
   }
 
   /** 批量插入：多行 VALUES + 事务；自动处理 IDENTITY 列 */
-  async insertMany(database: string, table: string, rows: Record<string, any>[]) {
+  async insertManyFresh(database: string, table: string, rows: Record<string, any>[]) {
     if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
     if (!this.pool) return { ok: false, message: bi('连接未建立', 'Not connected') }
     const keys: string[] = []
@@ -704,7 +743,7 @@ export class MSSqlAdapter extends BaseAdapter {
   }
 
   // ——— 表设计器 ———
-  async createTableWithColumns(database: string, table: string, columns: ColumnDef[]): Promise<string[]> {
+  async createTableWithColumnsFresh(database: string, table: string, columns: ColumnDef[]): Promise<string[]> {
     if (!columns.length) throw new Error(bi('至少需要一个字段', 'At least one column is required'))
     const [schema, name] = this.split(table)
     const q = (s: string) => quoteIdent(s)
@@ -716,7 +755,7 @@ export class MSSqlAdapter extends BaseAdapter {
     return [text]
   }
 
-  async alterTable(database: string, table: string, plan: TableDesignPlan): Promise<string[]> {
+  async alterTableFresh(database: string, table: string, plan: TableDesignPlan): Promise<string[]> {
     const [schema, name] = this.split(table)
     const q = (s: string) => quoteIdent(s)
     const full = `${q(database)}.${q(schema)}.${q(name)}`
@@ -728,7 +767,7 @@ export class MSSqlAdapter extends BaseAdapter {
       stmts.push(`ALTER TABLE ${full} ALTER COLUMN ${q(c.name)} ${c.type} ${c.nullable ? 'NULL' : 'NOT NULL'}`)
     }
     if (plan.primaryKey) {
-      const current = await this.tableMeta(database, table)
+      const current = await this.tableMetaFresh(database, table)
       const next = plan.primaryKey.filter(Boolean)
       if (next.join(',') !== current.primaryKeys.join(',')) {
         if (current.primaryKeys.length) {
@@ -760,13 +799,13 @@ export class MSSqlAdapter extends BaseAdapter {
   }
 
   // ——— 对象管理（DDL） ———
-  async createDatabase(name: string): Promise<void> {
+  async createDatabaseFresh(name: string): Promise<void> {
     await this.run(`CREATE DATABASE ${quoteIdent(name)}`)
   }
-  async dropDatabase(name: string): Promise<void> {
+  async dropDatabaseFresh(name: string): Promise<void> {
     await this.run(`ALTER DATABASE ${quoteIdent(name)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ${quoteIdent(name)}`)
   }
-  async createObject(database: string, kind: string, name: string): Promise<void> {
+  async createObjectFresh(database: string, kind: string, name: string): Promise<void> {
     if (kind !== 'table') throw new Error(bi('请使用 SQL 编辑器创建该对象', 'Use the SQL editor to create this object'))
     const [schema, obj] = this.split(name)
     await this.run(`CREATE TABLE ${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(obj)} (id BIGINT IDENTITY(1,1) PRIMARY KEY)`)
@@ -780,20 +819,20 @@ export class MSSqlAdapter extends BaseAdapter {
        WHERE s.name = ${quoteIdent(schema)} AND o.name = ${quoteIdent(obj)}`)
     return (r.recordset || []).map((x: any) => ({ name: x.name, expression: String(x.definition || '').replace(/^\(|\)$/g, '') }))
   }
-  async addCheck(database: string, table: string, name: string, expression: string): Promise<string> {
+  async addCheckFresh(database: string, table: string, name: string, expression: string): Promise<string> {
     const [schema, obj] = this.split(table)
     const sql = `ALTER TABLE ${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(obj)} ADD CONSTRAINT ${quoteIdent(name)} CHECK (${expression})`
     await this.run(sql)
     return sql
   }
-  async dropCheck(database: string, table: string, name: string): Promise<string> {
+  async dropCheckFresh(database: string, table: string, name: string): Promise<string> {
     const [schema, obj] = this.split(table)
     const sql = `ALTER TABLE ${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(obj)} DROP CONSTRAINT ${quoteIdent(name)}`
     await this.run(sql)
     return sql
   }
 
-  async dropObject(database: string, kind: string, name: string): Promise<void> {
+  async dropObjectFresh(database: string, kind: string, name: string): Promise<void> {
     const [schema, obj] = this.split(name)
     const kw = kind === 'view' ? 'VIEW' : kind === 'procedure' ? 'PROCEDURE' : kind === 'function' ? 'FUNCTION' : 'TABLE'
     // DROP VIEW / PROCEDURE / FUNCTION 不接受库名前缀（报 “does not allow specifying the database name”，D-04），
@@ -804,21 +843,21 @@ export class MSSqlAdapter extends BaseAdapter {
     }
     await this.run(`DROP ${kw} IF EXISTS ${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(obj)}`)
   }
-  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> {
+  async renameObjectFresh(database: string, kind: string, oldName: string, newName: string): Promise<void> {
     const [schema, obj] = this.split(oldName)
     const [, nw] = this.split(newName)
     // sp_rename 的对象名只接受 [schema.]object，不能带库名前缀（带库名会报
     // “No item by the name of 'db.tbl' could be found”，D-03）；先切库再改名
     await this.run(`USE ${quoteIdent(database)}; EXEC sp_rename ${sql_quote(`${schema}.${obj}`)}, ${sql_quote(nw)}`)
   }
-  async truncateObject(database: string, kind: string, name: string): Promise<void> {
+  async truncateObjectFresh(database: string, kind: string, name: string): Promise<void> {
     if (kind !== 'table') throw new Error(bi('仅支持清空数据表', 'Only tables can be truncated'))
     const [schema, obj] = this.split(name)
     await this.run(`TRUNCATE TABLE ${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(obj)}`)
   }
 
   /** 复制表：SELECT INTO 复制结构与数据；仅结构时加 WHERE 1=0（targetDb 用于跨库粘贴） */
-  async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
+  async copyTableFresh(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
     const [schema, obj] = this.split(table)
     const [ns, nobj] = newName.includes('.') ? this.split(newName) : [schema, newName]
     const sql = `SELECT * INTO ${quoteIdent(targetDb || database)}.${quoteIdent(ns)}.${quoteIdent(nobj)} FROM ${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(obj)}${withData ? '' : ' WHERE 1 = 0'}`
@@ -830,7 +869,7 @@ export class MSSqlAdapter extends BaseAdapter {
    * 表维护：DBCC CHECKTABLE / 重建索引 / 更新统计信息。
    * 注意 DBCC 的对象名是**字符串字面量**，不能再套方括号，否则会报语法错。
    */
-  async maintainTable(database: string, table: string, op: string): Promise<MaintainResult> {
+  async maintainTableFresh(database: string, table: string, op: string): Promise<MaintainResult> {
     const [schema, obj] = this.split(table)
     const full = `${quoteIdent(database)}.${quoteIdent(schema)}.${quoteIdent(obj)}`
     const literal = `${database}.${schema}.${obj}`.replace(/'/g, "''")
@@ -850,21 +889,21 @@ export class MSSqlAdapter extends BaseAdapter {
   }
 
   // ——— 索引 / 外键 / 服务器信息 ———
-  async createIndex(database: string, table: string, index: IndexMeta): Promise<string> {
+  async createIndexFresh(database: string, table: string, index: IndexMeta): Promise<string> {
     const q = (s: string) => quoteIdent(s)
     const [schema, name] = this.split(table)
     const sql = `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${q(index.name)} ON ${q(database)}.${q(schema)}.${q(name)} (${index.columns.map(q).join(', ')})`
     await this.run(sql)
     return sql
   }
-  async dropIndex(database: string, table: string, name: string): Promise<string> {
+  async dropIndexFresh(database: string, table: string, name: string): Promise<string> {
     const q = (s: string) => quoteIdent(s)
     const [schema, tbl] = this.split(table)
     const sql = `DROP INDEX ${q(name)} ON ${q(database)}.${q(schema)}.${q(tbl)}`
     await this.run(sql)
     return sql
   }
-  async addForeignKey(database: string, table: string, fk: ForeignKeyMeta): Promise<string> {
+  async addForeignKeyFresh(database: string, table: string, fk: ForeignKeyMeta): Promise<string> {
     const q = (s: string) => quoteIdent(s)
     const [schema, name] = this.split(table)
     const [refSchema, refName] = this.split(fk.refTable)
@@ -874,7 +913,7 @@ export class MSSqlAdapter extends BaseAdapter {
     await this.run(sql)
     return sql
   }
-  async dropForeignKey(database: string, table: string, name: string): Promise<string> {
+  async dropForeignKeyFresh(database: string, table: string, name: string): Promise<string> {
     const q = (s: string) => quoteIdent(s)
     const [schema, tbl] = this.split(table)
     const sql = `ALTER TABLE ${q(database)}.${q(schema)}.${q(tbl)} DROP CONSTRAINT ${q(name)}`
@@ -883,17 +922,16 @@ export class MSSqlAdapter extends BaseAdapter {
   }
   async users(): Promise<DbUser[]> {
     try {
-      const r = await this.req().query<any>(`SELECT name, type_desc, is_disabled, principal_id
-        FROM sys.server_principals
-        WHERE type IN ('S','U','G','R') AND name NOT LIKE '##%' ORDER BY name`)
-      const sysadmin = new Set<string>()
-      try {
-        const s = await this.req().query<any>(`SELECT p.name FROM sys.server_role_members m
+      const [r, s] = await Promise.all([
+        this.req().query<any>(`SELECT name, type_desc, is_disabled, principal_id
+          FROM sys.server_principals
+          WHERE type IN ('S','U','G','R') AND name NOT LIKE '##%' ORDER BY name`),
+        this.req().query<any>(`SELECT p.name FROM sys.server_role_members m
           JOIN sys.server_principals r ON r.principal_id = m.role_principal_id
           JOIN sys.server_principals p ON p.principal_id = m.member_principal_id
-          WHERE r.name = 'sysadmin'`)
-        for (const row of s.recordset as any[]) sysadmin.add(row.name)
-      } catch (e) { log.warn('mssql', e); /* 权限不足 */ }
+          WHERE r.name = 'sysadmin'`).catch(e => { log.warn('mssql', e); return { recordset: [] as any[] } })
+      ])
+      const sysadmin = new Set<string>((s.recordset as any[]).map(row => row.name))
       return r.recordset.map((x: any) => ({
         name: x.name,
         isRole: String(x.type_desc).includes('ROLE'),
@@ -908,42 +946,43 @@ export class MSSqlAdapter extends BaseAdapter {
   async serverStatus(): Promise<ServerStatusItem[]> {
     const out: ServerStatusItem[] = []
     try {
-      const v = await this.req().query<any>(`SELECT @@VERSION AS v, @@SERVERNAME AS n, SERVERPROPERTY('Edition') AS e`)
-      const row = v.recordset?.[0] || {}
-      out.push({ key: 'server', value: String(row.n || '-'), group: 'Server' })
-      out.push({ key: 'version', value: String(row.v || '').split('\n')[0] || '-', group: 'Server' })
-      out.push({ key: 'edition', value: String(row.e || '-'), group: 'Server' })
-      const s = await this.req().query<any>(`SELECT
-          (SELECT COUNT(*) FROM sys.dm_exec_sessions) AS sessions,
-          (SELECT COUNT(*) FROM sys.dm_exec_requests) AS requests,
-          (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE status = 'running') AS running,
-          (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1) AS user_sessions,
-          (SELECT SUM(CAST(size AS BIGINT)) * 8 FROM sys.master_files) AS kb_total`)
-      for (const [k, val] of Object.entries(s.recordset?.[0] || {})) {
-        if (k === 'kb_total') out.push({ key: 'database_size_mb', value: (Number(val) / 1024).toFixed(1), group: 'Storage' })
-        else out.push({ key: k, value: String(val), group: 'Sessions' })
-      }
-      try {
-        const sz = await this.req().query<any>(`SELECT TOP 15 t.name AS name, SUM(p.rows) AS rows_,
+      const empty = { recordset: [] as any[] }
+      const [v, s, sz, w] = await Promise.all([
+        this.req().query<any>(`SELECT @@VERSION AS v, @@SERVERNAME AS n, SERVERPROPERTY('Edition') AS e`),
+        this.req().query<any>(`SELECT
+            (SELECT COUNT(*) FROM sys.dm_exec_sessions) AS sessions,
+            (SELECT COUNT(*) FROM sys.dm_exec_requests) AS requests,
+            (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE status = 'running') AS running,
+            (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1) AS user_sessions,
+            (SELECT SUM(CAST(size AS BIGINT)) * 8 FROM sys.master_files) AS kb_total`),
+        this.req().query<any>(`SELECT TOP 15 t.name AS name, SUM(p.rows) AS rows_,
             SUM(a.total_pages) * 8 AS kb
           FROM sys.tables t
           JOIN sys.indexes i ON i.object_id = t.object_id
           JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id = i.index_id
           JOIN sys.allocation_units a ON a.container_id = p.partition_id
-          GROUP BY t.name ORDER BY kb DESC`)
-        for (const row of sz.recordset as any[]) {
-          out.push({ key: row.name, value: Number(row.rows_ || 0).toLocaleString() + ' 行 · ' + (Number(row.kb) / 1024).toFixed(2) + ' MB', group: 'Top tables' })
-        }
-      } catch (e) { log.warn('mssql', e); /* 权限不足忽略 */ }
-      const w = await this.req().query<any>(`SELECT TOP 20
-          r.session_id, s.login_name, r.status, r.command,
-          r.total_elapsed_time / 1000 AS elapsed_ms, SUBSTRING(t.text, 1, 80) AS stmt
-        FROM sys.dm_exec_requests r
-        LEFT JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id
-        OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t
-        WHERE r.session_id <> @@SPID`)
-      for (const row of w.recordset as any[]) {
-        out.push({ key: `${row.session_id} · ${row.login_name || '-'}`, value: `${row.status}/${row.command} · ${row.elapsed_ms}ms · ${row.stmt || ''}`, group: 'Active' })
+          GROUP BY t.name ORDER BY kb DESC`).catch(e => { log.warn('mssql', e); return empty }),
+        this.req().query<any>(`SELECT TOP 20
+            r.session_id, s.login_name, r.status, r.command,
+            r.total_elapsed_time / 1000 AS elapsed_ms, SUBSTRING(t.text, 1, 80) AS stmt
+          FROM sys.dm_exec_requests r
+          LEFT JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id
+          OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t
+          WHERE r.session_id <> @@SPID`)
+      ])
+      const row = v.recordset?.[0] || {}
+      out.push({ key: 'server', value: String(row.n || '-'), group: 'Server' })
+      out.push({ key: 'version', value: String(row.v || '').split('\n')[0] || '-', group: 'Server' })
+      out.push({ key: 'edition', value: String(row.e || '-'), group: 'Server' })
+      for (const [k, val] of Object.entries(s.recordset?.[0] || {})) {
+        if (k === 'kb_total') out.push({ key: 'database_size_mb', value: (Number(val) / 1024).toFixed(1), group: 'Storage' })
+        else out.push({ key: k, value: String(val), group: 'Sessions' })
+      }
+      for (const r of sz.recordset as any[]) {
+        out.push({ key: r.name, value: Number(r.rows_ || 0).toLocaleString() + ' 行 · ' + (Number(r.kb) / 1024).toFixed(2) + ' MB', group: 'Top tables' })
+      }
+      for (const r of w.recordset as any[]) {
+        out.push({ key: `${r.session_id} · ${r.login_name || '-'}`, value: `${r.status}/${r.command} · ${r.elapsed_ms}ms · ${r.stmt || ''}`, group: 'Active' })
       }
     } catch (e: any) {
       out.push({ key: 'error', value: e?.message || String(e), group: 'Error' })

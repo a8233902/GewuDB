@@ -17,7 +17,8 @@ import type { UpdateCheckResult, UpdateDownloadState } from '@shared/types'
 export function UpdateDialog({ onClose, initial }: { onClose: () => void; initial?: UpdateCheckResult | null }) {
   const { t, m } = useI18n()
   useEscClose(onClose)
-  const { setSettings } = useStore()
+  // selector 化（性能组 11）：裸 useStore() 会让任意 store 变化（toast/状态栏/标签）都重渲染本弹窗
+  const setSettings = useStore(s => s.setSettings)
   const [state, setState] = useState<UpdateCheckResult | null>(initial ?? null)
   const [loading, setLoading] = useState(!initial)
   const [dl, setDl] = useState<UpdateDownloadState>({ status: 'idle' })

@@ -7,8 +7,10 @@ import { Decoration, EditorView, hoverTooltip, keymap } from '@codemirror/view'
 import { toggleComment } from '@codemirror/commands'
 import { Icon } from './Icon'
 import { useStore, tableKey } from '../store/useStore'
-import { effectiveTheme } from '../appearance'
-import { useI18n, tPlain } from '../i18n'
+import { useShallow } from 'zustand/react/shallow'
+import { resolveTheme } from '../appearance'
+import { useI18n, tPlain, currentLang } from '../i18n'
+import { rankOptions, completionValidFor, completionStillValid, COMPLETION_POOL_LIMIT, COMPLETION_RANK_LIMIT } from '@shared/perf'
 import { splitStatements, statementAt } from '../sqlStatements'
 import { sqlEditorExtensions } from '../sqlTheme'
 import { beautifySql } from '../sqlFormat'
@@ -20,11 +22,18 @@ import { adoptResult } from '../resultWire'
 import { DataGrid, type ExportFmt } from './DataGrid'
 import { ExportFormatButton, lastExportFormat, rememberExportFormat } from './ExportFormatMenu'
 import { StatementGrid } from './StatementGrid'
+import { BusyOverlay } from './BusyOverlay'
 import { copyToClipboard } from '../utils/clipboard'
 import { setFocusArea } from '../utils/uiFocus'
 import { resolveShortcuts, matchCombo, comboToCodeMirror } from '../shortcuts'
 import { confirmOk } from './ConfirmDialog'
 import { findDangerousStatements, type DangerKind } from '@shared/dangerousSql'
+import { adoptDiscretePage } from '@shared/queryPaging'
+import {
+  normalizeResultPageSize, discretePagingView, clampDiscretePage, pageOffsetOf,
+  lastPageOf, pageAfterPageSizeChange,
+  needsAutoCount
+} from '@shared/resultPaging'
 
 /** 全库表名索引的一条记录：补全的「表名候选 / 表→库定位」都基于它 */
 type TableIdxEntry = { database: string; name: string; kind: string; comment?: string }
@@ -315,7 +324,27 @@ const caseSel = (upper: boolean) => (view: EditorView): boolean => {
 }
 
 /** 一个结果集（一条产生结果集的 SQL 对应一个「结果 N」页签） */
-type ResultSet = { sql: string; result: QueryResult }
+type ResultSet = {
+  sql: string
+  result: QueryResult
+  /** 产生该结果集时的连接/库：离散取页必须回到同一会话上下文 */
+  connId?: string
+  database?: string
+  /** 该结果集自己的当前页 / 每页行数：切结果集回来恢复，不串页 */
+  page?: number
+  pageSize?: number
+  /**
+   * 自动 COUNT 状态（各结果集独立）：undefined=尚未计数（执行后/切到该
+   * 结果集时自动触发），counting=计数中（状态栏「共 … 条」），
+   * done=真实总数已回填，failed=失败明示可重试（不自动重试防死循环）。
+   */
+  countPhase?: 'counting' | 'done' | 'failed'
+  countError?: string
+}
+
+/** 结果集是否可服务端离散分页（与 discretePagingView 的 pageable 同源） */
+const isPageableResult = (r: QueryResult | null | undefined): boolean =>
+  !!r && (r.pageable ?? (r.fetchSize != null || r.pageOffset != null))
 
 export function QueryEditor({ tabId, connId, database }: { tabId: string; connId: string; database: string }) {
   // 首帧直接从标签取 SQL：历史「恢复到编辑器」/ 保存的查询打开时，
@@ -330,6 +359,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const [running, setRunning] = useState(false)
   /** 多语句执行时每个结果集各占一个页签 */
   const [resultSets, setResultSets] = useState<ResultSet[]>([])
+  const resultSetsRef = useRef<ResultSet[]>([])
+  resultSetsRef.current = resultSets
   /** 多语句执行时每条语句的执行情况 */
   const [batches, setBatches] = useState<NonNullable<QueryResult['batches']>>([])
   /**
@@ -362,14 +393,82 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 停止中：按钮置灰，等主进程把已取回的行交回来 */
   const [stopping, setStopping] = useState(false)
   /**
-   * 结果分页：每页行数，0 = 全部；默认 1000 行/页。
-   * 行号跨页连续（1、1001、2001…），翻页只是切显示，不重跑 SQL。
+   * 结果离散分页（DBX 式）：当前页独立状态，翻页按 offset/limit 向主进程
+   * 取该页替换显示，不累计、不本地切片。行号跨页连续。
+   * 每页条数：settings.pageSize（选项 → 数据 → 数据页大小）只是
+   * 新查询窗口的默认值，本窗口打开时取它；之后底部下拉只改本窗口
+   * 自己的条数，不写回设置，设置里改默认值也只影响之后新开的窗口，
+   * 已打开窗口保持自己的（多窗口互不影响）。
+   * 设置尚未从主进程载入时先用 store 默认值，载入完成时采纳一次
+   * 真实默认值（见下方 adoptDefaultPageSize effect）。
    */
-  const [pageSize, setPageSize] = useState(() => {
-    const v = Number(localStorage.getItem('gewudb.resultPageSize'))
-    return [100, 500, 1000, 5000, 0].includes(v) ? v : 1000
-  })
+  const [pageSize, setPageSize] = useState(() =>
+    normalizeResultPageSize(useStore.getState().settings.pageSize))
+  /** 本窗口是否已手动调整过每页条数（手动后不再采纳设置默认值） */
+  const pageSizeManualRef = useRef(false)
+  /** 是否已采纳过启动载入的设置默认值（只采纳一次） */
+  const pageSizeDefaultAdoptedRef = useRef(useStore.getState().settingsLoaded)
   const [page, setPage] = useState(1)
+  /** 离散取页 / COUNT 中：分页控件禁用 + spinner，防重复点击 */
+  const [fetchingMore, setFetchingMore] = useState(false)
+  const [, setFetchingPage] = useState<number | null>(null)
+  /** 浮层点「停止执行」取消取页中：按钮置灰，等取页以 partial/取消收尾 */
+  const [stoppingFetch, setStoppingFetch] = useState(false)
+  const fetchingRef = useRef(false)
+  /** 取页失败原因：条带展示并可重试，当前页数据与页码不受影响（不假跳） */
+  const [fetchError, setFetchError] = useState('')
+  /** COUNT 失败原因：明示，不静默当总数未知 */
+  const [countError, setCountError] = useState('')
+  /** 分页提示（如旧主进程未重启）：条带常显直到下一次成功取页 */
+  const [pageNotice, setPageNotice] = useState('')
+  /** 上一次失败的翻页动作，重试按钮原样再来（已确认过暂存丢弃的不再问） */
+  const lastNavRef = useRef<{ kind: 'goto' | 'size' | 'last' | 'count'; page?: number; size?: number } | null>(null)
+  /** 分页世代：重跑/切连接/切库后，旧取页返回直接丢弃（切结果集不 bump，计数可跨页签完成） */
+  const pageGenRef = useRef(0)
+  /** 结果世代：重跑/切连接/切库后，旧自动 COUNT 返回直接丢弃 */
+  const resultGenRef = useRef(0)
+  /** 当前结果页签镜像：异步 COUNT 完成时判断该不该同步到当前显示 */
+  const activeRsRef = useRef(0)
+  /** 当前显示的是 EXPLAIN 结果（不在 resultSets 里）：不触发自动 COUNT */
+  const explainShownRef = useRef(false)
+  /**
+   * 取页串行队列：取页在标签会话物理连接上执行（USE/#temp/@变量上下文），
+   * 同一时刻只取一页。自动 COUNT 不进这条队列——主进程让普通 SELECT 的
+   * COUNT 走独立连接与翻页并行（爸爸决定 COUNT 不加开关、按现有规则），
+   * 翻页不再排队等 COUNT；依赖会话的 COUNT 由主进程回落同会话，
+   * 渲染层靠 countQueue 串行化计数本身、靠世代检查防串话。
+   */
+  const sessionQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const countQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  /** 是否有 COUNT 正在真正执行（排队中不算）：新执行时据此取消 */
+  const countingActiveRef = useRef(false)
+  const enqueueSession = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const run = sessionQueueRef.current.then(fn, fn)
+    sessionQueueRef.current = run.then(() => undefined, () => undefined)
+    return run
+  }
+  const enqueueCount = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const run = countQueueRef.current.then(fn, fn)
+    countQueueRef.current = run.then(() => undefined, () => undefined)
+    return run
+  }
+  /**
+   * 新 SQL 执行前取代在途的自动 COUNT / 取页：先取消会话上的在途语句，
+   * 再等队列排空（排队中的旧 COUNT 靠 resultGen 世代检查直接跳过），
+   * 保证新查询不与旧 COUNT 并发在同一连接上。取消无效时最多等 5 秒，
+   * 不让执行按钮无限挂起。
+   */
+  const supersedeSessionWork = async (forConnId: string) => {
+    if (countingActiveRef.current || fetchingRef.current) {
+      try { await window.api.query.cancel(forConnId, undefined, tabId) } catch { /* 取消失败靠队列排空兜底 */ }
+    }
+    // 取页队列必须排空；COUNT 队列只等取消落地（独立 COUNT 连接已被
+    // query:cancel 一并取消，旧计数靠 resultGen 世代检查丢弃，不串话）
+    await Promise.race([
+      Promise.all([sessionQueueRef.current, countQueueRef.current]),
+      new Promise<void>(resolve => window.setTimeout(resolve, 5000))
+    ])
+  }
   /** 暂存修改条数（DataGrid 上报，底栏据此显示「应用 / 取消」） */
   const [pendingCount, setPendingCount] = useState(0)
   /** 单元格仍在编辑态且改过原文：小勾此时也可直接点，不能等失焦 */
@@ -402,7 +501,35 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   // 细粒度订阅：元数据写入 store 时不重渲染编辑器，避免补全弹窗被重建
   const connections = useStore(s => s.connections)
   const updateTab = useStore(s => s.updateTab)
-  const settings = useStore(s => s.settings)
+  // 只订阅编辑器真正用到的设置字段（性能组 10）：此前订阅整个 settings，
+  // 改外观/语言等任意设置都会重渲染每个挂载的查询标签（keep-alive 下最多 9 个），
+  // 并连带 extensions/basicSetup 重建 → CodeMirror 全量 reconfigure。
+  const settings = useStore(useShallow(s => ({
+    autoComplete: s.settings.autoComplete,
+    editorBracketMatch: s.settings.editorBracketMatch,
+    editorFontSize: s.settings.editorFontSize,
+    editorLineNumbers: s.settings.editorLineNumbers,
+    editorSyntaxHighlight: s.settings.editorSyntaxHighlight,
+    editorSyntaxMaxMB: s.settings.editorSyntaxMaxMB,
+    editorTabSize: s.settings.editorTabSize,
+    editorWordWrap: s.settings.editorWordWrap,
+    shortcuts: s.settings.shortcuts,
+    theme: s.settings.theme,
+    pageSize: s.settings.pageSize,
+    settingsLoaded: s.settingsLoaded
+  })))
+  /** 设置里的每页条数默认值（选项 → 数据 → 数据页大小）：只决定新窗口初值 */
+  const configuredPageSize = normalizeResultPageSize(settings.pageSize)
+  // 「跟随系统」时系统明暗变化也要让编辑器 chrome 跟上（此前靠 settings 整体换引用偶然触发）
+  const [, setSysThemeTick] = useState(0)
+  useEffect(() => {
+    if (settings.theme !== 'system') return
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)')
+    if (!mq) return
+    const h = () => setSysThemeTick(v => v + 1)
+    mq.addEventListener('change', h)
+    return () => mq.removeEventListener('change', h)
+  }, [settings.theme])
   const { t, m } = useI18n()
   /**
    * Ctrl + 滚轮缩放字号：先改 CSS 变量立即生效，
@@ -538,6 +665,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   useEffect(() => {
     if (prevConnRef.current === connId) return
     prevConnRef.current = connId
+    pageGenRef.current++; resultGenRef.current++; explainShownRef.current = false
+    navBusyRef.current = 0; fetchingRef.current = false; setFetchingMore(false); setFetchingPage(null)
+    setFetchError(''); setCountError(''); setPageNotice('')
     setResult(null); setResultSets([]); setActiveRs(0)
     setError(null); setMessage(''); setEditCtx(null); setEditWhy(''); setPendingSql('')
     setPage(1); setPendingCount(0); setEditDirty(false); setElapsed(0); setLiveRows(0)
@@ -609,6 +739,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     })
     setDbs([])
     setDbErr('')
+    pageGenRef.current++; resultGenRef.current++; explainShownRef.current = false
+    navBusyRef.current = 0; fetchingRef.current = false; setFetchingMore(false); setFetchingPage(null)
+    setFetchError(''); setCountError(''); setPageNotice('')
     setResult(null); setResultSets([]); setActiveRs(0)
     setError(null); setMessage(''); setEditCtx(null); setEditWhy(''); setPendingSql('')
     setElapsed(0); setLiveRows(0); setPage(1); setPendingCount(0); setEditDirty(false); lastSqlRef.current = ''
@@ -620,6 +753,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (db === (database || '')) return
     updateTab(tabId, { database: db })
     if (running) { runIdRef.current = ''; void window.api.query.cancel(connId, undefined, tabId); setRunning(false); setStopping(false) }
+    pageGenRef.current++; resultGenRef.current++; explainShownRef.current = false
+    navBusyRef.current = 0; fetchingRef.current = false; setFetchingMore(false); setFetchingPage(null)
+    setFetchError(''); setCountError(''); setPageNotice('')
     setResult(null); setResultSets([]); setActiveRs(0)
     setError(null); setEditCtx(null); setEditWhy(''); setPendingSql(''); setPage(1); setPendingCount(0); setEditDirty(false)
     lastSqlRef.current = ''
@@ -794,6 +930,23 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
    * 异步补全：库名. → 该库表（带中文注释）；表名. / 别名. → 字段；
    * db.table. → 字段；前缀、包含、注释都能匹配，实在没命中时保留全表供选择。
    */
+  /**
+   * 补全候选池缓存（性能组 8）：表名池按「连接/库/位置/已用别名/语言」缓存，
+   * 源数据（全库索引数组 / 对象列表 / tableMeta）引用不变就复用同一批选项对象。
+   * 此前每个键击都为几万张表重建选项对象 + detail 字符串 + toLowerCase；
+   * 现在配合 validFor，敲标识符字符时补全源根本不重跑，CM 本地过滤。
+   * detail 里含「表/视图」等本地化文案，语言必须进缓存键，否则切语言后串话。
+   */
+  const optPoolCache = useRef(new Map<string, { src: unknown; opts: any[] }>())
+  const cachedPool = useCallback((key: string, src: unknown, build: () => any[]): any[] => {
+    const hit = optPoolCache.current.get(key)
+    if (hit && hit.src === src) return hit.opts
+    const opts = build()
+    if (optPoolCache.current.size > 64) optPoolCache.current.clear()
+    optPoolCache.current.set(key, { src, opts })
+    return opts
+  }, [])
+
   const completion = useMemo(() => {
     const KEYWORDS = ('SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE DROP ALTER ADD COLUMN INDEX JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER HAVING LIMIT OFFSET AS AND OR NOT NULL IS IN LIKE BETWEEN DISTINCT COUNT SUM AVG MIN MAX CASE WHEN THEN ELSE END UNION ALL EXISTS USE SHOW DESCRIBE').split(' ')
     /** 内置片段：敲前缀就给出整段模板，回车直接铺开多行 */
@@ -829,22 +982,10 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         boost, apply
       }
     }
-    const rank = (opts: Opt[], typed: string): Opt[] => {
-      const q = typed.toLowerCase()
-      if (!q) return opts.sort((a, b) => (b.boost || 0) - (a.boost || 0)).slice(0, 60)
-      const head: Opt[] = [], mid: Opt[] = [], byDetail: Opt[] = []
-      for (const o of opts) {
-        const l = o.label.toLowerCase()
-        if (l.startsWith(q)) head.push(o)
-        else if (l.includes(q)) mid.push(o)
-        else if ((o.detail || '').toLowerCase().includes(q)) byDetail.push(o)
-      }
-      // 一个都没命中就干脆不弹窗，避免把刚敲的内容替换成列表里第一张表。
-      // 每组内部再按 boost 排序：SELECT 列表里字段（3）要排在表名（0）之前，
-      // 否则跨库表名会把「敲 o 想补 order_id」的候选全挤掉。
-      const byBoost = (a: Opt, b: Opt) => (b.boost || 0) - (a.boost || 0)
-      return [...head.sort(byBoost), ...mid.sort(byBoost), ...byDetail.sort(byBoost)].slice(0, 60)
-    }
+    // 排名语义不变（前缀 > 包含 > 注释，组内 boost 降序，字段 boost 3 排表名前），
+    // 实现走 shared/perf 的 rankOptions：小写形式按对象缓存，不再每键全量 toLowerCase。
+    // 注意不能再原地 sort 入参——候选池现在是缓存共享的，原地排序会污染缓存顺序。
+    const rank = (opts: Opt[], typed: string, limit: number): Opt[] => rankOptions(opts, typed, limit)
     const aliasesIn = tableAliasesIn
     /**
      * 光标所在**整条**语句（不只看光标之前）：`SELECT id, ▮ from order_pe_service` 这种
@@ -869,7 +1010,19 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         aliasFor?.(o.name)
       ))
     const withMatch = (opts: Opt[], typed: string, from: number): CompletionResult | null => {
-      const list = rank(opts, typed)
+      // validFor（性能组 8）：已敲部分是标识符字符时，一次给足候选池，
+      // 后续键击由 CodeMirror 本地过滤，不再重跑补全源（此前每键全量重建+排名）。
+      // 含中文等非标识符字符是按注释搜，CM 本地过滤只看 label 会误杀注释命中，
+      // 那种情况保留旧路径：filter:false + 自定义高亮，逐键重查。
+      // validFor 与 filter:false 不能同时给（CM 文档明示）。
+      if (completionValidFor(typed)) {
+        const list = rank(opts, typed, COMPLETION_POOL_LIMIT)
+        if (!list.length) return null
+        // 本地过滤最多撑 2 个新字符就重查（completionStillValid），
+        // 防止超大库靠后候选进不了 1000 池子、敲全名也补不出来
+        return { from, options: list, validFor: (text: string) => completionStillValid(typed, text) }
+      }
+      const list = rank(opts, typed, COMPLETION_RANK_LIMIT)
       // 候选被输入内容过滤光时**不要弹窗**：以前返回空 options，CodeMirror 会渲染一个
       // 空的小白框（截图里那个 40px 的空块），既没信息又挡住视线。
       if (!list.length) return null
@@ -890,11 +1043,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         const tm = await ensureTableMeta(metaDb, metaTable)
         if (ctx.aborted) return null
         // 字段行第二列是「表名 [类型]」，第三列是注释，比只显示类型更好认
-        const opts = (tm?.columns || []).map((c: any) => mk(
-          c.name, 'property',
-          `${last}  [${c.type}]`, 0,
-          c.comment
-        ))
+        const opts = cachedPool(`fld|${connId}|${metaDb}|${metaTable}|0|${last}`, tm, () =>
+          (tm?.columns || []).map((c: any) => mk(c.name, 'property', `${last}  [${c.type}]`, 0, c.comment)))
         return withMatch(opts, typed, from)
       }
       const q = last
@@ -902,8 +1052,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (ctx.aborted) return null
       // 选库名里的表时也要带别名（FROM health.tb_dept → tb_dept d）
       const allowAlias = aliasContextAt(ctx.state.sliceDoc(Math.max(0, ctx.pos - 400), ctx.pos))
-      const aliasFor = allowAlias
-        ? (name: string) => generateTableAlias(name, usedAliasNames(aliasesIn(stmtOf(ctx))))
+      // 已用别名只算一次：此前 aliasFor 每张表都重解析整条语句，库里表多时是平方级浪费
+      const usedAliases = allowAlias ? usedAliasNames(aliasesIn(stmtOf(ctx))) : null
+      const aliasSig = usedAliases ? [...usedAliases].sort().join(',') : '-'
+      const aliasFor = usedAliases
+        ? (name: string) => generateTableAlias(name, usedAliases)
         : undefined
       if (dbList.includes(q) || useStore.getState().tree[`${connId}::${q}`]) {
         // 库名. → 该库的表
@@ -913,17 +1066,19 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           const idx = await getTableIndex()
           if (ctx.aborted) return null
           if (idx) {
-            const opts = idx.filter(o => o.database === q)
-              .map(o => mk(o.name, 'class', `${q}.${o.name}`, 0,
-                o.comment || tPlain(o.kind === 'view' ? '视图' : '表'),
-                aliasFor?.(o.name)))
+            const opts = cachedPool(`qidx|${connId}|${q}|${aliasSig}|${currentLang()}`, idx, () =>
+              idx.filter(o => o.database === q)
+                .map(o => mk(o.name, 'class', `${q}.${o.name}`, 0,
+                  o.comment || tPlain(o.kind === 'view' ? '视图' : '表'),
+                  aliasFor?.(o.name))))
             return withMatch(opts, typed, from)
           }
         }
         const objs = cachedObjs?.length ? cachedObjs : await ensureDbObjects(q)
         if (ctx.aborted) return null
         // 补全弹窗右两列分别显示「库.表」与中文注释
-        return withMatch(tableOpts(objs, q, aliasFor), typed, from)
+        const opts = cachedPool(`objs|${connId}|${q}|0|${aliasSig}|${currentLang()}`, objs, () => tableOpts(objs, q, aliasFor))
+        return withMatch(opts, typed, from)
       }
       // 表名. / 别名. → 字段（未指定默认库时先跨库定位这张表在哪个库）
       const hit = aliasesIn(stmtOf(ctx)).get(q.toLowerCase())
@@ -933,11 +1088,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (!dbOf) return null
       const tm = await ensureTableMeta(dbOf, tbl)
       if (ctx.aborted) return null
-      const opts = (tm?.columns || []).map((c: any) => mk(
-        c.name, 'property',
-        `${tbl}  [${c.type}]`, 0,
-        c.comment
-      ))
+      const opts = cachedPool(`fld|${connId}|${dbOf}|${tbl}|0|${tbl}`, tm, () =>
+        (tm?.columns || []).map((c: any) => mk(c.name, 'property', `${tbl}  [${c.type}]`, 0, c.comment)))
       return opts.length ? withMatch(opts, typed, from) : null
     }
 
@@ -981,27 +1133,34 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         // 全库表名索引优先：一次 IPC 即可给出所有库的表名，不再逐库拉对象列表
         const idx = await getTableIndex()
         if (ctx.aborted) return null
+        const aliasSig = aliasAllowed ? [...existingAliases].sort().join(',') : '-'
         if (idx) {
           // 有默认库时只给该库的表；没有默认库时跨库列（右侧第二列显示「库.表」）
-          const pool = database ? idx.filter(o => o.database === database) : idx
           const boost = tableFirst ? (database ? 2 : 1) : 0
-          for (const o of pool) {
-            opts.push(mk(o.name, 'class', `${o.database}.${o.name}`, boost,
-              o.comment || tPlain(o.kind === 'view' ? '视图' : '表'),
-              aliasFor?.(o.name)))
-          }
+          const pool = cachedPool(`idx|${connId}|${database}|${boost}|${aliasSig}|${currentLang()}`, idx, () =>
+            (database ? idx.filter(o => o.database === database) : idx)
+              .map(o => mk(o.name, 'class', `${o.database}.${o.name}`, boost,
+                o.comment || tPlain(o.kind === 'view' ? '视图' : '表'),
+                aliasFor?.(o.name))))
+          for (const o of pool) opts.push(o)
         } else if (database) {
           let objs = useStore.getState().tree[`${connId}::${database}`]
           if (!objs?.length) objs = await ensureDbObjects(database)
           if (ctx.aborted) return null
-          for (const o of tableOpts(objs || [], database, aliasFor)) opts.push({ ...o, boost: tableFirst ? 2 : 0 })
+          const boost = tableFirst ? 2 : 0
+          const pool = cachedPool(`objs|${connId}|${database}|${boost}|${aliasSig}|${currentLang()}`, objs, () =>
+            tableOpts(objs || [], database, aliasFor).map(o => ({ ...o, boost })))
+          for (const o of pool) opts.push(o)
         } else {
           // 索引不支持（非 MySQL 等）：退回逐库拉取
           const scope = dbList.slice(0, 30)
           const lists = await Promise.all(scope.map(db => ensureDbObjects(db)))
           if (ctx.aborted) return null
+          const boost = tableFirst ? 1 : 0
           scope.forEach((db, i) => {
-            for (const o of tableOpts(lists[i], db, aliasFor)) opts.push({ ...o, boost: tableFirst ? 1 : 0 })
+            const pool = cachedPool(`objs|${connId}|${db}|${boost}|${aliasSig}|${currentLang()}`, lists[i], () =>
+              tableOpts(lists[i], db, aliasFor).map(o => ({ ...o, boost })))
+            for (const o of pool) opts.push(o)
           })
         }
       }
@@ -1034,11 +1193,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           if (ctx.aborted) return null
           // 字段优先于表名：在 SELECT 列表里补的是列，不是再挑一张表（表名会把前 60 项占满）
           // 第二列带表名 + 类型、第三列带注释，多表 JOIN 时才分得清这个字段来自哪张表
-          for (const c of tm?.columns || []) opts.push(mk(
-            c.name, 'property',
-            `${hit.table}  [${c.type}]`, 3,
-            c.comment
-          ))
+          const pool = cachedPool(`fld|${connId}|${dbOf}|${hit.table}|3|${hit.table}`, tm, () =>
+            (tm?.columns || []).map((c: any) => mk(c.name, 'property', `${hit.table}  [${c.type}]`, 3, c.comment)))
+          for (const o of pool) opts.push(o)
         }
         // 片段建议（ins → INSERT INTO table (columns) VALUES (values);）：只在已经敲了前缀时才给，
         // 否则 `WHERE ▮` 这种空位会把整段模板排到字段列表最前面，反而挡住要补的字段。
@@ -1055,7 +1212,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (!opts.length) return null
       return withMatch(opts, typed, word ? word.from : ctx.pos)
     }
-  }, [connId, database, dbs, ensureDbObjects, ensureTableMeta, resolveTableDb, getDbs, getTableIndex])
+  }, [connId, database, dbs, ensureDbObjects, ensureTableMeta, resolveTableDb, getDbs, getTableIndex, cachedPool])
 
   /**
    * 表名悬停 → 表结构浮层。
@@ -1179,8 +1336,36 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     editorFindQuery,
     editorFindActive,
     editorFindDeco,
-    ...sqlEditorExtensions(effectiveTheme(settings) === 'dark', syntaxOff, onZoom)
-  ], [dialect, completion, tableHover, settings.autoComplete, settings.theme, settings.editorWordWrap, settings.shortcuts, syntaxOff, onZoom])
+    // 主题只以「是否深色」进依赖（性能组 10）：换色系/调密度/切语言都不重建 extensions，
+    // 颜色走 CSS 变量即时生效；深浅切换时 sqlTheme 内部也只是换 chrome 单例。
+    ...sqlEditorExtensions(resolveTheme(settings.theme || 'dark') === 'dark', syntaxOff, onZoom)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  ], [dialect, completion, tableHover, settings.autoComplete, resolveTheme(settings.theme || 'dark'), settings.editorWordWrap, settings.shortcuts, syntaxOff, onZoom])
+
+  /**
+   * basicSetup 必须记忆化（性能组 10）：@uiw/react-codemirror 把它放进
+   * reconfigure effect 的依赖里，此前内联对象每帧新引用 → 每次重渲染
+   * （敲键、状态栏、计时）都对编辑器做一次全量 StateEffect.reconfigure。
+   */
+  const basicSetup = useMemo(() => ({
+    // 不要行号左侧的折叠箭头：sqlTheme 已把它做成小尺寸，但视觉上仍是噪声，
+    // 且 SQL 编辑器里折叠极少用到（关掉后 foldKeymap 也一并卸载，Ctrl-Shift-[ 不再生效）
+    foldGutter: false,
+    lineNumbers: settings.editorLineNumbers !== false,
+    highlightActiveLine: true,
+    highlightActiveLineGutter: settings.editorLineNumbers !== false,
+    // 选中文本只画一层蓝色选区：不额外把「相同文字的另一处」涂成绿色
+    highlightSelectionMatches: false,
+    // 编辑器内 Ctrl+F 交给应用自己的查找条（main.tsx 全局快捷键），
+    // 否则 CodeMirror 会在编辑器底部再弹一个 Find / Replace 面板（两个查找框并存）
+    searchKeymap: false,
+    bracketMatching: settings.editorBracketMatch !== false,
+    closeBrackets: true,
+    autocompletion: false,
+    syntaxHighlighting: !syntaxOff,
+    tabSize: settings.editorTabSize ?? 2,
+    indentOnInput: settings.editorBracketMatch !== false
+  }), [settings.editorLineNumbers, settings.editorBracketMatch, settings.editorTabSize, syntaxOff])
 
   /**
    * 取出要执行的部分：
@@ -1389,9 +1574,17 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     setLiveBatches([]); setLiveStmt(null)
     setEditCtx(null); setEditWhy(''); setPendingSql('')
     setLiveRows(0); setElapsed(0); setMessage(''); setPage(1); setPendingCount(0); setEditDirty(false); setQueuePos(0)
+    pageGenRef.current++; resultGenRef.current++; explainShownRef.current = false; navBusyRef.current = 0
+    setFetchingMore(false); fetchingRef.current = false; setFetchingPage(null); setFetchError(''); setCountError(''); setPageNotice(''); lastNavRef.current = null
     try {
+      // 上一轮的自动 COUNT / 取页还在同一会话上：先取消并排空再跑新 SQL，
+      // 不与旧 COUNT 并发（上一条查询还在跑时走主进程排队，不取消它）
+      if (!running) await supersedeSessionWork(connId)
+      if (runIdRef.current !== runId) return
+      // 等队列排空期间点了「停止」：不要再把新 SQL 发出去
+      if (stoppingRef.current) { setMessage(t('已停止')); setCancelled(true); return }
       // 主进程按列式传输结果（shared/resultWire.ts），这里还原成带惰性 rows 的 QueryResult
-      const r = adoptResult<QueryResult>(await window.api.query.run(connId, sqlToSend, database || undefined, runId, tabId))
+      const r = adoptResult<QueryResult>(await window.api.query.run(connId, sqlToSend, database || undefined, runId, tabId, undefined, pageSize))
       // 期间切了连接 / 又执行了一次：这次的结果已经过时，直接丢掉
       if (runIdRef.current !== runId) return
       // 主进程的 info 是中英双语编码串，显示前必须解码
@@ -1410,18 +1603,37 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         setFailedSql(bad?.sql || text)
       }
       // 收集本次所有结果集：多条 SELECT → 结果 1 / 结果 2 …；DDL/DML 没有结果集
-      const sets: ResultSet[] = r.resultSets?.length
+      const sets: ResultSet[] = (r.resultSets?.length
         ? r.resultSets
-        : (r.columns.length ? [{ sql: text, result: r }] : [])
+        : (r.columns.length ? [{ sql: text, result: r }] : []))
+        .map(x => ({ ...x, connId, database: database || undefined, page: 1, pageSize }))
+      // 第一页按离散模型采纳：旧主进程忽略 pageSize 时（未重启 dev）
+      // 多回的行只显示一页并明示，少回且称还有更多则明示重启，不静默错页
+      if (sets[0] && (sets[0].result.pageable || sets[0].result.fetchSize != null)) {
+        const outcome = adoptDiscretePage(null, sets[0].result, 0, pageSize)
+        sets[0] = { ...sets[0], result: outcome.result }
+        if (!outcome.ok && outcome.reason !== 'partial') {
+          setFetchError(t('主进程返回的每页行数与设置不一致（可能未重启 dev），请重启 dev 后重新执行'))
+          lastNavRef.current = null
+        } else if (outcome.staleMain) {
+          setPageNotice(t('主进程仍按旧的每页行数取数（未重启 dev），已按当前每页行数显示；请重启 dev 后重新执行'))
+        }
+      }
       setResultSets(sets)
       setBatches(r.batches || [])
       // 只有语句清单、没有结果集时默认停在「信息」页签；
       // 被「停止」的脚本停在信息页签，让用户先看到哪几条没跑
       setActiveRs(r.stopped || !sets.length ? -1 : 0)
+      activeRsRef.current = r.stopped || !sets.length ? -1 : 0
+      // 首屏已显示；真实总数由自动 COUNT 异步回填（见下方 effect），不挡首屏
       const nextResult = sets[0]?.result || null
       setResult(nextResult)
-      // keep-alive：小结果集缓存进 tab，标签被 LRU 卸载后切回仍能看到结果；大结果集不缓存（内存优先）
-      updateTab(tabId, { cachedResult: nextResult && nextResult.rows.length <= 2000 ? nextResult : undefined })
+      // keep-alive：只缓存单页完整的小结果集；可分页且不止一页的结果
+      // 缓存里没有取页上下文，切回会翻不了页，不缓存
+      updateTab(tabId, { cachedResult: nextResult && !nextResult.hasMore && !nextResult.truncated
+        && nextResult.rows.length <= 2000
+        && (nextResult.totalRowsExact == null || nextResult.totalRowsExact <= nextResult.rows.length)
+        ? nextResult : undefined })
       setPage(1)
       useStore.getState().setStatusInfo({ tabId,
         sql: text.replace(/\s+/g, ' ').slice(0, 120),
@@ -1543,6 +1755,27 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     window.setTimeout(() => setStopping(false), 3000)
   }
 
+  /**
+   * 中央浮层「停止执行」：执行中走 cancel()；取页中取消会话在途语句，
+   * 取页以 partial 收尾并在条带明示未跳转可重试，当前页数据不受影响。
+   * 末页等自动 COUNT 阶段（还没真正取页）则作废本次导航并取消计数连接，
+   * 手动收掉忙碌态（导航 finally 因令牌失效不会再清）。
+   */
+  const cancelBusy = async () => {
+    if (running) { cancel(); return }
+    if (!fetchingMore || stoppingFetch) return
+    setStoppingFetch(true)
+    const set = resultSetsRef.current[activeRsRef.current]
+    // 等取消落地再收尾：fire-and-forget 的取消晚到会误杀紧接着的新取页
+    try { await window.api.query.cancel(set?.connId || connId, undefined, tabId) } catch { /* 取页 partial 收尾兜底 */ }
+    if (!fetchingRef.current) {
+      navBusyRef.current = 0
+      setFetchingMore(false); setFetchingPage(null); setStoppingFetch(false)
+    }
+  }
+  // 取页收尾后复位停止中标记，下一次取页浮层按钮恢复可点
+  useEffect(() => { if (!fetchingMore) setStoppingFetch(false) }, [fetchingMore])
+
   /** 执行计划：按方言生成 EXPLAIN（只读，不修改数据） */
   const explain = async () => {
     const text = pickStatement().trim()
@@ -1553,7 +1786,10 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       return
     }
     setRunning(true); setError(null); setResult(null); setEditCtx(null); setEditWhy(''); setPendingSql('')
+    resultGenRef.current++; explainShownRef.current = true
+    setFetchError(''); setCountError(''); setPageNotice('')
     try {
+      if (!running) await supersedeSessionWork(connId)
       const r = adoptResult<QueryResult>(await window.api.query.explain(connId, text, database || undefined, tabId))
       // 状态栏的 sql 是由下面的 effect 按 lastSqlRef 回写的；这里不改的话
       // 解释完状态栏还挂着上一次「执行」的语句（看着像解释了别的东西）
@@ -1607,11 +1843,18 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 切换结果页签：换成对应结果集 */
   const selectResultSet = async (i: number) => {
     const set = resultSets[i]
-    if (!set || i === activeRs) return
+    // 取页中不切（完成回调会把旧集的页写到当前显示）；自动 COUNT 中可切，
+    // 计数在会话队列里继续，完成时回填它自己的结果集，不串页
+    if (!set || i === activeRs || fetchingRef.current) return
     if (!(await confirmDiscardPending(t('切换结果集')))) return
+    navBusyRef.current = 0
+    explainShownRef.current = false
     setActiveRs(i)
+    activeRsRef.current = i
     setResult(set.result)
-    setPage(1)
+    setFetchError(''); setCountError(set.countError || ''); setPageNotice(''); lastNavRef.current = null
+    setPage(set.page || 1)
+    if (set.pageSize) setPageSize(normalizeResultPageSize(set.pageSize))
     // 状态栏跟随当前结果集，显示这条语句而不是整段脚本
     lastSqlRef.current = set.sql
     useStore.getState().setStatusInfo({ tabId,
@@ -1628,15 +1871,31 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 数据库原始错误的「人话解释」：错误正文下方给一句解释 + 排查建议 */
   const help = error ? explainSqlError(error, conn?.type) : null
 
-  /* —— 结果分页：只渲染当前页，行号跨页连续 —— */
-  const totalRows = result ? result.rows.length : 0
-  const pageScale = pageSize > 0 ? pageSize : Math.max(1, totalRows)
-  const pageCount = Math.max(1, Math.ceil(totalRows / pageScale))
-  const curPage = Math.min(Math.max(1, page), pageCount)
-  const pageStart = (curPage - 1) * pageScale
-  // 用 useMemo 固定引用：否则每次父组件重渲染都会生成新数组，DataGrid 里的暂存编辑会被重置
-  const pagedRows = useMemo(() => (result ? result.rows.slice(pageStart, pageStart + pageScale) : []), [result, pageStart, pageScale])
-  /** 结果网格有暂存修改时，翻页/改页大小/切结果集会冲掉暂存，先确认（组D 交叉） */
+  /* —— 结果离散分页（DBX 式）：当前页独立状态 ——
+   * 翻页按 offset=(page-1)*pageSize、limit=pageSize 向主进程取该页，
+   * 返回行替换显示；不累计 append、不本地切片。总页数只在真实总数
+   * 已知时显示，未知显示「还有更多」；末页先 COUNT 再跳；
+   * 取页失败保留当前页数据与页码，可重试，不假跳。 */
+  const pageRowCount = result ? result.rows.length : 0
+  const pageable = isPageableResult(result)
+  const paging = discretePagingView({
+    page,
+    pageSize,
+    pageRowCount,
+    hasMore: result?.hasMore,
+    totalRowsExact: result?.totalRowsExact,
+    pageable,
+    truncated: !!result?.truncated
+  })
+  const { pageCount, curPage, pageStart } = paging
+  const pageScale = paging.pageSize
+  // 当前页行原样给网格（引用稳定，暂存编辑不被父组件重渲染冲掉）
+  const pagedRows = result ? result.rows : []
+  /** 当前结果集自动 COUNT 中：状态栏显示「共 … 条」且导航禁用（加载中禁用） */
+  const activeSet = activeRs >= 0 ? resultSets[activeRs] : undefined
+  const counting = !explainShownRef.current && activeSet?.countPhase === 'counting'
+  const countFailed = !explainShownRef.current && activeSet?.countPhase === 'failed'
+  /** 结果网格有暂存修改时，翻页/改页大小/切结果集会冲掉暂存，先确认 */
   const confirmDiscardPending = async (action: string) => {
     const n = pendingCount + (editDirty ? 1 : 0)
     if (!n) return true
@@ -1645,17 +1904,310 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       message: t('有 {n} 处修改尚未应用，{action}会丢弃这些修改，继续吗？', { n, action })
     })
   }
-  const gotoPage = async (p: number) => {
-    if (!(await confirmDiscardPending(t('翻页')))) return
-    setPage(Math.max(1, Math.min(pageCount, p)))
-  }
-  const changePageSize = async (n: number) => {
-    if (!(await confirmDiscardPending(t('切换每页行数')))) return
-    setPageSize(n)
-    setPage(1)
-    localStorage.setItem('gewudb.resultPageSize', String(n))
+  const staleMainMsg = () => t('主进程仍按旧的每页行数取数（未重启 dev），请重启 dev 后重新执行再翻页')
+  /** 翻页动作进行中令牌（含暂存确认弹窗）：防重复触发；旧动作收尾不误清新动作 */
+  const navBusyRef = useRef(0)
+  const navTokenRef = useRef(0)
+
+  /**
+   * 取目标页并替换显示。调用方已持有 navBusy 守卫并确认过暂存丢弃。
+   * 成功才换页码/页大小/数据；失败/空页/批次不一致留在当前页明示。
+   */
+  async function doFetchPage(target: number, size: number, knownTotal?: number): Promise<boolean> {
+    const set = resultSets[activeRs]
+    if (!result || !set?.sql) {
+      setFetchError(t('当前结果没有可翻页的语句上下文，请重新执行后再翻页'))
+      return false
+    }
+    const offset = pageOffsetOf(target, size)
+    fetchingRef.current = true
+    setFetchingMore(true)
+    setFetchingPage(target)
+    const gen = pageGenRef.current
+    try {
+      // 取页走会话队列；自动 COUNT 在独立连接并行，翻页不再排队等它
+      const pageRes = adoptResult<QueryResult>(await enqueueSession(async () => {
+        if (pageGenRef.current === gen) setFetchingPage(target)
+        return await window.api.query.page(
+          set.connId || connId, set.sql, set.database, offset, tabId, size)
+      }))
+      if (pageGenRef.current !== gen) return false
+      // 末页流程刚 COUNT 出的总数不在本闭包的 result 里（state 尚未回流），
+      // 显式带入采纳，否则取页完成会把真实总数冲回未知
+      const prev = knownTotal != null ? { ...result, totalRowsExact: knownTotal } : result
+      const outcome = adoptDiscretePage(prev, pageRes, offset, size)
+      if (!outcome.ok) {
+        setFetchError(outcome.reason === 'empty'
+          ? t('第 {p} 页没有数据，未跳转（当前仍在第 {c} 页）；可点「末页」先计算总数再跳', { p: target, c: curPage })
+          : outcome.reason === 'partial'
+            ? t('取第 {p} 页被取消或未完成，未跳转（当前仍在第 {c} 页），可重试', { p: target, c: curPage })
+            : staleMainMsg())
+        return false
+      }
+      setResult(outcome.result)
+      setResultSets(list => list.map((x, i) => (i === activeRs
+        ? { ...x, result: outcome.result, page: target, pageSize: size } : x)))
+      setPage(target)
+      if (size !== pageSize) setPageSize(size)
+      setFetchError('')
+      setPageNotice(outcome.staleMain ? staleMainMsg() : '')
+      if (outcome.result.info) setMessage(m(outcome.result.info))
+      return true
+    } catch (e: any) {
+      if (pageGenRef.current !== gen) return false
+      const raw = errText(e)
+      const msg = /No handler registered|query:page|query:count/i.test(raw)
+        ? staleMainMsg()
+        : m(raw)
+      setFetchError(t('取第 {p} 页失败：{msg}（当前页数据不受影响）', { p: target, msg }))
+      return false
+    } finally {
+      if (pageGenRef.current === gen) {
+        fetchingRef.current = false
+        setFetchingMore(false)
+        setFetchingPage(null)
+      }
+    }
   }
 
+  /**
+   * 真实总数 COUNT（自动触发 / 末页 / 失败重试共用，计数队列串行）。
+   * 成功回填该结果集的 totalRowsExact（总页数随之算出）；失败明示并
+   * 标 failed 可重试，绝不拿已加载行数冒充总数。计数不占 fetchingRef：
+   * 首屏可读、可切结果集、可导出，只有当前集的分页导航在计数中禁用。
+   */
+  async function doCount(setIndex: number = activeRs): Promise<number | null> {
+    const set = resultSets[setIndex]
+    if (!set?.sql) {
+      setCountError(t('当前结果没有可计算总数的语句上下文，请重新执行'))
+      return null
+    }
+    if (set.countPhase === 'counting') return null
+    const gen = resultGenRef.current
+    const sql = set.sql
+    // 同步标记 counting：自动 COUNT effect 重跑时不会重复触发
+    setResultSets(list => list.map((x, i) => (i === setIndex
+      ? { ...x, countPhase: 'counting' as const, countError: undefined } : x)))
+    if (activeRsRef.current === setIndex) setCountError('')
+    const fail = (msg: string): null => {
+      if (resultGenRef.current !== gen) return null
+      setResultSets(list => list.map((x, i) => (i === setIndex && x.sql === sql
+        ? { ...x, countPhase: 'failed' as const, countError: msg } : x)))
+      if (activeRsRef.current === setIndex) setCountError(msg)
+      return null
+    }
+    try {
+      const r = await enqueueCount(async () => {
+        // 排队期间已重跑/切连接：旧 COUNT 直接跳过，不占连接
+        if (resultGenRef.current !== gen) return null
+        countingActiveRef.current = true
+        try {
+          return await window.api.query.count(set.connId || connId, sql, set.database, tabId)
+        } finally { countingActiveRef.current = false }
+      })
+      if (r == null || resultGenRef.current !== gen) return null
+      if (r.total == null) {
+        return fail(t('计算总数失败：{msg}（总页数仍未知）', { msg: r.error ? m(r.error) : t('未知原因') }))
+      }
+      // 探针已证明总数至少到本页末尾之后；COUNT 期间数据被删也不能
+      // 把总数报到本页末尾之下，否则总页数与 hasMore 自相矛盾
+      const atLeast = setIndex === activeRs
+        ? paging.atLeastRows
+        : (Math.max(1, set.page || 1) - 1) * normalizeResultPageSize(set.pageSize || pageSize)
+          + set.result.rows.length + (set.result.hasMore ? 1 : 0)
+      const total = Math.max(r.total, atLeast)
+      setResultSets(list => list.map((x, i) => (i === setIndex && x.sql === sql
+        ? { ...x, result: { ...x.result, totalRowsExact: total }, countPhase: 'done' as const, countError: undefined }
+        : x)))
+      if (activeRsRef.current === setIndex && !explainShownRef.current) {
+        setResult(prev => (prev ? { ...prev, totalRowsExact: total } : prev))
+        setCountError('')
+        setMessage(t('共 {n} 条', { n: total.toLocaleString() }))
+      }
+      return total
+    } catch (e: any) {
+      if (resultGenRef.current !== gen) return null
+      const raw = errText(e)
+      return fail(/No handler registered|query:count/i.test(raw)
+        ? staleMainMsg()
+        : t('计算总数失败：{msg}（总页数仍未知）', { msg: m(raw) }))
+    }
+  }
+
+  /**
+   * 自动 COUNT：执行新 SQL 首屏显示后、或切到尚未计数的结果集时，
+   * 若可分页且真实总数未知，异步 COUNT 回填总行数/总页数。
+   * 只数当前显示的结果集（多结果集切到哪个数哪个，不一次打爆会话）；
+   * failed 不自动重试（条带明示「重新计算总数」），done 不重复数。
+   */
+  useEffect(() => {
+    if (running || explainShownRef.current || activeRs < 0) return
+    const set = resultSets[activeRs]
+    if (!set || set.countPhase) return
+    const need = needsAutoCount({
+      page: set.page || 1,
+      pageSize: set.pageSize || pageSize,
+      pageRowCount: set.result.rows.length,
+      hasMore: set.result.hasMore,
+      totalRowsExact: set.result.totalRowsExact,
+      pageable: isPageableResult(set.result),
+      truncated: !!set.result.truncated,
+      stopped: set.result.stopped,
+      partial: set.result.partial,
+      error: set.result.error
+    })
+    if (need) void doCount(activeRs)
+    // doCount/pageSize 不放进依赖：resultSets/activeRs/running 变化才重新判定，
+    // countPhase 同步标记保证同一结果集只触发一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resultSets, activeRs, running])
+
+  /**
+   * 取页中再点导航：取代在途取页（深分页尾页可能很慢，按钮不能点了没反应）。
+   * bump 世代丢弃旧取页结果 + 取消会话上在途语句，新取页随后在串行队列执行。
+   * 自动 COUNT 在途时不取消：它在独立连接并行，取页直接走会话队列。
+   */
+  const supersedeFetch = async () => {
+    if (!fetchingRef.current) return
+    pageGenRef.current++
+    fetchingRef.current = false
+    const set = resultSetsRef.current[activeRsRef.current]
+    // 必须等取消真正落到主进程/服务端再发新取页：旧写法 fire-and-forget，
+    // 取消 IPC 晚到时会把刚发出的首页/尾页取页当成在途语句误杀
+    // （cancelHook settle 新流 / KILL QUERY 命中新查询），点击看似无效果。
+    // 等队列排空同理：旧取页 promise 被 cancelHook 提前 settle 时，
+    // 服务端连接可能还在跑旧语句，新取页排在它后面串行执行。
+    try { await window.api.query.cancel(set?.connId || connId, undefined, tabId) } catch { /* 取消失败靠队列排空兜底 */ }
+    await Promise.race([
+      sessionQueueRef.current,
+      new Promise<void>(resolve => window.setTimeout(resolve, 5000))
+    ])
+  }
+
+  const gotoPage = async (p: number, skipConfirm = false) => {
+    if (!result) return
+    if (!pageable) { setPage(1); return }
+    const target = clampDiscretePage(p, paging)
+    if (target === curPage && !fetchingRef.current) return
+    const navToken = ++navTokenRef.current
+    navBusyRef.current = navToken
+    try {
+      if (!skipConfirm && !(await confirmDiscardPending(t('翻页')))) return
+      if (navBusyRef.current !== navToken) return
+      setFetchingMore(true); setFetchingPage(target)
+      await supersedeFetch()
+      if (navBusyRef.current !== navToken) return
+      lastNavRef.current = { kind: 'goto', page: target }
+      if (await doFetchPage(target, pageScale)) lastNavRef.current = null
+    } finally {
+      if (navBusyRef.current === navToken) {
+        navBusyRef.current = 0
+        if (!fetchingRef.current) { setFetchingMore(false); setFetchingPage(null) }
+      }
+    }
+  }
+
+  /** 末页：总数已知直接跳（不重复 COUNT）；未知才 COUNT，COUNT 在途则等它完成 */
+  const gotoLast = async (skipConfirm = false) => {
+    if (!result || !pageable) return
+    const navToken = ++navTokenRef.current
+    navBusyRef.current = navToken
+    try {
+      if (!skipConfirm && !(await confirmDiscardPending(t('翻页')))) return
+      if (navBusyRef.current !== navToken) return
+      setFetchingMore(true); setFetchingPage(null)
+      await supersedeFetch()
+      if (navBusyRef.current !== navToken) return
+      lastNavRef.current = { kind: 'last' }
+      let total = paging.totalRowsExact
+      if (total == null && counting) {
+        // 自动 COUNT 已在途：等它回填（条带明示），不重复打 COUNT、不静默无反应
+        setFetchingMore(true); setFetchingPage(null)
+        try {
+          for (let i = 0; i < 600 && navBusyRef.current === navToken; i++) {
+            const set = resultSetsRef.current[activeRsRef.current]
+            if (set?.countPhase !== 'counting') { total = set?.result.totalRowsExact; break }
+            await new Promise<void>(r => window.setTimeout(r, 200))
+          }
+        } finally { if (!fetchingRef.current) setFetchingMore(false) }
+        if (navBusyRef.current !== navToken) return
+      }
+      if (total == null) total = (await doCount()) ?? undefined
+      if (total == null) return
+      const last = lastPageOf(total, pageScale)
+      if (last === curPage && !fetchingRef.current) { lastNavRef.current = null; return }
+      if (await doFetchPage(last, pageScale, total)) lastNavRef.current = null
+    } finally {
+      if (navBusyRef.current === navToken) {
+        navBusyRef.current = 0
+        // COUNT 失败/已在末页等早退路径也要收掉取页条带，不假死
+        if (!fetchingRef.current) { setFetchingMore(false); setFetchingPage(null) }
+      }
+    }
+  }
+
+  /** 重新计算总数（自动 COUNT 失败后重试）：只 COUNT 回填，不换页 */
+  const countTotal = async () => {
+    if (!result || !pageable || fetchingRef.current || navBusyRef.current || counting) return
+    const navToken = ++navTokenRef.current
+    navBusyRef.current = navToken
+    try {
+      lastNavRef.current = { kind: 'count' }
+      if (await doCount() != null) lastNavRef.current = null
+    } finally { if (navBusyRef.current === navToken) navBusyRef.current = 0 }
+  }
+
+  /**
+   * 改本窗口每页行数：回第一页按新 limit 重新取；取失败保留旧页大小与当前页。
+   * 只改当前查询窗口，绝不写回 settings.pageSize（那是新窗口的默认值）。
+   * fromDefault=true 仅用于启动载入时采纳一次设置默认值，不算手动调整。
+   */
+  const changePageSize = async (raw: number, skipConfirm = false, fromDefault = false) => {
+    const n = normalizeResultPageSize(raw)
+    if (n === pageSize || fetchingRef.current || navBusyRef.current) return
+    if (!fromDefault) pageSizeManualRef.current = true
+    if (!result || !pageable) {
+      setPageSize(n)
+      setPage(pageAfterPageSizeChange())
+      setResultSets(list => list.map((x, i) => (i === activeRs ? { ...x, page: 1, pageSize: n } : x)))
+      return
+    }
+    const navToken = ++navTokenRef.current
+    navBusyRef.current = navToken
+    try {
+      if (!skipConfirm && !(await confirmDiscardPending(t('切换每页行数')))) return
+      lastNavRef.current = { kind: 'size', size: n }
+      if (await doFetchPage(pageAfterPageSizeChange(), n)) lastNavRef.current = null
+    } finally { if (navBusyRef.current === navToken) navBusyRef.current = 0 }
+  }
+
+  /** 失败重试：原样重做上一次翻页/末页/改页大小/计算总数 */
+  const retryNav = () => {
+    const last = lastNavRef.current
+    if (!last) return
+    if (last.kind === 'goto') void gotoPage(last.page || curPage, true)
+    else if (last.kind === 'size') void changePageSize(last.size || pageSize, true)
+    else if (last.kind === 'last') void gotoLast(true)
+    else void countTotal()
+  }
+
+  /** 导出：离散分页下当前只有一页，未全量必须先明示确认再导 */
+  const handleExport = async (fmt: ExportFmt) => {
+    if (!result) return
+    const full = !result.truncated && !result.hasMore && curPage === 1
+      && (paging.totalRowsExact == null || pageRowCount >= paging.totalRowsExact)
+    if (!full) {
+      const ok = await confirmOk({
+        tone: 'warning',
+        title: t('导出当前页'),
+        message: paging.totalRowsExact != null
+          ? t('当前只导出第 {p} 页的 {n} 行（共 {m} 条），不是全量，继续吗？', { p: curPage, n: pageRowCount.toLocaleString(), m: paging.totalRowsExact.toLocaleString() })
+          : t('当前只导出第 {p} 页的 {n} 行（总行数未知，至少 {m} 条），不是全量，继续吗？', { p: curPage, n: pageRowCount.toLocaleString(), m: paging.atLeastRows.toLocaleString() })
+      })
+      if (!ok) return
+    }
+    await exportResult(result, fmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)
+  }
   /** 结果区出现条件：新建查询时只有编辑器 + 底部状态栏，结果区根本不出现 */
   const hasPanel = running || !!result || !!error || !!message || resultSets.length > 0
   hasPanelRef.current = hasPanel
@@ -1673,13 +2225,21 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   /** 普通的单条 SELECT：保持「只有结果网格、没有页签条」的简洁版式 */
   const singleSelectOnly = stmtRows.length === 1 && resultSets.length === 1
 
-  /* —— 底部状态栏：查询标签下换成一条（SQL / 只读 / 运行时间 / 第 N 条记录 / 分页 / 导航） —— */
+  /* —— 底部状态栏分页（旧排版还原）：右「(共 M 条)」+
+   * 「分页」下拉（选项与配置一致）+ 图标导航 + 页码。真实总数已知
+   * 才报 M；计数中/未知明示「共 … 条」，失败明示，不冒充总数。 */
   const elapsedSec = running ? Math.floor(elapsed / 100) * 100 : 0
-  const recordPos = result && totalRows > 0
-    ? (pageCount > 1
-      ? t('第 {a} - {b} 条 (共 {n} 条)', { a: (pageStart + 1).toLocaleString(), b: (pageStart + pagedRows.length).toLocaleString(), n: totalRows.toLocaleString() })
-      : t('第 1 条记录 (共 {n} 条)', { n: totalRows.toLocaleString() }))
-    : undefined
+  // COUNT 独立连接并行，不再让分页控件忙碌/禁用；计数中只在 recordPos 显示「共 … 条」
+  const pagingBusy = fetchingMore
+  const showPaging = !!result && !showStmt
+  const recordPos = !showPaging ? undefined
+    : paging.totalRowsExact != null
+      ? t('(共 {n} 条)', { n: paging.totalRowsExact.toLocaleString() })
+      : countFailed
+        ? t('(共 ? 条，计算总数失败)')
+        : result?.truncated && !pageable
+          ? t('(共 ? 条，已达总上限)')
+          : t('(共 … 条)')
   useEffect(() => {
     const st = useStore.getState()
     // 状态栏按标签隔离（组D 10）：本标签只写自己那份，后台跑完/计时
@@ -1704,29 +2264,50 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       roWhy: result && !editCtx ? editWhy : '',
       running,
       recordPos,
-      page: curPage,
-      pageSize,
-      pageCount: totalRows > 0 ? pageCount : undefined,
+      page: showPaging ? curPage : undefined,
+      pageSize: showPaging ? pageScale : undefined,
+      pageCount: showPaging ? pageCount : undefined,
+      pageBusy: showPaging ? pagingBusy : undefined,
+      canPrev: showPaging ? paging.canPrev : undefined,
+      canNext: showPaging ? paging.canNext : undefined,
+      canLast: showPaging ? paging.canLast : undefined,
       pending: pendingCount + (editDirty ? 1 : 0)
     })
     // t 不放进依赖：i18n 的 t 每次渲染都是新函数，放进去会来回触发
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabId, result, error, message, running, elapsedSec, curPage, pageSize, pendingCount, editDirty, editCtx, editWhy, pendingSql, liveRows, totalRows, pageCount, pageStart, pagedRows.length, recordPos, lastMs])
+  }, [tabId, result, error, message, running, elapsedSec, pendingCount, editDirty, editCtx, editWhy, pendingSql, liveRows, lastMs,
+    recordPos, showPaging, curPage, pageScale, pageCount, pagingBusy, paging.canPrev, paging.canNext, paging.canLast])
 
   /** 底部状态栏的翻页按钮 / 每页行数下拉：全局状态栏只管显示，动作回到这里执行 */
   useEffect(() => {
     const onNav = (e: Event) => {
       const d: any = (e as CustomEvent).detail || {}
       if (d.tabId && d.tabId !== tabId) return
-      if (d.op === 'size') { changePageSize(Number(d.size) || 0); return }
-      if (d.op === 'first') gotoPage(1)
-      else if (d.op === 'prev') gotoPage(curPage - 1)
-      else if (d.op === 'next') gotoPage(curPage + 1)
-      else if (d.op === 'last') gotoPage(pageCount)
+      if (d.op === 'size') { void changePageSize(Number(d.size)); return }
+      if (d.op === 'first') void gotoPage(1)
+      else if (d.op === 'prev') void gotoPage(curPage - 1)
+      else if (d.op === 'next') void gotoPage(curPage + 1)
+      else if (d.op === 'last') void gotoLast()
     }
     window.addEventListener('gewudb:query-nav', onNav as EventListener)
     return () => window.removeEventListener('gewudb:query-nav', onNav as EventListener)
   })
+
+  /**
+   * 采纳设置默认值（只一次）：窗口打开时设置可能还没从主进程载入，
+   * 初值先是 store 默认；载入完成时若本窗口还没手动调整过条数，
+   * 就采纳真实默认值。之后设置里改默认值不再同步到已打开窗口，
+   * 只影响之后新开的查询窗口。
+   */
+  useEffect(() => {
+    if (!settings.settingsLoaded || pageSizeDefaultAdoptedRef.current) return
+    if (running || fetchingMore || counting || navBusyRef.current) return
+    pageSizeDefaultAdoptedRef.current = true
+    if (pageSizeManualRef.current) return
+    if (configuredPageSize !== pageSize) void changePageSize(configuredPageSize, true, true)
+    // changePageSize 每渲染都是新闭包，靠上面几个状态变化驱动重试即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.settingsLoaded, configuredPageSize, pageSize, running, fetchingMore, counting])
 
   /** 结果网格右键「保存数据为…」：工具栏的复制/导出按钮已移除，导出统一走右键菜单 */
   useEffect(() => {
@@ -1734,7 +2315,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 只响应当前活动标签的右键菜单，避免别的查询标签跟着导出
       const pane = rootRef.current?.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
-      if (result) void exportResult(result, lastExportFormat(['xlsx', 'csv', 'json', 'sql', 'markdown']) as ExportFmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)
+      if (result) void handleExport(lastExportFormat(['xlsx', 'csv', 'json', 'sql', 'markdown']) as ExportFmt)
     }
     window.addEventListener('gewudb:export-table', onExport)
     return () => window.removeEventListener('gewudb:export-table', onExport)
@@ -1798,25 +2379,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             const q = useStore.getState().find.query
             if (q) v.dispatch({ effects: setEditorFind.of(q) })
           }}
-          basicSetup={{
-            // 不要行号左侧的折叠箭头：sqlTheme 已把它做成小尺寸，但视觉上仍是噪声，
-            // 且 SQL 编辑器里折叠极少用到（关掉后 foldKeymap 也一并卸载，Ctrl-Shift-[ 不再生效）
-            foldGutter: false,
-            lineNumbers: settings.editorLineNumbers !== false,
-            highlightActiveLine: true,
-            highlightActiveLineGutter: settings.editorLineNumbers !== false,
-            // 选中文本只画一层蓝色选区：不额外把「相同文字的另一处」涂成绿色
-            highlightSelectionMatches: false,
-            // 编辑器内 Ctrl+F 交给应用自己的查找条（main.tsx 全局快捷键），
-            // 否则 CodeMirror 会在编辑器底部再弹一个 Find / Replace 面板（两个查找框并存）
-            searchKeymap: false,
-            bracketMatching: settings.editorBracketMatch !== false,
-            closeBrackets: true,
-            autocompletion: false,
-            syntaxHighlighting: !syntaxOff,
-            tabSize: settings.editorTabSize ?? 2,
-            indentOnInput: settings.editorBracketMatch !== false
-          }} />
+          basicSetup={basicSetup} />
       </div>
 
       {hasPanel && <>
@@ -1835,7 +2398,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         {/* 结果页签：信息 / 结果 1 / 结果 2 … */}
         {!singleSelectOnly && (stmtRows.length > 0 || resultSets.length > 1) && <div className="result-bar">
           {stmtRows.length > 0 && <div className={`rb-tab ${activeRs < 0 ? 'active' : ''}`}
-            onClick={() => setActiveRs(-1)} title={t('每条语句的执行情况')}>
+            onClick={() => { setActiveRs(-1); activeRsRef.current = -1 }} title={t('每条语句的执行情况')}>
             {t('信息')}
           </div>}
           {resultSets.map((rs, i) => (
@@ -1909,11 +2472,34 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               执行中主进程逐条推结果，这里一行行实时长出来，正在跑的那条显示在最下面。 */}
           {showStmt && <StatementGrid batches={shownStmt} live={liveStmt} onLocate={i => locateStatement(shownStmt[i]?.sql || '')} />}
 
+          {/* 离散分页条带：取页失败/COUNT 失败/旧主进程/截断明说；
+              取页中改由中央浮层提示（不重复堆叠），总数与计数状态在底部状态栏常显 */}
+          {result && !showStmt && (fetchError || countError || pageNotice
+            || (result.truncated && !pageable)
+            || (pageable && paging.totalRowsExact == null && !counting && !countFailed)) && (
+            <div className="q-loadmore-strip">
+              {fetchError
+                  ? <><span>{fetchError}</span>
+                      {lastNavRef.current && <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={retryNav}>{t('重试')}</button>}</>
+                  : countError
+                    ? <><span>{countError}</span>
+                        <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void countTotal()}>{t('重新计算总数')}</button></>
+                    : pageNotice
+                      ? <span>{pageNotice}</span>
+                      : pageable && paging.totalRowsExact == null && !counting && !countFailed
+                        ? <><span>{t('总行数未知 · 至少 {n} 条，还有更多', { n: paging.atLeastRows.toLocaleString() })}</span>
+                            <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void countTotal()}>{t('计算总数')}</button></>
+                        : <span>{paging.totalRowsExact != null
+                          ? t('共 {m} 条，已达到总上限，后续数据不可达（可在「选项 → 数据 → 查询结果总上限」调大）', { m: paging.totalRowsExact.toLocaleString() })
+                          : t('已达到总上限 {n} 条，后续数据不可达（可在「选项 → 数据 → 查询结果总上限」调大）', { n: (pageStart + pageRowCount).toLocaleString() })}</span>}
+            </div>
+          )}
+
           {/* 结果网格：脚本中间某条失败时，前面成功的结果集仍然要能看（错误由顶部提示带承担） */}
           {result && !showStmt && <DataGrid columns={result.columns} rows={pagedRows}
             readOnly={!editCtx} readOnlyWhy={editWhy || undefined} ctx={editCtx || undefined} virtual
             tableName={editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result'} durationMs={result.durationMs}
-            onExport={fmt => void exportResult(result, fmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type)}
+            onExport={fmt => void handleExport(fmt)}
             columnTypeMap={result.columnTypes}
             stageEdits={!!editCtx} onRefresh={refreshResult} rowOffset={pageStart} hideStatus onPendingCount={setPendingCount} singleHeader
             onPendingSql={setPendingSql} onEditingDirty={setEditDirty}
@@ -1942,11 +2528,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               <ExportFormatButton className="ge-export" disabled={running}
                 title={t('导出当前结果集（先选择格式）')}
                 formats={['xlsx', 'csv', 'json', 'sql', 'markdown']}
-                onPick={fmt => { if (result) void exportResult(result, fmt as ExportFmt, editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result', conn?.type) }} />
+                onPick={fmt => { if (result) void handleExport(fmt as ExportFmt) }} />
             </div>}
             onCellPatched={(ri, col, v) => {
-              // 只改目标那一行：大结果集的 rows 是惰性数组（列式传输），整表 map 会把几万行全部物化一遍
-              const idx = pageStart + ri
+              // 离散分页下 rows 就是当前页，ri 即页内下标（行号偏移只用于显示）
+              const idx = ri
               const patch = (r: QueryResult): QueryResult => {
                 const rows = r.rows as Record<string, any>[]
                 const cur = rows[idx]
@@ -1956,6 +2542,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               setResult(prev => (prev ? patch(prev) : prev))
               setResultSets(list => list.map((s, i) => (i === activeRs ? { ...s, result: patch(s.result) } : s)))
             }} />}
+
+          {/* 慢加载中央浮层（DBX 式）：执行/取页过 300ms 显示 spinner+耗时+停止执行；
+              自动 COUNT 在独立连接后台并行，不盖浮层挡读数（状态栏「共 … 条」明示） */}
+          <BusyOverlay active={running || fetchingMore} onCancel={cancelBusy}
+            cancelling={running ? stopping : stoppingFetch} />
         </div>
       </div>
       </>}
@@ -1989,6 +2580,7 @@ async function exportResult(r: QueryResult, fmt: ExportFmt = 'xlsx', tableName =
       : res.message,
     res.ok ? 'ok' : 'err'
   )
-  // 结果集被 maxRows 截断过就说清楚，别让用户以为导出了全表
-  if (res.ok && r.truncated) useStore.getState().toast(tPlain('结果集已达到行数上限，导出的是已取回部分（共 {n} 行）', { n: r.rowCount.toLocaleString() }), 'info')
+  // 离散分页下导出的只是当前页（导出前已确认明示），导完再提醒一次别当全量
+  if (res.ok && (r.hasMore || (r.pageOffset ?? 0) > 0)) useStore.getState().toast(tPlain('导出的是当前页（共 {n} 行），不是全量结果', { n: allRows.length.toLocaleString() }), 'info')
+  else if (res.ok && r.truncated) useStore.getState().toast(tPlain('结果集已达到总上限，导出的是当前页（共 {n} 行）', { n: r.rowCount.toLocaleString() }), 'info')
 }

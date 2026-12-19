@@ -50,7 +50,9 @@ const api: IpcApi = {
     maintainTable: (id, db, table, op) => invoke('object:maintainTable', id, db, table, op),
   },
   query: {
-    run: (id, sql, db, runId, tabId, continueOnError) => invoke('query:run', id, sql, db, runId, tabId, continueOnError),
+    run: (id, sql, db, runId, tabId, continueOnError, pageSize) => invoke('query:run', id, sql, db, runId, tabId, continueOnError, pageSize),
+    page: (id, sql, db, offset, tabId, limit) => invoke('query:page', id, sql, db, offset, tabId, limit),
+    count: (id, sql, db, tabId) => invoke('query:count', id, sql, db, tabId),
     cancel: (id, runId, tabId) => invoke('query:cancel', id, runId, tabId),
     closeSession: (id, tabId) => invoke('query:closeSession', id, tabId),
     warmSession: (id, tabId) => invoke('query:warmSession', id, tabId),

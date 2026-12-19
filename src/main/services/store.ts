@@ -12,6 +12,7 @@ import {
   revealQuery as qfReveal, saveQuery as qfSave
 } from './queryFiles'
 import type { ConnectionConfig, AppSettings, HistoryEntry, GeneratorProfile, TransferProfile, TablePref, SavedQuery, QueryGroup } from '../../shared/types'
+import { migrateMaxRows } from '../../shared/queryPaging'
 
 /** 配置文件统一放 <root>/config */
 const cfgFile = (name: string) => join(configDir(), name)
@@ -271,8 +272,15 @@ export const store = {
   },
   settings(): AppSettings {
     const raw = readJson<Partial<AppSettings>>(SETTINGS_FILE, {})
+    // maxRows 语义迁移：旧版「单次截断 1000」→ 新版「总上限 100000、每批 1000 续取」。
+    // 持久化 1000 且 rev<2 时迁移并落盘写 rev=2；手动改回 1000 后 rev=2 不再迁移。
+    const mig = migrateMaxRows(raw)
+    if (mig.migrated) {
+      try { writeJson(SETTINGS_FILE, { ...raw, maxRows: mig.maxRows, maxRowsRev: mig.maxRowsRev }) }
+      catch (e) { log.warn('store', e); /* 落盘失败下次启动再迁，本次先按迁移值生效 */ }
+    }
     return {
-      theme: 'dark', language: 'zh', maxRows: 1000, pageSize: 100, autoComplete: true,
+      theme: 'dark', language: 'zh', pageSize: 100, autoComplete: true,
       showRowNumbers: true, minimizeToTray: true, notifyOnFailure: true,
       // 启动自动检查更新默认开启（更新清单地址内置，见 services/updater.ts）
       autoCheckUpdate: true,
@@ -281,7 +289,10 @@ export const store = {
       fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,
       // 编辑器字号：13px 起
       editorFontFamily: '"Consolas"', editorFontSize: 13,
-      ...raw
+      ...raw,
+      // 迁移/钳制后的值覆盖 raw，避免旧 1000 或非法值漏回界面与适配器
+      maxRows: mig.maxRows,
+      maxRowsRev: mig.maxRowsRev
     }
   },
   saveSettings(s: AppSettings): void { writeJson(SETTINGS_FILE, s) },

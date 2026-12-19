@@ -4,7 +4,18 @@ import type {
   FilterCondition
 } from '../../shared/types'
 import { bi } from '../../shared/i18n'
+import {
+  DEFAULT_MAX_ROWS, QUERY_PAGE_SIZE, planQueryPage, finalizePagedResult,
+  planQueryCount, clampQueryCount, parseSimpleTableSelect, planDeepQueryPage,
+  DEEP_PAGE_OFFSET,
+  type PagingDialect, type QueryPagePlan
+} from '../../shared/queryPaging'
 import { buildFilterTree, treeToSql } from '../../shared/filters'
+import { TtlCache, isMutatingText, withTimeout, DISTINCT_TIMEOUT_MS, stableKey } from './perf'
+
+/** 查询执行选项：paged = 查询窗口离散分页取一页（offset + limit=每页行数） */
+export interface QueryExecOptions { paged?: boolean; offset?: number; limit?: number }
+export type { QueryPagePlan }
 
 /** 表维护结果：执行的语句 + 数据库回显的结果行（界面直接展示，不再只闪一行提示） */
 export type MaintainResult = { sql: string[]; lines: string[] }
@@ -38,8 +49,14 @@ export function orderBySql(
 
 /** 所有数据库适配器的统一契约 —— UI 层完全不感知具体数据库 */
 export abstract class BaseAdapter {
-  /** 单次查询返回行数上限（可由设置下发） */
-  protected maxRowsLimit = 5000
+  /**
+   * 查询结果总上限（可由设置下发，默认 100000 与 DBX 一致）。
+   * 只约束不可分页语句的单次取回；可分页 SELECT 每页取 pageSize 条替换显示，
+   * 翻页范围不受此上限卡（offset 超过上限照常取页）。
+   */
+  protected maxRowsLimit = DEFAULT_MAX_ROWS
+  /** 服务端离散分页方言；null = 不支持分页（MongoDB / Redis），单页回落总上限截断 */
+  protected pagingDialect: PagingDialect | null = null
   /** 最近一次执行的 SQL（供错误定位与 DDL 预览） */
   protected lastSql: string[] = []
 
@@ -61,14 +78,270 @@ export abstract class BaseAdapter {
   abstract connect(): Promise<void>
   abstract close(): Promise<void>
   abstract listDatabases(): Promise<string[]>
-  abstract listObjects(database: string): Promise<DbObject[]>
-  abstract tableMeta(database: string, table: string): Promise<TableMeta>
-  abstract query(sql: string, database?: string): Promise<QueryResult>
+  abstract listObjectsFresh(database: string): Promise<DbObject[]>
+  abstract tableMetaFresh(database: string, table: string): Promise<TableMeta>
+  /**
+   * opts.paged=true 表示这次是查询窗口的离散分页取页（offset=(page-1)*limit）：
+   * 可分页 SELECT 只取该页并标 hasMore，不可分页语句回落原路径按总上限截断（单页）。
+   * 内部调用（元数据/作业/导出）不传 opts，行为与原来一致（按总上限一次取回）。
+   */
+  abstract queryFresh(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult>
   abstract page(opts: DataQueryOptions): Promise<DataPageResult>
-  abstract insert(database: string, table: string, row: Record<string, any>): Promise<{ ok: boolean; message: string }>
-  abstract update(database: string, table: string, key: RowKey, row: Record<string, any>): Promise<{ ok: boolean; message: string }>
-  abstract remove(database: string, table: string, key: RowKey): Promise<{ ok: boolean; message: string }>
+  abstract insertFresh(database: string, table: string, row: Record<string, any>): Promise<{ ok: boolean; message: string }>
+  abstract updateFresh(database: string, table: string, key: RowKey, row: Record<string, any>): Promise<{ ok: boolean; message: string }>
+  abstract removeFresh(database: string, table: string, key: RowKey): Promise<{ ok: boolean; message: string }>
   abstract cancel(): Promise<void>
+
+  // ——— 性能层：元数据/计数/建议值缓存与写后失效（子类只实现 *Fresh） ———
+  /**
+   * 缓存分工：objects/meta/props/distinct/count 各一张表，key 以 \0 分段。
+   * 失效策略：
+   * - DDL 类方法（建/删/改名/截断/设计器/索引/外键/约束/分区/复制）完成或
+   *   部分失败后全清（finally），对象树刷新随之拿到新结构；
+   * - DML（网格增删改、批量导入）只清该表的 meta/props/distinct/count，
+   *   对象列表的行数估算靠 TTL（30s）收敛，避免每次编辑都重拉对象树；
+   * - 查询窗口的写语句（INSERT/CREATE/Redis SET/Mongo insert…）全清；
+   * - 外部进程变更最多滞后一个 TTL。刷新按钮无 force 标志（渲染层未改），
+   *   故 TTL 刻意取短：结构 30s、属性（含行数/大小）10s、计数 15s。
+   * 返回值做 structuredClone，调用方改结果不会污染缓存。
+   */
+  private objectsCache = new TtlCache<DbObject[]>()
+  private metaCache = new TtlCache<TableMeta>()
+  private propsCache = new TtlCache<TableProperties>()
+  private distinctCache = new TtlCache<string[]>()
+  private countCache = new TtlCache<number>()
+
+  /** 各类缓存 TTL（毫秒）；Redis 键变化快，子类覆盖调短 */
+  protected metaTtlMs(kind: 'objects' | 'meta' | 'props' | 'distinct' | 'count'): number {
+    return kind === 'props' ? 10000 : kind === 'count' ? 15000 : 30000
+  }
+
+  /** 子类自有缓存的失效钩子（MySQL 表名索引 / MSSQL 主键 / Redis 扫描续点） */
+  protected onMetaInvalidated(): void { /* 默认无 */ }
+
+  /** 全清元数据缓存（DDL / 查询窗口写语句后） */
+  invalidateMeta(): void {
+    this.objectsCache.clear(); this.metaCache.clear(); this.propsCache.clear()
+    this.distinctCache.clear(); this.countCache.clear()
+    this.onMetaInvalidated()
+  }
+
+  /** 只清某表的数据相关缓存（DML 后） */
+  protected invalidateData(database: string, table: string): void {
+    const seg = `${database}\0${table}`
+    this.metaCache.delete(seg)
+    this.propsCache.delete(seg)
+    this.distinctCache.deletePrefix(seg + '\0')
+    this.countCache.deletePrefix(seg + '\0')
+  }
+
+  async listObjects(database: string): Promise<DbObject[]> {
+    const v = await this.objectsCache.get(database, this.metaTtlMs('objects'), () => this.listObjectsFresh(database))
+    return structuredClone(v)
+  }
+
+  async tableMeta(database: string, table: string): Promise<TableMeta> {
+    const v = await this.metaCache.get(`${database}\0${table}`, this.metaTtlMs('meta'), () => this.tableMetaFresh(database, table))
+    return structuredClone(v)
+  }
+
+  async tableProperties(database: string, table: string): Promise<TableProperties> {
+    const v = await this.propsCache.get(`${database}\0${table}`, this.metaTtlMs('props'), () => this.tablePropertiesFresh(database, table))
+    return structuredClone(v)
+  }
+
+  /**
+   * 建议值：缓存 + 超时。超时返回空数组（筛选面板无建议优于挂住），
+   * 底层查询在连接池里跑完即弃；各方言另有限流/采样/服务端超时。
+   */
+  async distinctValues(database: string, table: string, column: string, limit = 300): Promise<string[]> {
+    const n = Math.max(1, Math.min(1000, Math.floor(limit) || 300))
+    const key = `${database}\0${table}\0${column}\0${n}`
+    const v = await this.distinctCache.get(key, this.metaTtlMs('distinct'),
+      () => withTimeout(this.distinctValuesFresh(database, table, column, n), DISTINCT_TIMEOUT_MS, [] as string[]))
+    return [...v]
+  }
+
+  /** 筛选计数缓存：翻页时同一筛选只 COUNT 一次（15s 内），DML 后失效 */
+  protected cachedCount(database: string, table: string, filterKey: string, loader: () => Promise<number>): Promise<number> {
+    return this.countCache.get(`${database}\0${table}\0${stableKey([filterKey])}`, this.metaTtlMs('count'), loader)
+  }
+
+  /** 深分页取主键（走 tableMeta 缓存，零额外往返）；失败回落直查 */
+  protected async pkForPage(database: string, table: string): Promise<string[]> {
+    try { return (await this.tableMeta(database, table)).primaryKeys || [] } catch { return [] }
+  }
+
+  async query(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
+    try {
+      return await this.queryFresh(sql, database, opts)
+    } finally {
+      if (isMutatingText(sql)) this.invalidateMeta()
+    }
+  }
+
+  /** 为分页取数生成改写计划；不支持续取的方言/语句返回 null（回落原路径） */
+  protected planPage(sql: string, offset: number, limit: number = QUERY_PAGE_SIZE): QueryPagePlan | null {
+    if (!this.pagingDialect) return null
+    const size = Math.floor(Number(limit))
+    return planQueryPage(sql, this.pagingDialect, offset,
+      Number.isFinite(size) && size >= 1 ? Math.min(size, 10000) : QUERY_PAGE_SIZE)
+  }
+
+  /**
+   * 分页计划（深分页版）：offset 够大且单表简单 SELECT 有主键时走延迟关联
+   * （内层只扫主键定位本页，外层回表），否则回落普通 LIMIT/OFFSET 直查。
+   * 主键走 tableMeta 缓存；查不到主键/解析不满足一律回落，不改语义。
+   */
+  protected async planPageAsync(
+    sql: string, database: string | undefined, offset: number, limit: number = QUERY_PAGE_SIZE
+  ): Promise<QueryPagePlan | null> {
+    const base = this.planPage(sql, offset, limit)
+    if (!base || !this.pagingDialect || offset < DEEP_PAGE_OFFSET) return base
+    try {
+      const simple = parseSimpleTableSelect(sql, this.pagingDialect)
+      if (!simple) return base
+      const db = simple.database || database
+      if (!db) return base
+      let pk = await this.pkForPage(db, simple.table)
+      if (!pk.length && this.pagingDialect === 'sqlite') {
+        const meta = await this.tableMeta(db, simple.table).catch(() => null)
+        if (meta?.kind === 'table') pk = ['rowid']
+      }
+      return planDeepQueryPage(sql, this.pagingDialect, offset, base.pageSize, pk) || base
+    } catch {
+      return base // 元数据查不到就直查，深分页优化不能拖垮取页本身
+    }
+  }
+
+  /** 分页批次收尾：丢探针行、判 hasMore / truncated / 真实总数 */
+  protected finalizePaged(result: QueryResult, plan: QueryPagePlan, offset: number): QueryResult {
+    return finalizePagedResult(result, plan, offset)
+  }
+
+  /**
+   * 服务端离散分页取一页（offset=(page-1)*limit）。
+   * 不可分页语句直接报错，绝不重跑原语句冒充翻页（写语句重跑会重复执行）。
+   * offset 超过 maxRows 总上限不报错：分页取页不受总上限卡，任意页可翻。
+   */
+  async queryPage(sql: string, database: string | undefined, offset: number, limit: number = QUERY_PAGE_SIZE): Promise<QueryResult> {
+    if (!(await this.planPageAsync(sql, database, offset, limit))) {
+      throw new Error(bi('该语句不支持分页取页（多语句/锁读/INTO 等只能单页取回）',
+        'This statement does not support paged fetching (multi-statement/locking/INTO results are fetched as a single page)'))
+    }
+    return this.query(sql, database, { paged: true, offset, limit })
+  }
+
+  /**
+   * 真实总行数：对可安全计数的 SELECT 生成 COUNT SQL 并在**本适配器（同一会话）**
+   * 上执行，返回还原原 LIMIT/TOP/OFFSET 语义后的总数；不可计数/执行失败返回
+   * null，绝不抛错——总数只是分页 UI 的辅助信息，不能拖垮已经取回的查询结果。
+   *
+   * 执行连接由主进程选择（爸爸决定自动 COUNT 保留）：普通 SELECT 走独立
+   * COUNT 连接与翻页并行，不占查询会话队列；依赖会话上下文（USE 当前库 /
+   * #temp / @变量 / 未提交事务）的语句由 countNeedsSession + 会话状态跟踪
+   * 判定后回落标签会话串行，换连接数错库/找不到临时表的问题不存在。
+   * 渲染层在首屏显示后异步发起（不挡首屏）；用户点「停止」时主进程
+   * 同时取消会话与独立 COUNT 连接，失败回落无总数。
+   *
+   * 经 this.query 执行且不传 paged opts：COUNT 只回 1 行，不会递归分页；
+   * database 与原查询一致，保证 USE/search_path 上下文相同。
+   */
+  async countQueryRows(sql: string, database?: string): Promise<number | null> {
+    return (await this.countQueryRowsDetailed(sql, database)).total
+  }
+
+  /** 同上，但把失败原因带出来：末页/「计算总数」失败必须明示，不能静默当未知 */
+  async countQueryRowsDetailed(sql: string, database?: string): Promise<{ total: number | null; error?: string }> {
+    if (!this.pagingDialect) {
+      return { total: null, error: bi('该数据库类型不支持对查询结果计算总数', 'Counting rows is not supported for this database type') }
+    }
+    const plan = planQueryCount(sql, this.pagingDialect)
+    if (!plan) {
+      return { total: null, error: bi('该语句不可安全计算总数（锁读/INTO/副作用/多语句等），总页数未知', 'This statement cannot be counted safely (locking/INTO/side effects/multi-statement); total pages unknown') }
+    }
+    try {
+      const r = await this.query(plan.sql, database)
+      const row = (r.rows || [])[0] as Record<string, any> | undefined
+      if (!row || typeof row !== 'object') {
+        return { total: null, error: bi('计算总数失败：COUNT 未返回结果', 'Failed to count rows: COUNT returned no result') }
+      }
+      const firstCol = r.columns?.[0]
+      const raw = firstCol != null && firstCol in row ? row[firstCol] : Object.values(row)[0]
+      const n = typeof raw === 'bigint' ? Number(raw) : Number(raw)
+      if (!Number.isFinite(n) || n < 0) {
+        return { total: null, error: bi('计算总数失败：COUNT 返回值不合法', 'Failed to count rows: invalid COUNT value') }
+      }
+      return { total: clampQueryCount(n, plan) }
+    } catch (err: any) {
+      return { total: null, error: err?.message || String(err) }
+    }
+  }
+
+  async insert(database: string, table: string, row: Record<string, any>) {
+    const r = await this.insertFresh(database, table, row)
+    if (r.ok) this.invalidateData(database, table)
+    return r
+  }
+
+  async update(database: string, table: string, key: RowKey, row: Record<string, any>) {
+    const r = await this.updateFresh(database, table, key, row)
+    if (r.ok) this.invalidateData(database, table)
+    return r
+  }
+
+  async remove(database: string, table: string, key: RowKey) {
+    const r = await this.removeFresh(database, table, key)
+    if (r.ok) this.invalidateData(database, table)
+    return r
+  }
+
+  async insertMany(database: string, table: string, rows: Record<string, any>[]) {
+    const r = await this.insertManyFresh(database, table, rows)
+    if (r.ok) this.invalidateData(database, table)
+    return r
+  }
+
+  // DDL 包装：无论成功或中途失败都全清（多语句 DDL 可能已部分生效）
+  async createDatabase(name: string): Promise<void> { try { await this.createDatabaseFresh(name) } finally { this.invalidateMeta() } }
+  async dropDatabase(name: string): Promise<void> { try { await this.dropDatabaseFresh(name) } finally { this.invalidateMeta() } }
+  async createObject(database: string, kind: string, name: string): Promise<void> { try { await this.createObjectFresh(database, kind, name) } finally { this.invalidateMeta() } }
+  async dropObject(database: string, kind: string, name: string): Promise<void> { try { await this.dropObjectFresh(database, kind, name) } finally { this.invalidateMeta() } }
+  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> { try { await this.renameObjectFresh(database, kind, oldName, newName) } finally { this.invalidateMeta() } }
+  async truncateObject(database: string, kind: string, name: string): Promise<void> { try { await this.truncateObjectFresh(database, kind, name) } finally { this.invalidateMeta() } }
+  async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
+    try { return await this.copyTableFresh(database, table, newName, withData, targetDb) } finally { this.invalidateMeta() }
+  }
+  async maintainTable(database: string, table: string, op: string): Promise<MaintainResult> {
+    try { return await this.maintainTableFresh(database, table, op) } finally { this.invalidateMeta() }
+  }
+  async createTableWithColumns(database: string, table: string, columns: ColumnDef[]): Promise<string[]> {
+    try { return await this.createTableWithColumnsFresh(database, table, columns) } finally { this.invalidateMeta() }
+  }
+  async alterTable(database: string, table: string, plan: TableDesignPlan): Promise<string[]> {
+    try { return await this.alterTableFresh(database, table, plan) } finally { this.invalidateMeta() }
+  }
+  async createIndex(database: string, table: string, index: IndexMeta): Promise<string> {
+    try { return await this.createIndexFresh(database, table, index) } finally { this.invalidateMeta() }
+  }
+  async dropIndex(database: string, table: string, name: string): Promise<string> {
+    try { return await this.dropIndexFresh(database, table, name) } finally { this.invalidateMeta() }
+  }
+  async addCheck(database: string, table: string, name: string, expression: string): Promise<string> {
+    try { return await this.addCheckFresh(database, table, name, expression) } finally { this.invalidateMeta() }
+  }
+  async dropCheck(database: string, table: string, name: string): Promise<string> {
+    try { return await this.dropCheckFresh(database, table, name) } finally { this.invalidateMeta() }
+  }
+  async setPartition(database: string, table: string, sql: string): Promise<string> {
+    try { return await this.setPartitionFresh(database, table, sql) } finally { this.invalidateMeta() }
+  }
+  async addForeignKey(database: string, table: string, fk: ForeignKeyMeta): Promise<string> {
+    try { return await this.addForeignKeyFresh(database, table, fk) } finally { this.invalidateMeta() }
+  }
+  async dropForeignKey(database: string, table: string, name: string): Promise<string> {
+    try { return await this.dropForeignKeyFresh(database, table, name) } finally { this.invalidateMeta() }
+  }
 
   /** 标识符引用字符（MySQL 用反引号，其余用双引号） */
   protected identQuote = '"'
@@ -83,7 +356,7 @@ export abstract class BaseAdapter {
    * 默认走 `SELECT DISTINCT ... LIMIT`（MySQL / PostgreSQL / SQLite）；
    * SQL Server（TOP）与 MongoDB（distinct 命令）各自覆盖。
    */
-  async distinctValues(database: string, table: string, column: string, limit = 300): Promise<string[]> {
+  async distinctValuesFresh(database: string, table: string, column: string, limit = 300): Promise<string[]> {
     const col = quoteIdent(column, this.identQuote)
     const n = Math.max(1, Math.min(2000, limit))
     const r = await this.query(
@@ -96,7 +369,7 @@ export abstract class BaseAdapter {
   }
 
   /** 批量插入（子类应覆盖为多值 INSERT / 事务写入） */
-  async insertMany(database: string, table: string, rows: Record<string, any>[]): Promise<{ ok: boolean; message: string }> {
+  async insertManyFresh(database: string, table: string, rows: Record<string, any>[]): Promise<{ ok: boolean; message: string }> {
     if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
     for (const row of rows) {
       const r = await this.insert(database, table, row)
@@ -107,33 +380,33 @@ export abstract class BaseAdapter {
 
   // ——— 对象管理（DDL）：子类按需覆盖 ———
   /** 新建数据库/集合库 */
-  async createDatabase(_name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持新建数据库', 'Creating database is not supported for this database type')) }
+  async createDatabaseFresh(_name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持新建数据库', 'Creating database is not supported for this database type')) }
   /** 删除数据库 */
-  async dropDatabase(_name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持删除数据库', 'Dropping database is not supported for this database type')) }
+  async dropDatabaseFresh(_name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持删除数据库', 'Dropping database is not supported for this database type')) }
   /** 新建表/集合 */
-  async createObject(_database: string, _kind: string, _name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持新建该对象', 'Creating this object is not supported')) }
+  async createObjectFresh(_database: string, _kind: string, _name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持新建该对象', 'Creating this object is not supported')) }
   /** 删除表/视图/集合/存储过程等 */
-  async dropObject(_database: string, _kind: string, _name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持删除该对象', 'Dropping this object is not supported')) }
+  async dropObjectFresh(_database: string, _kind: string, _name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持删除该对象', 'Dropping this object is not supported')) }
   /** 重命名表/集合 */
-  async renameObject(_database: string, _kind: string, _oldName: string, _newName: string): Promise<void> { throw new Error(bi('当前数据库类型不支持重命名该对象', 'Renaming this object is not supported')) }
+  async renameObjectFresh(_database: string, _kind: string, _oldName: string, _newName: string): Promise<void> { throw new Error(bi('当前数据库类型不支持重命名该对象', 'Renaming this object is not supported')) }
   /** 清空表/集合数据 */
-  async truncateObject(_database: string, _kind: string, _name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持清空该对象', 'Truncating this object is not supported')) }
+  async truncateObjectFresh(_database: string, _kind: string, _name: string): Promise<void> { throw new Error(bi('当前数据库类型不支持清空该对象', 'Truncating this object is not supported')) }
 
   /** 复制表（结构 + 可选数据）；targetDb 用于「粘贴到另一个数据库」（同连接内跨库） */
-  async copyTable(_database: string, _table: string, _newName: string, _withData: boolean, _targetDb?: string): Promise<string[]> {
+  async copyTableFresh(_database: string, _table: string, _newName: string, _withData: boolean, _targetDb?: string): Promise<string[]> {
     throw new Error(bi('当前数据库类型不支持复制表', 'Copying tables is not supported'))
   }
   /** 表维护（检查/优化/分析/修复）：返回执行的语句与该语句的结果行，供界面展示 */
-  async maintainTable(_database: string, _table: string, _op: string): Promise<MaintainResult> {
+  async maintainTableFresh(_database: string, _table: string, _op: string): Promise<MaintainResult> {
     throw new Error(bi('当前数据库类型不支持表维护', 'Table maintenance is not supported'))
   }
   /** 按字段定义建表（表设计器） */
-  async createTableWithColumns(_database: string, _table: string, _columns: ColumnDef[]): Promise<string[]> {
+  async createTableWithColumnsFresh(_database: string, _table: string, _columns: ColumnDef[]): Promise<string[]> {
     throw new Error(bi('当前数据库类型不支持表设计器', 'Table designer is not supported for this database type'))
   }
 
   /** 按差异计划修改表结构（表设计器） */
-  async alterTable(_database: string, _table: string, _plan: TableDesignPlan): Promise<string[]> {
+  async alterTableFresh(_database: string, _table: string, _plan: TableDesignPlan): Promise<string[]> {
     throw new Error(bi('当前数据库类型不支持修改表结构', 'Altering table structure is not supported for this database type'))
   }
 
@@ -159,7 +432,7 @@ export abstract class BaseAdapter {
    * 表属性（右侧面板）。默认实现只复用 tableMeta（字段/索引/外键/DDL），
    * 表信息只有名称/库/注释/行数/排序规则；能查系统表的适配器各自覆盖补全。
    */
-  async tableProperties(database: string, table: string): Promise<TableProperties> {
+  async tablePropertiesFresh(database: string, table: string): Promise<TableProperties> {
     const meta = await this.tableMeta(database, table)
     return {
       name: meta.name || table,
@@ -189,33 +462,33 @@ export abstract class BaseAdapter {
   }
 
   // ——— 索引 / 外键维护（子类按需覆盖，返回生成的 SQL） ———
-  async createIndex(_database: string, _table: string, _index: IndexMeta): Promise<string> {
+  async createIndexFresh(_database: string, _table: string, _index: IndexMeta): Promise<string> {
     throw new Error(bi('当前数据库类型不支持管理索引', 'Index management is not supported for this database type'))
   }
-  async dropIndex(_database: string, _table: string, _name: string): Promise<string> {
+  async dropIndexFresh(_database: string, _table: string, _name: string): Promise<string> {
     throw new Error(bi('当前数据库类型不支持管理索引', 'Index management is not supported for this database type'))
   }
   /** 检查约束（默认不支持，由具体适配器覆写） */
   async listChecks(_database: string, _table: string): Promise<CheckConstraint[]> { return [] }
-  async addCheck(_database: string, _table: string, _name: string, _expression: string): Promise<string> {
+  async addCheckFresh(_database: string, _table: string, _name: string, _expression: string): Promise<string> {
     throw new Error(bi('当前数据库类型不支持检查约束', 'Check constraints are not supported'))
   }
-  async dropCheck(_database: string, _table: string, _name: string): Promise<string> {
+  async dropCheckFresh(_database: string, _table: string, _name: string): Promise<string> {
     throw new Error(bi('当前数据库类型不支持检查约束', 'Check constraints are not supported'))
   }
   /** 分区信息 */
   async listPartitions(_database: string, _table: string): Promise<PartitionInfo[]> { return [] }
-  async setPartition(_database: string, _table: string, _sql: string): Promise<string> {
+  async setPartitionFresh(_database: string, _table: string, _sql: string): Promise<string> {
     throw new Error(bi('当前数据库类型不支持分区', 'Partitioning is not supported'))
   }
 
   /** 依赖关系（谁引用我 / 我引用谁） */
   async dependencies(_database: string, _table: string): Promise<DependencyInfo> { return { referrers: [], references: [] } }
 
-  async addForeignKey(_database: string, _table: string, _fk: ForeignKeyMeta): Promise<string> {
+  async addForeignKeyFresh(_database: string, _table: string, _fk: ForeignKeyMeta): Promise<string> {
     throw new Error(bi('当前数据库类型不支持管理外键', 'Foreign key management is not supported for this database type'))
   }
-  async dropForeignKey(_database: string, _table: string, _name: string): Promise<string> {
+  async dropForeignKeyFresh(_database: string, _table: string, _name: string): Promise<string> {
     throw new Error(bi('当前数据库类型不支持管理外键', 'Foreign key management is not supported for this database type'))
   }
 
@@ -345,13 +618,17 @@ export function sanitize(value: any): any {
  * 这一步对 5 万行能省掉 25 万次属性拷贝和同等数量的对象分配；
  * 只有出现 Date / Buffer / bigint / 嵌套对象时才走逐格清洗。
  */
-export function sanitizeRows(rows: any[]): Record<string, any>[] {
+export function sanitizeRows(rows: any[], homogeneous = false): Record<string, any>[] {
+  // homogeneous=true（SQL 驱动结果集，同构行）：键集只取一次复用，
+  // 省掉逐行 Object.keys 分配；异构来源（Mongo 等）保持逐行探测
+  const sharedKeys = homogeneous && rows.length && rows[0] && typeof rows[0] === 'object' && !Array.isArray(rows[0])
+    ? Object.keys(rows[0]) : null
   const out: Record<string, any>[] = new Array(rows.length)
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]
     if (r === null || typeof r !== 'object') { out[i] = r; continue }
     if (Array.isArray(r)) { out[i] = sanitize(r); continue }
-    const keys = Object.keys(r)
+    const keys = sharedKeys || Object.keys(r)
     // 整行探测：全是原始值就原样复用（它们本来就结构化克隆安全）
     let plain = true
     for (let k = 0; k < keys.length; k++) {
@@ -371,6 +648,31 @@ export function sanitizeRows(rows: any[]): Record<string, any>[] {
       if (t === 'bigint') { o[key] = (v as bigint).toString(); continue }
       // Date / Buffer / 嵌套对象 / 数组：这一格走完整清洗
       o[key] = sanitize(v)
+    }
+    out[i] = o
+  }
+  return out
+}
+
+
+/**
+ * 数组行 → 对象行单遍转换（rowsAsArray 批量通道）：驱动以数组返回行时
+ * 省掉逐行建对象 + 键名重复解析，这里一次遍历同时完成建对象与清洗
+ * （原始值直通，Date/Buffer/bigint/嵌套才走 sanitize），语义与
+ * sanitizeRows 一致：undefined→null、重复列名后者覆盖（与 mysql2
+ * 对象模式一致）、类型/NULL/日期字符串原样保留。
+ */
+export function arrayRowsToObjects(columns: string[], arrayRows: any[][]): Record<string, any>[] {
+  const out: Record<string, any>[] = new Array(arrayRows.length)
+  const ncols = columns.length
+  for (let i = 0; i < arrayRows.length; i++) {
+    const arr = arrayRows[i]
+    const o: Record<string, any> = {}
+    for (let c = 0; c < ncols; c++) {
+      const v = arr ? arr[c] : null
+      if (v === null || v === undefined) { o[columns[c]] = null; continue }
+      const t = typeof v
+      o[columns[c]] = (t === 'string' || t === 'number' || t === 'boolean') ? v : sanitize(v)
     }
     out[i] = o
   }
@@ -401,12 +703,12 @@ export function columnsOf(rows: Record<string, any>[]): string[] {
 }
 
 /** 构建结果对象 */
-export function makeResult(rows: any[], startedAt: number, opts: { maxRows?: number; affectedRows?: number; info?: string; columnTypes?: Record<string, string>; columns?: string[] } = {}): QueryResult {
-  const max = opts.maxRows ?? 5000
+export function makeResult(rows: any[], startedAt: number, opts: { maxRows?: number; affectedRows?: number; info?: string; columnTypes?: Record<string, string>; columns?: string[]; homogeneous?: boolean; sanitized?: boolean } = {}): QueryResult {
+  const max = opts.maxRows ?? DEFAULT_MAX_ROWS
   // 先截断再清洗，避免百万行全量递归 sanitize 造成内存峰值
   const src = rows || []
   const truncated = src.length > max
-  const kept = sanitizeRows(truncated ? src.slice(0, max) : src)
+  const kept = opts.sanitized ? (truncated ? src.slice(0, max) : src) : sanitizeRows(truncated ? src.slice(0, max) : src, opts.homogeneous)
   return {
     // 允许调用方显式给列头。Redis GET nil 这类空结果需要保留表头，
     // 才能渲染成「带列的空网格」而不是退化成 Query Info 提示。

@@ -3,13 +3,13 @@ import { createRoot } from 'react-dom/client'
 import { Icon } from './components/Icon'
 import { MenuBar, type MenuDef } from './components/MenuBar'
 import { Sidebar } from './components/Sidebar'
-import { QueryEditor } from './components/QueryEditor'
 import { TableDataView } from './components/TableDataView'
 import { UtilityPanel, type PanelKind } from './components/UtilityPanel'
 import type { WizardKind } from './components/JobWizard'
 import { ErrorBoundary } from './components/ErrorBoundary'
 /* 对话框/向导类组件按需加载：它们只在用户主动打开时才需要，
    静态 import 会把生成器、同步、备份还原等重组件打进首屏包（实测渲染层 JS 2.08MB）。 */
+const QueryEditor = React.lazy(() => import('./components/QueryEditor').then(m => ({ default: m.QueryEditor })))
 const JobWizard = React.lazy(() => import('./components/JobWizard').then(m => ({ default: m.JobWizard })))
 const StructureSyncDialog = React.lazy(() => import('./components/StructureSyncDialog').then(m => ({ default: m.StructureSyncDialog })))
 const DataGeneratorDialog = React.lazy(() => import('./components/DataGeneratorDialog').then(m => ({ default: m.DataGeneratorDialog })))
@@ -34,11 +34,13 @@ import { getFocusArea } from './utils/uiFocus'
 import type { ConnectionConfig, HistoryEntry, UpdateCheckResult } from '@shared/types'
 import { useStore } from './store/useStore'
 import { useShallow } from 'zustand/react/shallow'
-import { useI18n, pluralize } from './i18n'
+import { useI18n } from './i18n'
 import { applyAppearance, watchSystemTheme } from './appearance'
 import { resolveShortcuts, matchCombo, EDITOR_ONLY_SHORTCUTS } from './shortcuts'
 import { copyToClipboard } from './utils/clipboard'
 import { useEscClose } from './utils/useEscClose'
+import { keepAliveLimit, lruTouch } from '@shared/perf'
+import { RESULT_PAGE_SIZES } from '@shared/resultPaging'
 import './styles.css'
 
 /**
@@ -77,13 +79,10 @@ function CopyToastHost() {
 const EMPTY_STATUS: Record<string, never> = {}
 
 export default function App() {
-  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, noticeHistory, clearNoticeHistory, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore(useShallow(s => ({ tabs: s.tabs, activeTab: s.activeTab, setActiveTab: s.setActiveTab, closeTab: s.closeTab, closeAllTabs: s.closeAllTabs, addTab: s.addTab, updateTab: s.updateTab, tree: s.tree, connections: s.connections, connectedIds: s.connectedIds,
+  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore(useShallow(s => ({ tabs: s.tabs, activeTab: s.activeTab, setActiveTab: s.setActiveTab, closeTab: s.closeTab, closeAllTabs: s.closeAllTabs, addTab: s.addTab, updateTab: s.updateTab, tree: s.tree, connections: s.connections, connectedIds: s.connectedIds,
     // 状态栏隔离（组D 10）：只订阅当前标签那份状态，后台标签计时/跑完
     // 更新自己的切片不会连带整界面重渲染，也不会覆盖当前标签的显示
-    statusInfo: (() => { const at = s.tabs.find(x => x.id === s.activeTab); return at && (at.kind === 'query' || at.kind === 'table') ? (s.statusByTab[at.id] || EMPTY_STATUS) : s.statusInfo })(), favorites: s.favorites, settings: s.settings, setSettings: s.setSettings, sidebarOpen: s.sidebarOpen, setSidebar: s.setSidebar, toolbarOpen: s.toolbarOpen, setToolbar: s.setToolbar, statusBarOpen: s.statusBarOpen, setStatusBar: s.setStatusBar, findBarOpen: s.findBarOpen, setFindBar: s.setFindBar, alwaysOnTop: s.alwaysOnTop, setAlwaysOnTop: s.setAlwaysOnTop, refreshTree: s.refreshTree, setConnectionDialog: s.setConnectionDialog, toast: s.toast, notice: s.notice, noticeHistory: s.noticeHistory, clearNoticeHistory: s.clearNoticeHistory, setTabs: s.setTabs, find: s.find, setFindQuery: s.setFindQuery, findNext: s.findNext, closeFind: s.closeFind })))
-  /** 「消息历史」浮层：toast 消失后仍可回看最近的提示（开关在 store，状态栏隐藏时 toast 区也能打开） */
-  const msgHistoryOpen = useStore(s => s.msgHistoryOpen)
-  const setMsgHistoryOpen = useStore(s => s.setMsgHistoryOpen)
+    statusInfo: (() => { const at = s.tabs.find(x => x.id === s.activeTab); return at && (at.kind === 'query' || at.kind === 'table') ? (s.statusByTab[at.id] || EMPTY_STATUS) : s.statusInfo })(), favorites: s.favorites, settings: s.settings, setSettings: s.setSettings, sidebarOpen: s.sidebarOpen, setSidebar: s.setSidebar, toolbarOpen: s.toolbarOpen, setToolbar: s.setToolbar, statusBarOpen: s.statusBarOpen, setStatusBar: s.setStatusBar, findBarOpen: s.findBarOpen, setFindBar: s.setFindBar, alwaysOnTop: s.alwaysOnTop, setAlwaysOnTop: s.setAlwaysOnTop, refreshTree: s.refreshTree, setConnectionDialog: s.setConnectionDialog, toast: s.toast, notice: s.notice, setTabs: s.setTabs, find: s.find, setFindQuery: s.setFindQuery, findNext: s.findNext, closeFind: s.closeFind })))
   /** 检查更新：标题栏按钮在发现新版本时变蓝色「更新」 */
   const [updateAvailable, setUpdateAvailable] = useState(false)
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
@@ -92,23 +91,29 @@ export default function App() {
   const updateNotifiedRef = useRef<Set<string>>(new Set())
   /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新 */
   useEffect(() => window.api.onTreeInvalidated(() => useStore.getState().refreshTree()), [])
-  /** LRU keep-alive：只挂载最近访问的 N 个重型标签，其余用轻量占位，控制多标签 DOM/内存增长 */
-  const KEEP_ALIVE_LIMIT = Number(localStorage.getItem('gewudb.tabKeepAlive') || 20)
+  /**
+   * LRU keep-alive（性能组 10）：只挂载最近访问的 N 个重型标签，其余用轻量占位。
+   * 默认 20 → 9：每个挂载标签都是一整套编辑器+网格 DOM，全局状态/主题/语言
+   * 变化都要连带重渲染；9 个足够覆盖来回切换的工作集。localStorage
+   * `gewudb.tabKeepAlive` 可配置（0=不限制，正数夹 1–30），启动时读一次，
+   * 不再每次渲染都读 localStorage。被卸载的查询标签靠 tab.cachedResult
+   * 恢复小结果集、SQL 靠防抖同步落 store，切回不丢状态。
+   */
+  const [KEEP_ALIVE_LIMIT] = useState(() => keepAliveLimit(localStorage.getItem('gewudb.tabKeepAlive')))
   const [lruTabs, setLruTabs] = useState<string[]>(() => tabs.map(t => t.id))
   useEffect(() => {
-    if (!activeTab || KEEP_ALIVE_LIMIT <= 0) return
+    // tabs 变化也要修剪：关掉的标签 id 此前一直占着 LRU 名额，
+    // 实际挂载数比上限少、切回时无谓重建（lruTouch 统一处理）
     setLruTabs(prev => {
-      const next = prev.filter(id => tabs.some(t => t.id === id) && id !== activeTab)
-      next.push(activeTab)
-      return next.slice(-KEEP_ALIVE_LIMIT)
+      const next = lruTouch(prev, tabs.map(t => t.id), activeTab, KEEP_ALIVE_LIMIT)
+      return next.length === prev.length && next.every((id, i) => id === prev[i]) ? prev : next
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab])
+  }, [activeTab, tabs, KEEP_ALIVE_LIMIT])
   const tabMounted = (id: string) => KEEP_ALIVE_LIMIT <= 0 || lruTabs.includes(id) || id === activeTab
   /** 查询窗口底部状态栏的翻页 / 每页行数：交给当前查询标签处理（状态栏只负责显示） */
   const queryNav = (detail: Record<string, unknown>) =>
     window.dispatchEvent(new CustomEvent('gewudb:query-nav', { detail: { ...detail, tabId: activeTab } }))
-  const { t, m, lang } = useI18n()
+  const { t, m } = useI18n()
   const [panel, setPanel] = useState<PanelKind>(null)
   // 侧栏宽度：拖右侧分隔条调整，记忆在本机（180–560px）
   const [sbWidth, setSbWidth] = useState(() => {
@@ -284,6 +289,7 @@ export default function App() {
     void (async () => {
       const s = await window.api.app.settings()
       setSettings(s)
+      useStore.getState().markSettingsLoaded()
       applyAppearance(s)
     })()
   }, [setSettings])
@@ -468,7 +474,9 @@ export default function App() {
     useStore.getState().setStatusInfo({
       sql: '', message: '', durationMs: undefined, rowCount: undefined, recordPos: undefined,
       mode: undefined, readOnly: undefined, roWhy: undefined, running: undefined,
-      page: undefined, pageSize: undefined, pageCount: undefined, pending: undefined
+      page: undefined, pageSize: undefined, pageCount: undefined,
+      pageBusy: undefined, canPrev: undefined, canNext: undefined, canLast: undefined,
+      pending: undefined
     })
   }, [activeTabObj?.id, activeTabObj?.kind])
   const gridReady = !!activeTabObj && (activeTabObj.kind === 'table' || activeTabObj.kind === 'query')
@@ -1219,7 +1227,7 @@ export default function App() {
             {tabs.map(t => <div key={t.id} className={`tab-pane ${t.id === activeTab ? 'active' : ''}`}>
               <ErrorBoundary label={t.title} onReset={() => closeTab(t.id)}>
                 {t.kind === 'query' && (tabMounted(t.id)
-                  ? <MemoQueryEditor tabId={t.id} connId={t.connId} database={t.database || ''} />
+                  ? <React.Suspense fallback={<div className="modal-lazy-loading" />}><MemoQueryEditor tabId={t.id} connId={t.connId} database={t.database || ''} /></React.Suspense>
                   : <TabDormant title={t.title} onActivate={() => setActiveTab(t.id)} />)}
                 {t.kind === 'table' && (tabMounted(t.id)
                   ? <MemoTableDataView tabId={t.id} connId={t.connId} database={t.database || ''} table={t.table || ''} />
@@ -1238,7 +1246,6 @@ export default function App() {
               {/* 查询标签：整条状态栏 —— 左「执行的 SQL」，右「只读 / 运行时间 / 第 N 条记录 / 分页 / 导航」 */}
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               {notice && <span className={`sb-msg ${notice.kind}`} title={notice.text}>{notice.text}</span>}
-              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(!msgHistoryOpen)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
               {statusInfo.running && <span className="sb-live"><span className="spinner" /> {t('执行中')}</span>}
               <div className="spacer" />
               {statusInfo.running && statusInfo.rowCount != null && <span>{t('已取回 {n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
@@ -1248,19 +1255,21 @@ export default function App() {
               {/* 没有耗时就不占位 */}
               {statusInfo.durationMs != null && <span className="sb-time">{t('运行时间:')} {sbSec(statusInfo.durationMs)}</span>}
               {statusInfo.recordPos && <span className="sb-pos">{statusInfo.recordPos}</span>}
-              {statusInfo.pageCount != null && <>
+              {statusInfo.pageSize != null && <>
                 <label className="sb-size" title={t('每页记录数')}>
                   {t('分页')}
-                  <select value={statusInfo.pageSize ?? 1000} onChange={e => queryNav({ op: 'size', size: Number(e.target.value) })}>
-                    {[100, 500, 1000, 5000, 0].map(n => <option key={n} value={n}>{n === 0 ? t('全部') : t('{n} 行', { n })}</option>)}
+                  <select value={statusInfo.pageSize} disabled={!!statusInfo.pageBusy}
+                    onChange={e => queryNav({ op: 'size', size: Number(e.target.value) })}>
+                    {RESULT_PAGE_SIZES.map(n => <option key={n} value={n}>{t('{n} 行', { n })}</option>)}
                   </select>
                 </label>
                 <div className="rf-nav">
-                  <button className="rf-btn" disabled={(statusInfo.page || 1) <= 1} title={t('首页')} onClick={() => queryNav({ op: 'first' })}><Icon name="skipStart" size={11} /></button>
-                  <button className="rf-btn" disabled={(statusInfo.page || 1) <= 1} title={t('上一页')} onClick={() => queryNav({ op: 'prev' })}><Icon name="chevronLeft" size={11} /></button>
-                  {(statusInfo.pageCount || 1) > 1 && <span className="rf-page">{statusInfo.page || 1} / {statusInfo.pageCount}</span>}
-                  <button className="rf-btn" disabled={(statusInfo.page || 1) >= (statusInfo.pageCount || 1)} title={t('下一页')} onClick={() => queryNav({ op: 'next' })}><Icon name="chevron" size={11} /></button>
-                  <button className="rf-btn" disabled={(statusInfo.page || 1) >= (statusInfo.pageCount || 1)} title={t('末页')} onClick={() => queryNav({ op: 'last' })}><Icon name="skipEnd" size={11} /></button>
+                  <button className="rf-btn" disabled={!statusInfo.canPrev} title={t('首页')} onClick={() => queryNav({ op: 'first' })}><Icon name="skipStart" size={15} /></button>
+                  <button className="rf-btn" disabled={!statusInfo.canPrev} title={t('上一页')} onClick={() => queryNav({ op: 'prev' })}><Icon name="chevronLeft" size={15} /></button>
+                  {(statusInfo.pageCount == null || statusInfo.pageCount > 1) &&
+                    <span className="rf-page">{statusInfo.page || 1} / {statusInfo.pageCount ?? '…'}</span>}
+                  <button className="rf-btn" disabled={!statusInfo.canNext} title={t('下一页')} onClick={() => queryNav({ op: 'next' })}><Icon name="chevron" size={15} /></button>
+                  <button className="rf-btn" disabled={!statusInfo.canLast} title={t('末页')} onClick={() => queryNav({ op: 'last' })}><Icon name="skipEnd" size={15} /></button>
                 </div>
               </>}
             </> : <>
@@ -1268,30 +1277,10 @@ export default function App() {
               <span className="sb-sql" title={statusInfo.sql || ''}>{statusInfo.sql || t('就绪')}</span>
               <div className="spacer" />
               {(notice?.text || statusInfo.message) && <span className={`sb-msg ${notice?.kind || ''}`}>{notice?.text || statusInfo.message}</span>}
-              <button className="sb-msg-history-btn" title={t('消息历史')} onClick={() => setMsgHistoryOpen(!msgHistoryOpen)}><Icon name="history" size={12} />{noticeHistory.length ? ` ${noticeHistory.length}` : ''}</button>
               {statusInfo.durationMs != null && <span>{t('运行时间:')} {statusInfo.durationMs} ms</span>}
               {statusInfo.rowCount != null && <span>{t('{n} 行', { n: statusInfo.rowCount.toLocaleString() })}</span>}
               {statusInfo.recordPos && <span>{statusInfo.recordPos}</span>}
-              <span>{t('{n} 个{name}', { n: tabs.length, name: pluralize(lang, tabs.length, t('标签')) })}</span>
             </>}
-          </div>}
-          {msgHistoryOpen && <div className="sb-msg-history-pop">
-            <div className="sb-mh-head">
-              <b>{t('消息历史')}（{noticeHistory.length}）</b>
-              <span style={{ flex: 1 }} />
-              <button className="btn ghost" onClick={clearNoticeHistory}>{t('清空')}</button>
-              <button className="btn ghost icon" title={t('关闭')} onClick={() => setMsgHistoryOpen(false)}><Icon name="close" size={12} /></button>
-            </div>
-            <div className="sb-mh-list">
-              {noticeHistory.length === 0
-                ? <div className="sb-mh-empty">{t('暂无消息记录')}</div>
-                : [...noticeHistory].reverse().map((n, i) => (
-                  <div key={i} className={`sb-mh-item ${n.kind}`}>
-                    <span className="sb-mh-time">{new Date(n.at).toLocaleTimeString()}</span>
-                    <span className="sb-mh-text">{n.text}</span>
-                  </div>
-                ))}
-            </div>
           </div>}
         </div>
         {/* 右侧「对象信息」窗格已移除（查询/表数据区改为通栏，宽度更充裕） */}

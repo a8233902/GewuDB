@@ -589,12 +589,12 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
 
           {section === 'data' && <>
             <div className="form-section-title">{t('查询结果')}</div>
-            <div className="field"><label>{t('查询最大返回行数')}</label>
-              <select className="select" value={settings.maxRows} onChange={e => update({ maxRows: Number(e.target.value) })}>
+            <div className="field"><label>{t('查询结果总上限')}</label>
+              <select className="select" value={settings.maxRows} onChange={e => update({ maxRows: Number(e.target.value), maxRowsRev: 2 })}>
                 <option value={1000}>{t('{n} 行', { n: '1,000' })}</option><option value={5000}>{t('{n} 行', { n: '5,000' })}</option>
                 <option value={20000}>{t('{n} 行', { n: '20,000' })}</option><option value={100000}>{t('{n} 行', { n: '100,000' })}</option>
                 <option value={500000}>{t('{n} 行', { n: '500,000' })}</option><option value={0}>{t('不限制（谨慎）')}</option>
-              </select><span className="hint">{t('过大可能占用较多内存')}</span>
+              </select><span className="hint">{t('每页条数见下方「数据页大小」；可分页查询翻页不受此上限限制，此上限只约束不可分页语句的单次取回')}</span>
             </div>
             <div className="field"><label>{t('导出向导默认格式')}</label>
               <select className="select" value={settings.exportFormat || 'xlsx'} onChange={e => update({ exportFormat: e.target.value as any })}>
@@ -608,7 +608,8 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
               <select className="select" value={settings.pageSize} onChange={e => update({ pageSize: Number(e.target.value) })}>
                 <option value={50}>{t('{n} 行/页', { n: 50 })}</option><option value={100}>{t('{n} 行/页', { n: 100 })}</option>
                 <option value={200}>{t('{n} 行/页', { n: 200 })}</option><option value={500}>{t('{n} 行/页', { n: 500 })}</option>
-              </select>
+                <option value={1000}>{t('{n} 行/页', { n: '1,000' })}</option><option value={5000}>{t('{n} 行/页', { n: '5,000' })}</option>
+              </select><span className="hint">{t('新查询窗口的默认每页条数；已打开窗口可在底部单独调整，不影响此设置')}</span>
             </div>
             <div className="form-section-title">{t('网格显示')}</div>
             <div className="opt-switch-row" style={{ padding: '2px 0 8px' }}>

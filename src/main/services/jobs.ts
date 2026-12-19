@@ -1,5 +1,6 @@
-﻿import { writeFileSync, existsSync, createReadStream } from 'node:fs'
+﻿import { existsSync, createReadStream } from 'node:fs'
 import { log } from './log'
+import { writeBackupFileAsync } from './backupWrite'
 import type {
   JobConfig, JobProgress, ConnectionConfig, DbType, StructureSyncItem, StructureSyncOptions, TableDiff, RestoreOptions,
   SyncOptions, SyncPreview, FieldMapping, BackupTypes, DbObject
@@ -17,6 +18,7 @@ import { isNb3Name, packNb3, readBackupBody, readNb3Meta, type Nb3Entry, type Nb
 import { formatMySqlDdl, mysqlViewCreate, numericVersion, routineCreate, triggerCreate } from './ddlFormat'
 
 type ProgressCb = (p: JobProgress) => void
+
 
 /** 分批读取整表（每批 5000 行），避免一次性 pageSize=1000万 造成 OOM */
 async function readAllPages(a: BaseAdapter, opts: { database: string; table: string; filters?: any; conditions?: any[]; sort?: any; whereSql?: string }, onBatch?: (n: number) => void): Promise<{ rows: any[]; total: number; columns: string[] }> {
@@ -551,8 +553,10 @@ export class JobEngine {
         this.setRows(id, rowsDone)
       }
       const body = out.join('\n')
-      if (isNb3Name(target)) writeFileSync(target, packNb3(this.buildNb3Meta(conn, cfg, 'json', entries, 0, body, rowsDone, backupStartedAt), body))
-      else writeFileSync(target, body, 'utf8')
+      const wroteMongo = isNb3Name(target)
+        ? await writeBackupFileAsync(target, packNb3(this.buildNb3Meta(conn, cfg, 'json', entries, 0, body, rowsDone, backupStartedAt), body), stopIfNeeded)
+        : await writeBackupFileAsync(target, body, stopIfNeeded)
+      if (!wroteMongo) return
       this.lg(id, '[BAK] Finished successfully')
       this.lg(id, '..................................................')
       this.p(id, bi('完成', 'Completed'), objTotal, objTotal, bi(`备份完成: ${tables.length} 个集合 -> ${target}`, `Backup complete: ${tables.length} collection(s) -> ${target}`), true)
@@ -837,9 +841,9 @@ export class JobEngine {
     const eol = process.platform === 'win32' ? '\r\n' : '\n'
     const body = `${plain.join(eol)}${eol}`
     if (isNb3Name(cfg.filePath!)) {
-      writeFileSync(cfg.filePath!, packNb3(this.buildNb3Meta(conn, cfg, 'sql', entries, stmtCount, body, rowsDone, backupStartedAt), body))
+      if (!await writeBackupFileAsync(cfg.filePath!, packNb3(this.buildNb3Meta(conn, cfg, 'sql', entries, stmtCount, body, rowsDone, backupStartedAt), body), stopIfNeeded)) return
     } else {
-      writeFileSync(cfg.filePath!, body, 'utf8')
+      if (!await writeBackupFileAsync(cfg.filePath!, body, stopIfNeeded)) return
     }
     this.lg(id, '[BAK] Finished successfully')
     this.lg(id, '..................................................')

@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Icon } from './Icon'
 
 export type ContextMenuItem =
@@ -129,7 +130,10 @@ export function ContextMenu({ x, y, items, onClose, alignRight, anchorRef }: {
     )
   }
 
-  return (
+  // 必须 Portal 到 body：菜单常挂在工具条等祖先内，祖先若是 container-type 容器
+  // （layout containment 成为 fixed 包含块）或 overflow:hidden，菜单会被裁掉/坐标偏移，
+  // 表现为按钮点击「没反应」（表数据页导出按钮即此坑）。Portal 后 fixed 以视口为准。
+  return createPortal(
     <>
       <div ref={ref} className="context-menu" style={{ left: pos.left, top: pos.top }} onContextMenu={e => e.preventDefault()} onMouseEnter={cancelSubClose} onMouseLeave={scheduleSubClose}>
         {items.map((it, i) => renderItem(it, `m-${i}`))}
@@ -144,6 +148,7 @@ export function ContextMenu({ x, y, items, onClose, alignRight, anchorRef }: {
           {sub2.items.map((it, i) => renderItem(it, `s2-${i}`, true, 2))}
         </div>
       )}
-    </>
+    </>,
+    document.body
   )
 }

@@ -27,6 +27,7 @@ import {
   type DataDictionaryFormat
 } from '@shared/data-dictionary'
 import type { TableMeta } from '@shared/types'
+import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/perf'
 
 type TreeNode = { key: string; kind: string; label: string; connId: string; db: string; obj?: DbObject; children?: TreeNode[]; color?: string }
 
@@ -99,7 +100,21 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   /** 分类显示名：中文「表」，英文「Tables」 */
   const catName = (kind: string) =>
     lang === 'en' ? t(CAT_PLURAL[kind] || kind) : (CAT_LIB[kind]?.label || kind)
+  /**
+   * 搜索防抖（性能组 1）：输入框即时回显（searchInput），真正过滤整棵树
+   * 用停手 150ms 后的 search。此前每个键击都全树过滤+重渲染，
+   * 大库（万级对象）下打字明显跟不上手。清空立即生效，不等防抖。
+   */
+  const [searchInput, setSearchInput] = useState('')
   const [search, setSearch] = useState('')
+  useEffect(() => {
+    if (!searchInput) { setSearch(''); return }
+    const id = window.setTimeout(() => setSearch(searchInput), TREE_SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(id)
+  }, [searchInput])
+  /** 分类「显示更多」累计放开量（catKey → 行数）；换搜索词后重置，避免搜索结果被旧放开量撑爆 */
+  const [catExtra, setCatExtra] = useState<Record<string, number>>({})
+  useEffect(() => { setCatExtra({}) }, [search])
   /** 读取库列表失败的连接（key = connId）：「已连接但列不出来」要说明原因，不能只显示空 */
   const [dbErr, setDbErr] = useState<Record<string, string>>({})
   /** 首次进入时库列表还在路上，别急着说「没有可访问的数据库」 */
@@ -1719,8 +1734,8 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
       </>}
       <div className="sidebar-search">
         <span className="ss-icon"><Icon name="search" size={13} /></span>
-        <input id="tree-search-input" className="input" placeholder={t('搜索连接、库与对象…')} value={search} onChange={e => setSearch(e.target.value)} />
-        {search && <button className="ss-btn clear" title={t('清除筛选')} aria-label={t('清除筛选')} onClick={() => setSearch('')}><Icon name="close" size={12} /></button>}
+        <input id="tree-search-input" className="input" placeholder={t('搜索连接、库与对象…')} value={searchInput} onChange={e => setSearchInput(e.target.value)} />
+        {searchInput && <button className="ss-btn clear" title={t('清除筛选')} aria-label={t('清除筛选')} onClick={() => setSearchInput('')}><Icon name="close" size={12} /></button>}
       </div>
       <div className="tree">
         {searching && connections.length > 0 && !connections.some(connHasHit) &&
@@ -1831,13 +1846,42 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                 for (const q of vis.filter(q => !q.group)) out.push(qLeaf(q))
                                 return out
                               })()
-                              const kids: Kid[] = isBackup
-                                ? (searching ? bkFiles.filter(f => hit(bkBase(f.name))) : bkFiles)
-                                  .map(f => ({ key: `bak::${c.id}::${db.name}::${f.name}`, label: bkBase(f.name), title: f.path, icon: 'backup', color: cat.color, path: f.path, file: f.name }))
-                                : isQuery
-                                  ? qKids
-                                  : ((searching && !dbSelfHit) ? catAll.filter(o => hit(o.name)) : catAll)
-                                    .map(o => ({ key: `obj::${c.id}::${db.name}::${o.kind}::${o.name}`, label: o.name, title: `${o.kind}: ${o.name}`, icon: cat.icon, color: cat.color, obj: o }))
+                              /**
+                               * 分类上限（性能组 1）：先截断源数组再建行对象/渲染，
+                               * 万级表的分类首帧只渲染上限行数，超出走「显示更多」逐段放开。
+                               * 正在重命名或当前选中的行若在上限外，窗口撑到包含它，
+                               * 避免编辑中的行被上限吞掉、选中高亮消失。
+                               */
+                              const extra = catExtra[catKey] || 0
+                              const mustKeys = [selKey, bkRename?.key, qRename?.key, grpRename?.key]
+                              const capSlice = <T,>(src: T[], keyOf: (x: T) => string): { shown: T[]; remaining: number } => {
+                                const mustIdx = src.findIndex(x => mustKeys.includes(keyOf(x)))
+                                const n = treeShownCount(src.length, searching, extra, mustIdx)
+                                return { shown: src.slice(0, n), remaining: src.length - n }
+                              }
+                              let kids: Kid[]
+                              let kidsRemaining = 0
+                              if (isBackup) {
+                                const src = searching ? bkFiles.filter(f => hit(bkBase(f.name))) : bkFiles
+                                const capped = capSlice(src, f => `bak::${c.id}::${db.name}::${f.name}`)
+                                kidsRemaining = capped.remaining
+                                kids = capped.shown.map(f => ({ key: `bak::${c.id}::${db.name}::${f.name}`, label: bkBase(f.name), title: f.path, icon: 'backup', color: cat.color, path: f.path, file: f.name }))
+                              } else if (isQuery) {
+                                const capped = capSlice(qKids, x => x.key)
+                                kidsRemaining = capped.remaining
+                                kids = capped.shown
+                              } else {
+                                const src = (searching && !dbSelfHit) ? catAll.filter(o => hit(o.name)) : catAll
+                                const capped = capSlice(src, o => `obj::${c.id}::${db.name}::${o.kind}::${o.name}`)
+                                kidsRemaining = capped.remaining
+                                kids = capped.shown.map(o => ({ key: `obj::${c.id}::${db.name}::${o.kind}::${o.name}`, label: o.name, title: `${o.kind}: ${o.name}`, icon: cat.icon, color: cat.color, obj: o }))
+                              }
+                              const moreRow = (pad: number, remaining: number) => remaining > 0 && (
+                                <div className="tree-row tree-more" style={{ paddingLeft: pad, color: 'var(--accent)', fontSize: 11, cursor: 'pointer' }}
+                                  onClick={() => setCatExtra(prev => ({ ...prev, [catKey]: (prev[catKey] || 0) + TREE_CAT_STEP }))}>
+                                  {t('显示更多（还有 {n} 项）', { n: remaining.toLocaleString() })}
+                                </div>
+                              )
                               // 分类小三角一直显示，点开才加载；确实没有内容时小三角才消失
                               const known = searching || (isBackup ? Array.isArray(bks) : isQuery ? Array.isArray(qs) : !!catLoaded[loadKey])
                               const catOpen = searching ? kids.length > 0 : expanded.has(catKey)
@@ -1931,7 +1975,10 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                       : <span className="label">{hl(x.label)}</span>}
                                   </div>
                                   {gOpen && !!x.children?.length && <div className="tree-children">
-                                    {x.children!.map(q => renderLeaf(q, IND.leaf + 18))}
+                                    {(() => {
+                                      const capped = capSlice(x.children!, q => q.key)
+                                      return <>{capped.shown.map(q => renderLeaf(q, IND.leaf + 18))}{moreRow(IND.leaf + 18, capped.remaining)}</>
+                                    })()}
                                   </div>}
                                 </div>
                               }
@@ -1969,6 +2016,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
                                 </div>}
                                 {catOpen && kids.length > 0 && <div className="tree-children">
                                   {kids.map(x => x.children ? renderGroup(x) : renderLeaf(x, IND.leaf))}
+                                  {moreRow(IND.leaf, kidsRemaining)}
                                 </div>}
                               </div>
                             })}

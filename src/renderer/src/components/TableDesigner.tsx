@@ -457,7 +457,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                       onClick={e => {
                         const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
                         setDefMenu(defMenu?.i === i ? null : { i, x: rect.right, y: rect.bottom + 2 })
-                      }}><Icon name="chevron" size={11} style={{ transform: 'rotate(90deg)' }} /></button>
+                      }}><Icon name="chevronDown" size={14} strokeWidth={2.4} /></button>
                   </div>
                 </span>
                 <span className="c-pk"><input type="checkbox" checked={r.primaryKey} onChange={e => togglePk(i, e.target.checked)} /></span>

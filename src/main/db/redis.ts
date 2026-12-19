@@ -11,7 +11,10 @@ import type {
 /** 单次 SCAN 拉取的键数量上限（避免大库卡死） */
 const KEY_SCAN_LIMIT = 500
 /** 每个键取 TYPE 时的并发批大小 */
-const TYPE_BATCH = 100
+/** 连接池上限：按 (用途, db) 隔离，超限淘汰最久未用的空闲连接 */
+const MAX_CLIENTS = 12
+/** 只读命令白名单：多行全只读时可 pipeline（服务端按序执行，错误不影响后续只读结果） */
+const READONLY_CMDS = new Set(['GET','MGET','HGET','HGETALL','HMGET','HLEN','HEXISTS','HKEYS','HVALS','LRANGE','LLEN','LINDEX','SMEMBERS','SCARD','SISMEMBER','ZRANGE','ZCARD','ZSCORE','TYPE','TTL','PTTL','EXISTS','STRLEN','GETRANGE','SCAN','HSCAN','SSCAN','ZSCAN','INFO','DBSIZE','PING','ECHO','TIME','XRANGE','XLEN','XREVRANGE'])
 
 /** 把 "0" / "db3" 这类输入解析成库编号，非法值回落到 0 */
 function dbIndexOf(name?: string): number {
@@ -67,10 +70,23 @@ function columnsForType(type: string): ColumnMeta[] {
  */
 export class RedisAdapter extends BaseAdapter {
   /** Redis 的「列」是哈希字段，没有可枚举的取值域，建议值不可用 */
-  async distinctValues(): Promise<string[]> { return [] }
+  async distinctValuesFresh(): Promise<string[]> { return [] }
 
-  private client: RedisClientType | null = null
-  private curDb = 0
+  /**
+   * 连接隔离（原单连接 SELECT 切库：并发的侧栏/分页/查询互相串库，
+   * 长命令还队头阻塞一切）：按 (用途, db) 各一条连接，建连时即选定 db，
+   * 永不 SELECT 切换。meta=对象树/分页/属性，query=查询窗口（阻塞命令只堵自己）。
+   */
+  private clients = new Map<string, { client: RedisClientType; id: number | null; lastUsed: number; busy: boolean }>()
+  private baseOpts: any = null
+  private clientsPending = new Map<string, Promise<RedisClientType>>()
+  /** 取消代次：cancel() 自增，扫描循环/多行命令据此协作停止 */
+  private cancelGen = 0
+  /** 查询窗口在途连接（cancel 时 CLIENT KILL 它） */
+  private queryInFlight: { key: string; client: RedisClientType; id: number | null } | null = null
+
+  protected override metaTtlMs(): number { return 3000 }
+  protected override onMetaInvalidated(): void { this.scanCache.clear() }
   /**
    * 顺序翻页的扫描续点（Top12 #9）：hash/set/stream 无随机定位，记住上一页的
    * HSCAN/SSCAN 游标（含批次余量）/ stream 末尾 id，下一页直接续扫，
@@ -104,48 +120,71 @@ export class RedisAdapter extends BaseAdapter {
         throw new Error(bi(`读取证书失败：${e?.message || e}`, `Failed to read certificate: ${e?.message || e}`))
       }
     }
-    this.client = createClient(opts) as RedisClientType
-    // 未捕获的 error 事件会让 Node 直接退出，这里必须兜住
-    this.client.on('error', () => { /* 由各命令的 Promise 反馈 */ })
-    await this.client.connect()
-    this.curDb = dbIndexOf(this.cfg.database)
-    if (this.curDb > 0) await this.client.select(this.curDb)
-    await this.client.ping()
+    this.baseOpts = opts
+    const c = await this.clientFor(dbIndexOf(this.cfg.database), 'meta')
+    await c.ping()
+  }
+
+  /** 取 (用途, db) 对应连接，懒创建；建连即选库，之后永不切换 */
+  private async clientFor(db: number, lane: 'meta' | 'query'): Promise<RedisClientType> {
+    if (!this.baseOpts) throw new Error(bi('连接未建立', 'Not connected'))
+    const key = `${lane}:${db}`
+    const hit = this.clients.get(key)
+    if (hit) { hit.lastUsed = Date.now(); return hit.client }
+    const pending = this.clientsPending.get(key)
+    if (pending) return pending
+    const creating = this.createClientFor(key, db)
+    this.clientsPending.set(key, creating)
+    try { return await creating } finally { this.clientsPending.delete(key) }
+  }
+
+  private async createClientFor(key: string, db: number): Promise<RedisClientType> {
+    const client = createClient({ ...this.baseOpts, database: db }) as RedisClientType
+    client.on('error', () => { /* 由各命令的 Promise 反馈 */ })
+    await client.connect()
+    // CLIENT ID 供 cancel 时精准 KILL（Redis 5+；旧版取不到则断开兜底）
+    const id = await client.sendCommand(['CLIENT', 'ID']).then(v => Number(v) || null).catch(() => null)
+    this.clients.set(key, { client, id, lastUsed: Date.now(), busy: false })
+    if (this.clients.size > MAX_CLIENTS) {
+      const idle = [...this.clients.entries()]
+        .filter(([k, v]) => k !== key && !v.busy)
+        .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0]
+      if (idle) {
+        this.clients.delete(idle[0])
+        try { await idle[1].client.quit() } catch { try { await idle[1].client.disconnect() } catch { /* ignore */ } }
+      }
+    }
+    return client
+  }
+
+  private entryOf(client: RedisClientType) {
+    for (const [key, v] of this.clients) if (v.client === client) return { key, ...v }
+    return null
   }
 
   async close(): Promise<void> {
-    try { await this.client?.quit() } catch (e) { log.warn('redis', e); try { await this.client?.disconnect() } catch (e) { log.warn('redis', e); /* ignore */ } }
-    this.client = null
+    const all = [...this.clients.values()]
+    this.clients.clear()
+    this.baseOpts = null
+    await Promise.all(all.map(async ({ client }) => {
+      try { await client.quit() } catch (e) { log.warn('redis', e); try { await client.disconnect() } catch { /* ignore */ } }
+    }))
   }
 
   async ping(): Promise<boolean> {
-    if (!this.client) return false
-    // 探测失败只说明连接已断，是正常状态，不写日志（否则断网时会刷屏）
-    try { await this.client.ping(); return true } catch { return false }
+    if (!this.baseOpts) return false
+    // 走 meta 连接探测：查询窗口跑阻塞命令时不误判断线
+    try { await (await this.clientFor(dbIndexOf(this.cfg.database), 'meta')).ping(); return true } catch { return false }
   }
 
-  private c(): RedisClientType {
-    if (!this.client) throw new Error(bi('连接未建立', 'Not connected'))
-    return this.client
-  }
-
-  /** 切到指定库（侧栏的 db0…dbN 或纯数字） */
-  private async use(database?: string): Promise<void> {
-    const idx = dbIndexOf(database)
-    if (idx !== this.curDb) {
-      await this.c().select(idx)
-      this.curDb = idx
-    }
-  }
-
-  private async typeOf(key: string): Promise<string> {
-    const t = await this.c().sendCommand(['TYPE', key])
+  private async typeOf(c: RedisClientType, key: string): Promise<string> {
+    const t = await c.sendCommand(['TYPE', key])
     return String(t ?? 'none')
   }
 
   async listDatabases(): Promise<string[]> {
     try {
-      const r: any = await this.c().sendCommand(['CONFIG', 'GET', 'databases'])
+      const r: any = await (await this.clientFor(0, 'meta')).sendCommand(['CONFIG', 'GET', 'databases'])
       // 返回 ['databases', '16']
       const n = Array.isArray(r) ? Number(r[1]) : 0
       const count = Number.isFinite(n) && n > 0 ? Math.min(n, 256) : 16
@@ -156,12 +195,14 @@ export class RedisAdapter extends BaseAdapter {
     }
   }
 
-  async listObjects(database: string): Promise<DbObject[]> {
-    await this.use(database)
+  async listObjectsFresh(database: string): Promise<DbObject[]> {
+    const c = await this.clientFor(dbIndexOf(database), 'meta')
+    const gen = this.cancelGen
     const keys: string[] = []
     let cursor = '0'
     do {
-      const r: any = await this.c().scan(Number(cursor), { MATCH: '*', COUNT: 200 })
+      if (gen !== this.cancelGen) break // 用户已停止：返回已扫到的部分
+      const r: any = await c.scan(Number(cursor), { MATCH: '*', COUNT: 200 })
       cursor = String(r?.cursor ?? '0')
       for (const k of (r?.keys || []) as string[]) {
         if (keys.length >= KEY_SCAN_LIMIT) break
@@ -169,24 +210,34 @@ export class RedisAdapter extends BaseAdapter {
       }
     } while (cursor !== '0' && keys.length < KEY_SCAN_LIMIT)
 
-    const out: DbObject[] = []
-    for (let i = 0; i < keys.length; i += TYPE_BATCH) {
-      const slice = keys.slice(i, i + TYPE_BATCH)
-      const types = await Promise.all(slice.map(k => this.typeOf(k).catch(() => 'unknown')))
-      slice.forEach((k, j) => out.push({ kind: 'key', name: k, container: database, meta: { type: types[j] } }))
-    }
-    return out.sort((a, b) => a.name.localeCompare(b.name))
+    // TYPE 全量 pipeline：500 条命令一次 flush（node-redis 同 tick 写入即流水线），
+    // 原按 100 分批串行等回复，共 5 轮往返；现 1 轮（回复流式返回）。
+    const types = await Promise.all(keys.map(k => this.typeOf(c, k).catch(() => 'unknown')))
+    return keys
+      .map((k, j) => ({ kind: 'key' as const, name: k, container: database, meta: { type: types[j] } }))
+      .sort((a, b) => a.name.localeCompare(b.name))
   }
 
-  async tableMeta(database: string, key: string): Promise<TableMeta> {
-    await this.use(database)
-    const type = await this.typeOf(key)
+  async tableMetaFresh(database: string, key: string): Promise<TableMeta> {
+    const c = await this.clientFor(dbIndexOf(database), 'meta')
+    // TYPE + 各类型长度一条 MULTI pipeline（1 轮往返，原 2 轮串行）；
+    // 类型不符的命令在 EXEC 结果里是 Error 对象，取与 TYPE 对应的一项。
+    const lenCmds = ['HLEN', 'LLEN', 'SCARD', 'ZCARD', 'XLEN', 'STRLEN']
+    const typeOfCmd: Record<string, string> = { HLEN: 'hash', LLEN: 'list', SCARD: 'set', ZCARD: 'zset', XLEN: 'stream', STRLEN: 'string' }
+    let type = 'none'
     let rowCount: number | undefined
     try {
-      const cmd = type === 'hash' ? 'HLEN' : type === 'list' ? 'LLEN' : type === 'set' ? 'SCARD'
-        : type === 'zset' ? 'ZCARD' : type === 'stream' ? 'XLEN' : type === 'string' ? 'STRLEN' : null
-      if (cmd) rowCount = Number(await this.c().sendCommand([cmd, key]))
-    } catch (e) { log.warn('redis', e); /* 忽略统计失败 */ }
+      const multi = c.multi()
+      multi.addCommand(['TYPE', key])
+      for (const cmd of lenCmds) multi.addCommand([cmd, key])
+      const res: any[] = await multi.exec()
+      type = String(res[0] ?? 'none')
+      const idx = lenCmds.findIndex(cmd => typeOfCmd[cmd] === type)
+      if (idx >= 0 && typeof res[idx + 1] === 'number') rowCount = res[idx + 1]
+    } catch (e) {
+      log.warn('redis', e)
+      type = await this.typeOf(c, key).catch(() => 'none')
+    }
     return {
       name: key,
       kind: 'collection',
@@ -205,15 +256,15 @@ export class RedisAdapter extends BaseAdapter {
    * 截到本页末尾（深页传输量随页码增长，但不再随键总量增长）；
    * string 用 GETRANGE 截断预览，避免大值全量传输。
    */
-  private async pageOfKey(key: string, type: string, start: number, pageSize: number): Promise<{ rows: Record<string, any>[]; total: number; note?: string }> {
-    const c = this.c()
+  private async pageOfKey(c: RedisClientType, db: number, key: string, type: string, start: number, pageSize: number): Promise<{ rows: Record<string, any>[]; total: number; note?: string }> {
     const lenCmd = type === 'hash' ? 'HLEN' : type === 'list' ? 'LLEN' : type === 'set' ? 'SCARD'
       : type === 'zset' ? 'ZCARD' : type === 'stream' ? 'XLEN' : null
-    const total = lenCmd ? Number(await c.sendCommand([lenCmd, key])) || 0 : 0
+    // 长度与取页并行 pipeline（原先串行等长度再取页，2 轮往返）
+    const totalPromise = lenCmd ? c.sendCommand([lenCmd, key]).then(v => Number(v) || 0).catch(() => 0) : Promise.resolve(0)
     switch (type) {
       case 'hash':
       case 'set': {
-        const cacheKey = `${this.curDb}:${key}:${type}`
+        const cacheKey = `${db}:${key}:${type}`
         const page = Math.floor(start / pageSize) + 1
         const cached = this.scanCache.get(cacheKey)
         const resume = cached && cached.page === page - 1 && cached.pageSize === pageSize ? cached : null
@@ -227,7 +278,8 @@ export class RedisAdapter extends BaseAdapter {
           else pending.push(item)
         }
         while (pending.length && rows.length < pageSize) take(pending.shift())
-        while (rows.length < pageSize && (cursor !== 0 || !resume && skipped === 0 && rows.length === 0)) {
+        const gen = this.cancelGen
+        while (rows.length < pageSize && gen === this.cancelGen && (cursor !== 0 || !resume && skipped === 0 && rows.length === 0)) {
           const r: any = type === 'hash'
             ? await c.hScan(key, cursor, { COUNT: Math.min(1000, Math.max(pageSize, 100)) })
             : await c.sScan(key, cursor, { COUNT: Math.min(1000, Math.max(pageSize, 100)) })
@@ -236,18 +288,18 @@ export class RedisAdapter extends BaseAdapter {
           if (cursor === 0) break
         }
         this.scanCache.set(cacheKey, { page, pageSize, cursor, leftover: pending })
-        return { rows, total }
+        return { rows, total: await totalPromise }
       }
       case 'list': {
         const arr: any[] = await c.lRange(key, start, start + pageSize - 1)
-        return { rows: (arr || []).map((value, i) => ({ index: start + i, value })), total }
+        return { rows: (arr || []).map((value, i) => ({ index: start + i, value })), total: await totalPromise }
       }
       case 'zset': {
         const arr: any[] = await c.zRangeWithScores(key, start, start + pageSize - 1)
-        return { rows: (arr || []).map((it: any) => ({ member: it.value, score: it.score })), total }
+        return { rows: (arr || []).map((it: any) => ({ member: it.value, score: it.score })), total: await totalPromise }
       }
       case 'stream': {
-        const cacheKey = `${this.curDb}:${key}:stream`
+        const cacheKey = `${db}:${key}:stream`
         const page = Math.floor(start / pageSize) + 1
         const cached = this.scanCache.get(cacheKey)
         const resume = cached && cached.page === page - 1 && cached.pageSize === pageSize && cached.lastId ? cached : null
@@ -262,7 +314,7 @@ export class RedisAdapter extends BaseAdapter {
           fields: Object.entries(it.message || {}).map(([k, v]) => `${k}=${v}`).join('  ')
         }))
         this.scanCache.set(cacheKey, { page, pageSize, cursor: 0, leftover: [], lastId: slice.length ? String(slice[slice.length - 1].id) : resume?.lastId })
-        return { rows, total }
+        return { rows, total: await totalPromise }
       }
       default: {
         // string（及其它标量）：只取前 1MB 预览，超长截断并在 info 里注明
@@ -282,47 +334,109 @@ export class RedisAdapter extends BaseAdapter {
     }
   }
 
-  async query(text: string, database?: string): Promise<QueryResult> {
+  async queryFresh(text: string, database?: string): Promise<QueryResult> {
     const t0 = Date.now()
-    await this.use(database)
+    const gen = this.cancelGen
+    let db = dbIndexOf(database)
     const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'))
     if (!lines.length) return makeResult([], t0)
-    // 多命令：每条命令一个结果集 + 一行信息清单，中间结果（GET/HGETALL…）
-    // 不再被最后一条覆盖（组D 15a）。单命令保持原有单结果集形态。
+    // 多命令：每条命令一个结果集（组D 15a）。全只读时 pipeline 一次 flush
+    // （n 条命令 n 轮往返 → 1 轮）；含写命令时保持逐条串行与「失败即停」语义，
+    // 避免错误之后仍执行后续写入。SELECT 只切换本次执行的目标库连接，
+    // 不再污染共享连接（原单连接切库串扰的根源）。
+    const parsed = lines.map(line => ({ line, args: splitCommand(line) })).filter(x => x.args.length)
+    const pipelined = parsed.length > 1 && parsed.every(x => READONLY_CMDS.has(x.args[0].toUpperCase()))
     const resultSets: NonNullable<QueryResult['resultSets']> = []
     const batches: NonNullable<QueryResult['batches']> = []
     let affected = 0
     let error: string | undefined
-    for (const line of lines) {
-      const args = splitCommand(line)
-      if (!args.length) continue
-      const cmd = args[0].toUpperCase()
+    let stopped = false
+
+    const record = (line: string, cmd: string, reply: any, c0: number) => {
+      const shape = shapeRedisReply(cmd, reply)
+      if (shape.affected != null) affected += shape.affected
+      const one = makeResult(shape.rows, c0, {
+        maxRows: this.maxRowsLimit,
+        columns: shape.columns,
+        affectedRows: shape.affected,
+        info: shape.info ? bi(shape.info.zh, shape.info.en) : undefined
+      })
+      resultSets.push({ sql: line, result: one })
+      batches.push({ sql: line, ok: true, status: 'ok', rowCount: one.rowCount, affectedRows: shape.affected, durationMs: Date.now() - c0 })
+    }
+
+    if (pipelined) {
+      const client = await this.clientFor(db, 'query')
+      const entry = this.entryOf(client)
+      if (entry) this.clients.get(entry.key)!.busy = true
+      this.queryInFlight = { key: entry?.key || `query:${db}`, client, id: entry?.id ?? null }
       const c0 = Date.now()
-      this.lastSql.push(line)
       try {
-        const reply: any = await this.c().sendCommand(args as any)
-        const shape = shapeRedisReply(cmd, reply)
-        if (shape.affected != null) affected += shape.affected
-        const one = makeResult(shape.rows, c0, {
-          maxRows: this.maxRowsLimit,
-          columns: shape.columns,
-          affectedRows: shape.affected,
-          info: shape.info ? bi(shape.info.zh, shape.info.en) : undefined
+        const settled = await Promise.allSettled(parsed.map(x => {
+          this.lastSql.push(x.line)
+          return client.sendCommand(x.args as any)
+        }))
+        settled.forEach((r, idx) => {
+          const { line, args } = parsed[idx]
+          const cmd = args[0].toUpperCase()
+          if (r.status === 'fulfilled') record(line, cmd, r.value, c0)
+          else {
+            const msg = r.reason?.message || String(r.reason)
+            batches.push({ sql: line, ok: false, status: gen !== this.cancelGen ? 'cancelled' : 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
+            if (!error) error = bi(`第 ${idx + 1} 条命令执行失败：${msg}`, `Command #${idx + 1} failed: ${msg}`)
+          }
         })
-        resultSets.push({ sql: line, result: one })
-        batches.push({ sql: line, ok: true, status: 'ok', rowCount: one.rowCount, affectedRows: shape.affected, durationMs: Date.now() - c0 })
-      } catch (e: any) {
-        // 中间命令失败：保留已完成命令的结果，剩余命令标未执行，不再整段抛错丢结果
-        const msg = e?.message || String(e)
-        batches.push({ sql: line, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
-        error = bi(`第 ${batches.length} 条命令执行失败：${msg}`, `Command #${batches.length} failed: ${msg}`)
-        for (const rest of lines.slice(batches.length)) {
-          if (splitCommand(rest).length) batches.push({ sql: rest, ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
+        if (gen !== this.cancelGen) stopped = true
+      } finally {
+        this.queryInFlight = null
+        if (entry && this.clients.get(entry.key)) this.clients.get(entry.key)!.busy = false
+      }
+    } else {
+      for (let idx = 0; idx < parsed.length; idx++) {
+        const { line, args } = parsed[idx]
+        const cmd = args[0].toUpperCase()
+        if (gen !== this.cancelGen) {
+          stopped = true
+          for (const rest of parsed.slice(idx)) batches.push({ sql: rest.line, ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
+          break
         }
-        break
+        const c0 = Date.now()
+        this.lastSql.push(line)
+        try {
+          if (cmd === 'SELECT') {
+            db = dbIndexOf(args[1])
+            await this.clientFor(db, 'query')
+            record(line, cmd, 'OK', c0)
+            continue
+          }
+          const client = await this.clientFor(db, 'query')
+          const entry = this.entryOf(client)
+          if (entry) this.clients.get(entry.key)!.busy = true
+          this.queryInFlight = { key: entry?.key || `query:${db}`, client, id: entry?.id ?? null }
+          try {
+            const reply: any = await client.sendCommand(args as any)
+            record(line, cmd, reply, c0)
+          } finally {
+            this.queryInFlight = null
+            if (entry && this.clients.get(entry.key)) this.clients.get(entry.key)!.busy = false
+          }
+        } catch (e: any) {
+          const msg = e?.message || String(e)
+          if (gen !== this.cancelGen) {
+            // cancel() 已 KILL/断开该连接：标 cancelled 并保留已完成结果
+            stopped = true
+            batches.push({ sql: line, ok: false, status: 'cancelled', rowCount: 0, durationMs: Date.now() - c0 })
+            for (const rest of parsed.slice(idx + 1)) batches.push({ sql: rest.line, ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
+            break
+          }
+          batches.push({ sql: line, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
+          error = bi(`第 ${batches.length} 条命令执行失败：${msg}`, `Command #${batches.length} failed: ${msg}`)
+          for (const rest of parsed.slice(idx + 1)) batches.push({ sql: rest.line, ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
+          break
+        }
       }
     }
-    if (lines.length === 1 && !error && resultSets.length === 1) {
+    if (lines.length === 1 && !error && !stopped && resultSets.length === 1) {
       return { ...resultSets[0].result, durationMs: Date.now() - t0, affectedRows: affected || resultSets[0].result.affectedRows }
     }
     const first = resultSets[0]?.result
@@ -334,64 +448,87 @@ export class RedisAdapter extends BaseAdapter {
       affectedRows: affected || undefined,
       durationMs: Date.now() - t0,
       truncated: resultSets.some(r => r.result.truncated),
-      info: error || bi(`已执行 ${done} 条命令`, `${done} command(s) executed`),
+      partial: stopped || undefined,
+      info: stopped
+        ? bi(`已停止：已完成 ${done} 条命令`, `Stopped: ${done} command(s) completed`)
+        : error || bi(`已执行 ${done} 条命令`, `${done} command(s) executed`),
       statements: lines.length,
       executed: batches.filter(b => b.status !== 'skipped').length,
       batches,
       resultSets,
-      ...(error ? { error } : {})
+      ...(error && !stopped ? { error } : {})
     }
   }
 
   async page(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
-    await this.use(opts.database)
-    const type = await this.typeOf(opts.table)
+    const db = dbIndexOf(opts.database)
+    const c = await this.clientFor(db, 'meta')
+    const type = await this.typeOf(c, opts.table)
     const pageSize = Math.max(1, opts.pageSize || 100)
     const page = Math.max(1, opts.page || 1)
     const start = (page - 1) * pageSize
-    const { rows, total, note } = await this.pageOfKey(opts.table, type, start, pageSize)
+    const { rows, total, note } = await this.pageOfKey(c, db, opts.table, type, start, pageSize)
     const result = makeResult(rows, t0, { maxRows: this.maxRowsLimit, info: `${type} · ${total}${note ? ' · ' + note : ''}` })
     return { ...result, total }
   }
 
-  async insert(): Promise<{ ok: boolean; message: string }> {
+  async insertFresh(): Promise<{ ok: boolean; message: string }> {
     return { ok: false, message: bi('Redis 键请在查询窗口用命令写入（SET / HSET / LPUSH…）', 'Use Redis commands in the query editor to write keys (SET / HSET / LPUSH…)') }
   }
 
-  async update(): Promise<{ ok: boolean; message: string }> {
+  async updateFresh(): Promise<{ ok: boolean; message: string }> {
     return { ok: false, message: bi('Redis 键请在查询窗口用命令修改', 'Use Redis commands in the query editor to modify keys') }
   }
 
-  async remove(): Promise<{ ok: boolean; message: string }> {
+  async removeFresh(): Promise<{ ok: boolean; message: string }> {
     return { ok: false, message: bi('Redis 键请在查询窗口用命令删除（DEL key）', 'Use the query editor to delete keys (DEL key)') }
   }
 
-  async cancel(): Promise<void> { /* 单连接命令无法安全中断 */ }
-
-  async dropObject(database: string, _kind: string, name: string): Promise<void> {
-    await this.use(database)
-    await this.c().del(name)
+  /**
+   * 可取消（原空实现）：代次自增让扫描循环/多行命令协作停止；
+   * 查询窗口有长命令在途（BLPOP/KEYS/大 HGETALL…）时，经 meta 连接
+   * CLIENT KILL ID 精准杀掉那条 query 连接（服务端真正中断），
+   * 本地连接随之淘汰，下次查询懒重建；meta/其它 db 连接不受影响。
+   * CLIENT KILL 无权限或旧版无 CLIENT ID 时断开 socket 兜底
+   * （服务端可能跑完当前命令，但阻塞等待被打断、连接释放）。
+   */
+  async cancel(): Promise<void> {
+    this.cancelGen++
+    const inflight = this.queryInFlight
+    if (!inflight) return
+    this.queryInFlight = null
+    this.clients.delete(inflight.key)
+    let killed = false
+    if (inflight.id != null) {
+      try {
+        const meta = await this.clientFor(0, 'meta')
+        await meta.sendCommand(['CLIENT', 'KILL', 'ID', String(inflight.id)])
+        killed = true
+      } catch (e) { log.warn('redis', e); /* 无权限时走断开兜底 */ }
+    }
+    try { await inflight.client.disconnect() } catch (e) { if (!killed) log.warn('redis', e) }
   }
 
-  async renameObject(database: string, _kind: string, oldName: string, newName: string): Promise<void> {
-    await this.use(database)
-    await this.c().rename(oldName, newName)
+  async dropObjectFresh(database: string, _kind: string, name: string): Promise<void> {
+    await (await this.clientFor(dbIndexOf(database), 'meta')).del(name)
   }
 
-  async truncateObject(database: string, _kind: string, name: string): Promise<void> {
-    await this.use(database)
-    await this.c().del(name)
+  async renameObjectFresh(database: string, _kind: string, oldName: string, newName: string): Promise<void> {
+    await (await this.clientFor(dbIndexOf(database), 'meta')).rename(oldName, newName)
   }
 
-  async createObject(database: string, _kind: string, name: string): Promise<void> {
-    await this.use(database)
-    await this.c().set(name, '')
+  async truncateObjectFresh(database: string, _kind: string, name: string): Promise<void> {
+    await (await this.clientFor(dbIndexOf(database), 'meta')).del(name)
+  }
+
+  async createObjectFresh(database: string, _kind: string, name: string): Promise<void> {
+    await (await this.clientFor(dbIndexOf(database), 'meta')).set(name, '')
   }
 
   async users(): Promise<DbUser[]> {
     try {
-      const r: any = await this.c().sendCommand(['ACL', 'USERS'])
+      const r: any = await (await this.clientFor(0, 'meta')).sendCommand(['ACL', 'USERS'])
       return (Array.isArray(r) ? r : []).map((name: string) => ({ name, host: '', superuser: false, note: 'ACL' } as DbUser))
     } catch (e) { log.warn('redis', e); return [] }
   }
@@ -399,7 +536,7 @@ export class RedisAdapter extends BaseAdapter {
   async serverStatus(): Promise<ServerStatusItem[]> {
     const out: ServerStatusItem[] = []
     try {
-      const info = String(await this.c().sendCommand(['INFO']))
+      const info = String(await (await this.clientFor(0, 'meta')).sendCommand(['INFO']))
       for (const line of info.split(/\r?\n/)) {
         if (!line || line.startsWith('#')) continue
         const i = line.indexOf(':')

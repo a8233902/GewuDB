@@ -3,6 +3,7 @@ import { Icon } from './Icon'
 import { useStore, tableKey } from '../store/useStore'
 import { useI18n, tPlain } from '../i18n'
 import { DataGrid } from './DataGrid'
+import { BusyOverlay } from './BusyOverlay'
 import { DocTreeView } from './DocTreeView'
 import { TablePropertiesPanel } from './TablePropertiesPanel'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
@@ -174,11 +175,14 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const [gridEditingDirty, setGridEditingDirty] = useState(false)
   /** 丢弃确认被取消时强制重渲染：排序下拉等受控控件的 DOM 值要回落到 state */
   const [, setGuardTick] = useState(0)
-  const { settings, tableMeta, toast } = useStore()
+  // selector 化（性能组 11）：此前裸 useStore() 订阅整个 store，任意标签的
+  // 状态栏/toast/树刷新都会重渲染每个挂载的表标签。只订阅真正用到的三份：
+  // pageSize、当前表的 tableMeta（按 key 取，别表元数据写入不触发）、toast 动作。
+  const pageSize = useStore(s => s.settings.pageSize)
+  const tm = useStore(s => s.tableMeta[tableKey(connId, database, table)])
+  const toast = useStore(s => s.toast)
   const { t, m } = useI18n()
   const conn = useStore(s => s.connections.find(c => c.id === connId))
-  const tm = tableMeta[tableKey(connId, database, table)]
-  const pageSize = settings.pageSize
   const prefKey = `${connId}::${database}::${table}`
   const rootRef = useRef<HTMLDivElement>(null)
   const filterRef = useRef<HTMLDivElement>(null)
@@ -221,6 +225,17 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       })
     } catch (e: any) { if (seq === loadSeq.current) setError(m(e?.message || String(e))) }
     finally { if (seq === loadSeq.current) setLoading(false) }
+  }
+
+  /**
+   * 中央浮层「停止执行」：作废本次取数（迟到结果丢弃、不覆盖当前页），
+   * 并尽力取消连接在途语句；界面立即恢复可操作，不等慢查询返回。
+   */
+  const cancelLoad = async () => {
+    if (!loading) return
+    loadSeq.current++
+    setLoading(false)
+    try { await window.api.query.cancel(connId, undefined, tabId) } catch { /* 已作废本次取数，迟到结果丢弃 */ }
   }
 
   /** 每次打开表都从空白开始：只有一个默认筛选组，没有已应用筛选、排序或 Mongo 条件 */
@@ -1088,7 +1103,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       <span className="cv-col">{active ? active.col : t('（未选择单元格）')}</span>
       <span className="cv-fmt" role="button" title={t('单元格显示格式')} onClick={e => openMenuAt(e, setFmtMenu)}>{
         cellFmt === 'text' ? t('文本') : cellFmt === 'hex' ? t('十六进制') : cellFmt === 'image' ? t('图像') : t('网页')
-      }<span className="cv-fmt-dd">▾</span></span>
+      }<span className="cv-fmt-dd"><Icon name="chevronDown" size={13} strokeWidth={2.4} /></span></span>
       <div style={{ flex: 1 }} />
       <button className="btn ghost" style={{ fontSize: 11, padding: '2px 7px' }} onClick={() => void copyToClipboard(cellText, t('已复制到剪贴板'))}>{t('复制')}</button>
       <button className="btn ghost icon" title={t('关闭')} onClick={() => setCellPanel(false)}><Icon name="close" size={12} /></button>
@@ -1103,13 +1118,13 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       <div className="tdata-bar">
         <button className={`tb-btn ${filterOpen || applied.length ? 'on' : ''} ${filterOpen ? 'open' : ''}`} onClick={() => setFilterOpen(v => !v)} title={t('筛选')}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" /></svg>
-          {t('筛选')}<span className="tb-dd">▾</span>
+          {t('筛选')}<span className="tb-dd"><Icon name="chevronDown" size={14} strokeWidth={2.4} /></span>
         </button>
         <button ref={sortBtnRef} className={`tb-btn ${sorts.length ? 'on' : ''} ${sortOpen ? 'open' : ''}`}
           onClick={toggleSortPop}
           title={sorts.length ? t('排序：{f}', { f: sorts.map(s => `${s.field} ${s.order === 'asc' ? '↑' : '↓'}`).join(', ') }) : t('排序')}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M7 4v16M4 7l3-3 3 3M17 20V4M14 17l3 3 3-3" /></svg>
-          {t('排序')}<span className="tb-dd">▾</span>
+          {t('排序')}<span className="tb-dd"><Icon name="chevronDown" size={14} strokeWidth={2.4} /></span>
         </button>
         <div className="tb-sep" />
         <ExportFormatButton className="tb-btn" formats={['xlsx', 'csv', 'json', 'xml', 'tsv', 'sql', 'markdown']}
@@ -1311,7 +1326,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
 
       {error && <div className="msg err" style={{ margin: '8px 10px' }}><b>{t('加载失败：')}</b>{error}</div>}
 
-      <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+      <div className="tdata-grid-wrap" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         {data && view === 'grid' && <DataGrid columns={data.columns} rows={data.rows} ctx={{ connId, database, table }}
           stageEdits virtual
           total={data.total} totalEstimated={data.totalEstimated} page={page} pageSize={pageSize} sorts={sorts}
@@ -1375,6 +1390,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
             {viewToggle}
           </div>
         </div>}
+        {/* 慢加载中央浮层（DBX 式）：取数过 300ms 显示 spinner+耗时+停止执行 */}
+        <BusyOverlay active={loading} onCancel={cancelLoad} />
       </div>
 
       {/* 单元格查看器已作为 bottomSlot 渲染在网格与底栏之间 */}

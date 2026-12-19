@@ -9,6 +9,7 @@ import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { InputDialog } from './InputDialog'
 import { TextViewDialog } from './TextViewDialog'
 import { copyToClipboard } from '../utils/clipboard'
+import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/perf'
 
 /**
  * 对象」窗格：在树里点「表 / 视图 / 函数 / …」分类后，
@@ -38,7 +39,18 @@ export function ObjectListPanel({ connId, database, category }: {
   const { t, lang } = useI18n()
   const { toast, objectSel, setObjectSel, treeRefreshToken } = useStore(useShallow(s => ({ toast: s.toast, objectSel: s.objectSel, setObjectSel: s.setObjectSel, treeRefreshToken: s.treeRefreshToken })))
   const [objs, setObjs] = useState<DbObject[] | null>(null)
+  // 搜索防抖 + 渲染上限（性能组 1，与对象树同一套）：万级对象时
+  // 此前每键全量过滤+排序+渲染全部行；输入即时回显，过滤停手 150ms 后跑，
+  // 行数先封顶、点「显示更多」逐段放开，选中行在上限外时窗口撑到包含它。
+  const [qInput, setQInput] = useState('')
   const [q, setQ] = useState('')
+  useEffect(() => {
+    if (!qInput) { setQ(''); return }
+    const id = window.setTimeout(() => setQ(qInput), TREE_SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(id)
+  }, [qInput])
+  const [extra, setExtra] = useState(0)
+  useEffect(() => { setExtra(0) }, [q, connId, database, category])
   const [busy, setBusy] = useState(false)
   const [ctx, setCtx] = useState<{ x: number; y: number; obj: DbObject } | null>(null)
   const [renameTarget, setRenameTarget] = useState<DbObject | null>(null)
@@ -104,6 +116,8 @@ export function ObjectListPanel({ connId, database, category }: {
   const inScope = !!objectSel && objectSel.connId === connId && objectSel.db === database && objectSel.category === category
   const picked = inScope ? list.find(o => o.name === objectSel!.name) || null : null
   const sel = picked?.name || null
+  const shownCount = treeShownCount(list.length, !!q.trim(), extra, sel ? list.findIndex(o => o.name === sel) : -1)
+  const shownList = shownCount >= list.length ? list : list.slice(0, shownCount)
 
   /** 表大小：MySQL/MariaDB 由 information_schema 汇总 data_length + index_length（见 listObjects） */
   const fmtSize = (o: DbObject) => {
@@ -254,7 +268,7 @@ export function ObjectListPanel({ connId, database, category }: {
       {busy && <span className="spinner" />}
       <div className="objlist-search">
         <Icon name="search" size={12} color="var(--fg-3)" />
-        <input value={q} onChange={e => setQ(e.target.value)} placeholder={isKey ? t('搜索键') : t('搜索{name}、注释', { name: nounOf(1) })} />
+        <input value={qInput} onChange={e => setQInput(e.target.value)} placeholder={isKey ? t('搜索键') : t('搜索{name}、注释', { name: nounOf(1) })} />
       </div>
       <button className="btn ghost icon" title={t('刷新')} onClick={() => void load()}><Icon name="refresh" size={13} /></button>
     </div>
@@ -270,7 +284,7 @@ export function ObjectListPanel({ connId, database, category }: {
         ? <div className="objlist-empty objlist-loading"><span className="spinner" /><span>{t('加载中…')}</span></div>
         : <div className="objlist-empty" />)}
       {objs !== null && list.length === 0 && <div className="objlist-empty">{q ? t('没有匹配的对象') : t('（没有{name}）', { name: nounOf(0) })}</div>}
-      {list.map(o => <div key={`${o.kind}::${o.name}`}
+      {shownList.map(o => <div key={`${o.kind}::${o.name}`}
         className={`objlist-row ${sel === o.name ? 'selected' : ''}`}
         onClick={() => setObjectSel({ connId, db: database, category, name: o.name })}
         onContextMenu={e => { e.preventDefault(); setObjectSel({ connId, db: database, category, name: o.name }); setCtx({ x: e.clientX, y: e.clientY, obj: o }) }}
@@ -282,6 +296,10 @@ export function ObjectListPanel({ connId, database, category }: {
         <span className="ol-comment">{o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}</span>
         <span className="ol-mtime">{fmtMtime(o)}</span>
       </div>)}
+      {shownCount < list.length && <div className="objlist-row" style={{ color: 'var(--accent)', fontSize: 11, cursor: 'pointer' }}
+        onClick={() => setExtra(v => v + TREE_CAT_STEP)}>
+        {t('显示更多（还有 {n} 项）', { n: (list.length - shownCount).toLocaleString() })}
+      </div>}
     </div>
 
     {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={rowMenu(ctx.obj)} onClose={() => setCtx(null)} />}

@@ -11,16 +11,28 @@ import type {
 const SYSTEM_DBS = new Set(['admin', 'local', 'config'])
 
 export class MongoAdapter extends BaseAdapter {
-  /** 集合没有列，建议值用驱动自带的 distinct 命令取某字段的去重值 */
-  async distinctValues(database: string, table: string, column: string, limit = 300): Promise<string[]> {
-    const vals = await this.db(database).collection(table).distinct(column as any)
-    const n = Math.max(1, Math.min(2000, limit))
-    return vals
+  /**
+   * 建议值：聚合 $group + $sort + $limit 在服务端截断（原 distinct 命令把
+   * 全部不同值拉回客户端再 slice，大表传输量无上限）；maxTimeMS 服务端超时。
+   */
+  async distinctValuesFresh(database: string, table: string, column: string, limit = 300): Promise<string[]> {
+    const n = Math.max(1, Math.min(1000, limit))
+    const rows = await this.db(database).collection(table).aggregate([
+      { $match: { [column]: { $ne: null } } },
+      { $group: { _id: `$${column}` } },
+      { $sort: { _id: 1 } },
+      { $limit: n }
+    ], { maxTimeMS: 3000 }).toArray()
+    return rows
+      .map(r => r._id)
       .filter(v => v != null)
       .map(v => (typeof v === 'object' ? JSON.stringify(v) : String(v)))
-      .sort()
-      .slice(0, n)
+      .filter(v => v !== '')
   }
+
+  /** _id 键集续页状态：顺序翻页时记住上一页末尾 _id，深页不再 skip 全程扫描 */
+  private keysetCache = new Map<string, { page: number; pageSize: number; lastId: any }>()
+  protected override onMetaInvalidated(): void { this.keysetCache.clear() }
 
   private client: MongoClient | null = null
 
@@ -77,28 +89,26 @@ export class MongoAdapter extends BaseAdapter {
     return r.databases.map(d => d.name).filter(n => !SYSTEM_DBS.has(n)).sort()
   }
 
-  async listObjects(database: string): Promise<DbObject[]> {
-    const db = this.db(database)
-    const cols = await db.listCollections().toArray()
+  async listObjectsFresh(database: string): Promise<DbObject[]> {
+    // 一次 listCollections 即含 options.viewOn（原同查询发两次，第二次只为判视图）
+    const cols = await this.db(database).listCollections({}, { nameOnly: false }).toArray()
     const out: DbObject[] = cols.map(c => ({
-      kind: 'collection', name: c.name, container: database,
+      kind: c.options && 'viewOn' in c.options ? 'view' as const : 'collection' as const,
+      name: c.name, container: database,
       meta: { type: c.type }
     }))
-    try {
-      const views = await db.listCollections({}, { nameOnly: false }).toArray()
-      for (const v of views) {
-        if (v.options && 'viewOn' in v.options) {
-          const found = out.find(o => o.name === v.name)
-          if (found) found.kind = 'view'
-        }
-      }
-    } catch (e) { log.warn('mongodb', e); /* 权限不足时跳过 */ }
     return out.sort((a, b) => a.name.localeCompare(b.name))
   }
 
-  async tableMeta(database: string, collection: string): Promise<TableMeta> {
+  async tableMetaFresh(database: string, collection: string): Promise<TableMeta> {
     const col = this.db(database).collection(collection)
-    const sample = await col.find({}).limit(50).toArray()
+    // 采样/行数估算/索引三路并行；行数用 estimatedDocumentCount（元数据，
+    // 原 countDocuments({}) 大集合全扫）
+    const [sample, count, idx] = await Promise.all([
+      col.find({}).limit(50).maxTimeMS(10000).toArray(),
+      col.estimatedDocumentCount().catch(() => undefined),
+      col.indexes().catch(e => { log.warn('mongodb', e); return [] as any[] })
+    ])
     const typeMap = new Map<string, Set<string>>()
     for (const doc of sample) {
       for (const [k, v] of Object.entries(doc)) {
@@ -117,20 +127,18 @@ export class MongoAdapter extends BaseAdapter {
       comment: '',
       ordinal: i + 1
     }))
-    const count = await col.countDocuments({}).catch(() => undefined)
-    let indexes: TableMeta['indexes'] = []
-    try {
-      const idx = await col.indexes()
-      indexes = idx.map(i => ({ name: i.name || '', columns: Object.keys(i.key || {}), unique: !!i.unique, primary: i.name === '_id_' }))
-    } catch (e) { log.warn('mongodb', e); /* 权限不足时忽略 */ }
+    const indexes = (idx as any[]).map(i => ({ name: i.name || '', columns: Object.keys(i.key || {}), unique: !!i.unique, primary: i.name === '_id_' }))
     return { name: collection, kind: 'collection', columns, primaryKeys: ['_id'], rowCount: count, indexes, foreignKeys: [] }
   }
 
   /** 表属性：collStats 给行数/大小；无 DDL/外键/触发器概念，面板显示暂不支持 */
-  override async tableProperties(database: string, table: string): Promise<TableProperties> {
-    const base = await super.tableProperties(database, table)
+  override async tablePropertiesFresh(database: string, table: string): Promise<TableProperties> {
+    const [base, s] = await Promise.all([
+      super.tablePropertiesFresh(database, table),
+      this.db(database).command({ collStats: table }).catch(e => { log.warn('mongodb', e); return null })
+    ])
     try {
-      const s: any = await this.db(database).command({ collStats: table })
+      if (!s) throw new Error('collStats unavailable')
       if (typeof s.count === 'number') base.rowCount = s.count
       if (typeof s.size === 'number') base.dataSize = s.size
       if (typeof s.totalIndexSize === 'number') base.indexSize = s.totalIndexSize
@@ -141,7 +149,7 @@ export class MongoAdapter extends BaseAdapter {
     return base
   }
 
-  async query(sql: string, database?: string): Promise<QueryResult> {
+  async queryFresh(sql: string, database?: string): Promise<QueryResult> {
     const t0 = Date.now()
     const db = this.db(database)
     let text = sql.trim()
@@ -277,28 +285,46 @@ export class MongoAdapter extends BaseAdapter {
       })
       if (built) filter = built
     }
-    // 裸表浏览用 estimatedDocumentCount()（读集合元数据，毫秒级）；筛选时才 countDocuments
     const plain = isPlainBrowse(opts)
-    const total = plain ? await col.estimatedDocumentCount() : await col.countDocuments(filter)
-    let cursor = col.find(filter).skip(Math.max(0, (opts.page - 1) * opts.pageSize)).limit(opts.pageSize)
     const keys = sortKeys(opts)
+    const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
+    // _id 单键排序顺序翻页走键集续页：filter 追加 _id > 上页末尾，skip=0，
+    // 深页成本恒为单页（_id 索引定位）；跳页/其它排序保守走 skip（语义不变）。
+    const keysetKey = `${opts.database}\0${opts.table}\0${JSON.stringify(filter)}\0${keys.map(k => k.field + k.order).join(',')}`
+    const cached = this.keysetCache.get(keysetKey)
+    const useKeyset = keys.length === 1 && keys[0].field === '_id' && offset > 0
+      && cached && cached.page === opts.page - 1 && cached.pageSize === opts.pageSize
+    const findFilter: Filter<Document> = useKeyset
+      ? { $and: [filter, { _id: keys[0].order === 'desc' ? { $lt: cached!.lastId } : { $gt: cached!.lastId } }] } as Filter<Document>
+      : filter
+    let cursor = col.find(findFilter).skip(useKeyset ? 0 : offset).limit(opts.pageSize).maxTimeMS(30000)
     if (keys.length) {
-      // 多字段排序：对象键的顺序即优先级（驱动按插入顺序生成 sort 文档）
-      cursor = cursor.sort(Object.fromEntries(keys.map(k => [k.field, k.order === 'desc' ? -1 : 1])))
+      cursor = cursor.sort(Object.fromEntries(keys.map(k => [k.field, k.order === 'desc' ? -1 : 1]))).allowDiskUse(true)
     }
-    const docs = await cursor.toArray()
+    // 计数与取页并行；筛选计数 15s 缓存（翻页不再每页 countDocuments 全扫），
+    // 裸表用 estimatedDocumentCount（元数据毫秒级）
+    const [total, docs] = await Promise.all([
+      plain
+        ? col.estimatedDocumentCount()
+        : this.cachedCount(opts.database, opts.table, JSON.stringify(filter),
+            () => col.countDocuments(filter, { maxTimeMS: 30000 })),
+      cursor.toArray()
+    ])
+    if (keys.length === 1 && keys[0].field === '_id' && docs.length) {
+      this.keysetCache.set(keysetKey, { page: opts.page, pageSize: opts.pageSize, lastId: docs[docs.length - 1]._id })
+    }
     const res = makeResult(docs, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
     return { ...res, total, totalEstimated: plain }
   }
 
-  async insert(database: string, table: string, row: Record<string, any>) {
+  async insertFresh(database: string, table: string, row: Record<string, any>) {
     try {
       const r = await this.db(database).collection(table).insertOne(this.toDoc(row))
       return { ok: true, message: bi(`已插入文档 ${r.insertedId}`, `Inserted document ${r.insertedId}`) }
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async update(database: string, table: string, key: RowKey, row: Record<string, any>) {
+  async updateFresh(database: string, table: string, key: RowKey, row: Record<string, any>) {
     const f = this.normalizeFilter(key)
     if (!Object.keys(f).length) return { ok: false, message: bi('缺少定位条件', 'Missing row key') }
     const doc = this.toDoc(row)
@@ -317,7 +343,7 @@ export class MongoAdapter extends BaseAdapter {
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async remove(database: string, table: string, key: RowKey) {
+  async removeFresh(database: string, table: string, key: RowKey) {
     const f = this.normalizeFilter(key)
     if (!Object.keys(f).length) return { ok: false, message: bi('缺少定位条件', 'Missing row key') }
     try {
@@ -360,7 +386,7 @@ export class MongoAdapter extends BaseAdapter {
   }
 
   /** 批量写入：insertMany（真实批量，非逐条） */
-  async insertMany(database: string, table: string, rows: Record<string, any>[]) {
+  async insertManyFresh(database: string, table: string, rows: Record<string, any>[]) {
     if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
     try {
       const docs = rows.map(r => this.toDoc(r))
@@ -370,12 +396,12 @@ export class MongoAdapter extends BaseAdapter {
   }
 
   // ——— 集合设计（MongoDB 无固定结构，提供有限支持） ———
-  async createTableWithColumns(database: string, table: string, _columns: ColumnDef[]): Promise<string[]> {
+  async createTableWithColumnsFresh(database: string, table: string, _columns: ColumnDef[]): Promise<string[]> {
     await this.db(database).createCollection(table)
     return [`db.createCollection("${table}")`]
   }
 
-  async alterTable(_database: string, _table: string, _plan: TableDesignPlan): Promise<string[]> {
+  async alterTableFresh(_database: string, _table: string, _plan: TableDesignPlan): Promise<string[]> {
     throw new Error(bi('MongoDB 为无模式集合，不支持表结构设计器；请在 JSON 视图中直接编辑文档', 'MongoDB collections are schema-less; use the JSON view to edit documents'))
   }
 
@@ -388,34 +414,34 @@ export class MongoAdapter extends BaseAdapter {
   }
 
   // ——— 对象管理（DDL） ———
-  async createDatabase(name: string): Promise<void> {
+  async createDatabaseFresh(name: string): Promise<void> {
     // MongoDB 需写入一个集合才会真正建库，创建一个标记集合
     await this.db(name).createCollection('_gewudb_init')
   }
-  async dropDatabase(name: string): Promise<void> {
+  async dropDatabaseFresh(name: string): Promise<void> {
     await this.db(name).dropDatabase()
   }
-  async createObject(database: string, _kind: string, name: string): Promise<void> {
+  async createObjectFresh(database: string, _kind: string, name: string): Promise<void> {
     await this.db(database).createCollection(name)
   }
-  async dropObject(database: string, kind: string, name: string): Promise<void> {
+  async dropObjectFresh(database: string, kind: string, name: string): Promise<void> {
     if (kind === 'view') {
       await this.db(database).command({ drop: name })
     } else {
       await this.db(database).collection(name).drop()
     }
   }
-  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> {
+  async renameObjectFresh(database: string, kind: string, oldName: string, newName: string): Promise<void> {
     if (kind === 'view') throw new Error(bi('不支持重命名视图，请删除后重建', 'Cannot rename a view; drop and recreate it'))
     await this.db(database).collection(oldName).rename(newName)
   }
-  async truncateObject(database: string, kind: string, name: string): Promise<void> {
+  async truncateObjectFresh(database: string, kind: string, name: string): Promise<void> {
     if (kind !== 'collection') throw new Error(bi('仅支持清空集合', 'Only collections can be truncated'))
     await this.db(database).collection(name).deleteMany({})
   }
 
   /** 复制集合：读取全部文档写入新集合；targetDb 支持跨库粘贴 */
-  async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
+  async copyTableFresh(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
     const src = this.db(database)
     const tgt = this.db(targetDb || database)
     await tgt.createCollection(newName)
@@ -428,13 +454,13 @@ export class MongoAdapter extends BaseAdapter {
 
   /** 把 JSON 中的 {"_id":"xxxx"} 转成 ObjectId，便于按 _id 精确定位 */
   // ——— 索引 / 服务器信息 ———
-  async createIndex(database: string, table: string, index: IndexMeta): Promise<string> {
+  async createIndexFresh(database: string, table: string, index: IndexMeta): Promise<string> {
     const spec: Record<string, 1 | -1> = {}
     for (const c of index.columns) spec[c] = 1
     await this.db(database).collection(table).createIndex(spec, { name: index.name, unique: index.unique })
     return `db.${table}.createIndex(${JSON.stringify(spec)}, { name: "${index.name}", unique: ${!!index.unique} })`
   }
-  async dropIndex(database: string, table: string, name: string): Promise<string> {
+  async dropIndexFresh(database: string, table: string, name: string): Promise<string> {
     await this.db(database).collection(table).dropIndex(name)
     return `db.${table}.dropIndex("${name}")`
   }

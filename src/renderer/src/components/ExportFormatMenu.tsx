@@ -55,14 +55,15 @@ export function ExportFormatButton({ className, disabled, title, formats, onPick
     onClick: () => { rememberExportFormat(fmt); onPick(fmt) }
   }))
   return <>
-    <button ref={btnRef} className={className} disabled={disabled}
-      title={title || t('导出（先选择格式）')}
+    <button ref={btnRef} className={`${className || ''}${menu ? ' open' : ''}`} disabled={disabled}
+      title={title || t('导出（先选择格式）')} aria-haspopup="menu" aria-expanded={!!menu}
       onClick={() => {
         if (menu) { setMenu(null); return }
         const r = btnRef.current?.getBoundingClientRect()
         if (r) setMenu({ x: r.left, y: r.bottom + 4 })
       }}>
-      <Icon name="download" size={13} /> {t('导出')} <span className="tb-dd">▾</span>
+      <Icon name="download" size={13} /> {t('导出')}
+      <span className="tb-dd"><Icon name="chevronDown" size={14} strokeWidth={2.4} /></span>
     </button>
     {menu && <ContextMenu x={menu.x} y={menu.y} items={items} anchorRef={btnRef} onClose={() => setMenu(null)} />}
   </>

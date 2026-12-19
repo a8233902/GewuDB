@@ -3,7 +3,8 @@ import { Icon } from './Icon'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { useStore, tableKey } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
-import { useI18n } from '../i18n'
+import { useI18n, tPlain } from '../i18n'
+import { columnWindow } from '@shared/perf'
 import { confirmOk } from './ConfirmDialog'
 import { getFocusArea, setFocusArea } from '../utils/uiFocus'
 import { copyToClipboard } from '../utils/clipboard'
@@ -107,6 +108,13 @@ const OVERSCAN = 8
 /** 列宽拖拽的可调范围*/
 const COL_MIN_W = 48
 const COL_MAX_W = 1200
+/** 列虚拟化阈值（性能组 4）：可见列超过这个数才按横向滚动窗口渲染，
+ *  窄表保持全渲染（表头拖拽/查找定位等 DOM 依赖行为零变化） */
+const COL_VIRTUAL_THRESHOLD = 40
+/** 列窗口左右预渲染像素：拖选/快速横滚时不露白，代价是多渲染几列 */
+const COL_OVERSCAN_PX = 600
+/** 行号列宽，与 styles.css --grid-rownum-w 一致（列偏移计算用） */
+const ROWNUM_W = 44
 
 function display(v: any, t: (k: string, p?: Record<string, string | number>) => string): { text: string; isNull: boolean } {
   if (v === null || v === undefined) return { text: 'NULL', isNull: true }
@@ -172,8 +180,113 @@ function CellEditor({ initial, onInput, onCommit, onCancel }: {
   )
 }
 
+
+/** 行事件处理集合：父组件用 ref 转发保持引用恒定，行 memo 不被闭包新引用击穿 */
+type RowHandlers = {
+  clickRowNum: (i: number, e: React.MouseEvent) => void
+  cellMouseDown: (row: number, col: string, e: React.MouseEvent) => void
+  cellMouseEnter: (row: number, col: string) => void
+  cellContextMenu: (row: number, col: string, e: React.MouseEvent) => void
+  cellDoubleClick: (row: number, col: string) => void
+  draftInput: (v: string) => void
+  commit: () => void
+  cancel: () => void
+}
+
+type GridRowProps = {
+  row: Record<string, any>
+  index: number
+  /** 本次实际渲染的列（列虚拟化窗口内的子集；窄表即全部可见列） */
+  cols: string[]
+  /** cols[0] 在可见列中的下标（算选区边沿用） */
+  colStart: number
+  widths: Record<string, number>
+  numCols: Set<string>
+  showRowNumbers: boolean
+  baseOffset: number
+  rowHl: boolean
+  multisel: boolean
+  inBand: boolean
+  isNew: boolean
+  isDel: boolean
+  /** Ctrl 离散选区模式；sparseCols 只含本行被选中的列（无则 null） */
+  sparse: boolean
+  sparseCols: Set<string> | null
+  /** 矩形选区（仅当本行在选区行范围内才传入，否则 null，免得无关行跟着重绘） */
+  cellRange: { r1: number; r2: number; c1: number; c2: number } | null
+  activeCol: string | null
+  editingCol: string | null
+  editingInitial: string
+  dirtyCols: Set<string> | null
+  selectedColSet: Set<string>
+  hitCols: Set<string> | null
+  currentHitCol: string | null
+  /** 语言变化时强制重绘（NULL/二进制等文案走 tPlain 读当前语言） */
+  lang: string
+  /** 列虚拟化左右占位宽（px），撑住总宽使横向滚动条不变 */
+  leftPad: number
+  rightPad: number
+  handlers: RowHandlers
+}
+
+/**
+ * 网格行 memo（性能组 4）：此前 renderRow 是父组件内联函数，父组件任何
+ * 状态变化（滚动窗口、选区、编辑、查找、暂存）都重绘全部可见行 × 全部列。
+ * 现在 props 只传本行真正相关的切片：点选一格只重绘新旧活动行，
+ * 滚动只重绘新进入窗口的行，编辑敲键只重绘编辑框本身（CellEditor 自持文本）。
+ */
+const GridRow = React.memo(function GridRow(props: GridRowProps) {
+  const { row: r, index: absoluteIndex, cols, colStart, widths, numCols, showRowNumbers,
+    baseOffset, rowHl, multisel, inBand, isNew, isDel, sparse, sparseCols, cellRange,
+    activeCol, editingCol, editingInitial, dirtyCols, selectedColSet, hitCols,
+    currentHitCol, leftPad, rightPad, handlers } = props
+  const padCell = (w: number) => w > 0
+    ? <td aria-hidden style={{ width: w, minWidth: w, maxWidth: w, padding: 0, border: 'none' }} />
+    : null
+  return (
+    <tr data-row={absoluteIndex} className={[rowHl ? 'selected' : '', multisel ? 'multisel' : '', inBand ? 'cell-band' : '', isNew ? 'row-new' : '', isDel ? 'row-del' : ''].filter(Boolean).join(' ')}>
+      {showRowNumbers && <td className="rownum" title={tPlain('点击选中整行，Ctrl 加选、Shift 连选')}
+        onClick={e => { e.stopPropagation(); handlers.clickRowNum(absoluteIndex, e) }}>
+        {rowHl && <span className="row-marker">▶</span>}
+        {isNew ? '*' : baseOffset + absoluteIndex + 1}
+      </td>}
+      {padCell(leftPad)}
+      {cols.map((c, k) => {
+        // 新增行：空值直接留白，其余与普通行一致
+        const d = isNew && (r[c] === null || r[c] === undefined) ? { text: '', isNull: true } : display(r[c], tPlain)
+        const isEditing = editingCol === c
+        const ci = colStart + k
+        const inSel = sparse
+          ? !!sparseCols?.has(c)
+          : !!cellRange && ci >= cellRange.c1 && ci <= cellRange.c2
+        // 块外沿只在选区边界上描边，块内部保持格线
+        const edges = inSel && cellRange && !sparse
+          ? [absoluteIndex === cellRange.r1 ? 'sel-t' : '', absoluteIndex === cellRange.r2 ? 'sel-b' : '',
+            ci === cellRange.c1 ? 'sel-l' : '', ci === cellRange.c2 ? 'sel-r' : ''].filter(Boolean).join(' ')
+          : ''
+        return <td key={c} className={[isEditing ? 'editing' : '', d.isNull ? 'null' : '', numCols.has(c) ? 'num' : '', inSel ? 'cell-selected' : '', sparse && inSel ? 'sel-sparse' : '', edges, activeCol === c ? 'cell-active' : '', dirtyCols?.has(c) ? 'dirty' : '', selectedColSet.has(c) ? 'col-selected' : '', hitCols?.has(c) ? 'hl' : '', currentHitCol === c ? 'hl-active' : ''].filter(Boolean).join(' ')}
+          title={d.text}
+          style={widths[c] ? { maxWidth: widths[c] } : undefined}
+          onMouseDown={e => handlers.cellMouseDown(absoluteIndex, c, e)}
+          onMouseEnter={() => handlers.cellMouseEnter(absoluteIndex, c)}
+          onContextMenu={e => handlers.cellContextMenu(absoluteIndex, c, e)}
+          onDoubleClick={() => handlers.cellDoubleClick(absoluteIndex, c)}>
+          {isEditing
+            ? <CellEditor initial={editingInitial} onInput={handlers.draftInput} onCommit={handlers.commit} onCancel={handlers.cancel} />
+            : d.text}
+        </td>
+      })}
+      {padCell(rightPad)}
+    </tr>
+  )
+})
+
 export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, totalEstimated, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, columnCommentMap, onCellPatched, durationMs, stageEdits, onRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onViewCell, onExport }: Props) {
-  const { settings, toast } = useStore(useShallow(s => ({ settings: s.settings, toast: s.toast })))
+  // 只订阅用到的两个设置字段（性能组 10）：此前订阅整个 settings，
+  // 改主题/语言/字号等任意设置都会重渲染每个挂载网格的全部单元格
+  const { showRowNumbers, gridZebra, toast } = useStore(useShallow(s => ({
+    showRowNumbers: s.settings.showRowNumbers, gridZebra: s.settings.gridZebra, toast: s.toast
+  })))
   /** 本地显示行：暂存编辑先改这里，点「应用」才真正写库 */
   const [localRows, setLocalRows] = useState(sourceRows)
   useEffect(() => { setLocalRows(sourceRows) }, [sourceRows])
@@ -203,7 +316,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     setCellAnchor(null); setActiveCell(null); onActiveCell?.(null); setSparseCells(new Set())
     setSelMode('cell')
   }, [sourceRows])
-  const { t, m } = useI18n()
+  const { t, m, lang } = useI18n()
   /** initial 记录进入编辑前的原文，用于判断是否真的改过（NULL 单元格双击后直接回车不会被写成空串） */
   const [editing, setEditing] = useState<{ row: number; col: string; initial: string } | null>(null)
   /** 编辑框里的文本放 ref：敲键不再重绘整张网格，网格只在「没改过 ↔ 改过」翻转时重绘一次 */
@@ -287,7 +400,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     () => (columns.length ? columns : (tm?.columns?.map(c => c.name) || [])),
     [columns, tm]
   )
-  const visibleColumns = hiddenCols.length ? baseColumns.filter(c => !hiddenCols.includes(c)) : baseColumns
+  // 记忆化：此前有隐藏列时每帧 filter 出新数组，连带 colIndex/列宽/行 memo 全部失效
+  const visibleColumns = useMemo(
+    () => (hiddenCols.length ? baseColumns.filter(c => !hiddenCols.includes(c)) : baseColumns),
+    [baseColumns, hiddenCols]
+  )
   /** 列名 → 可见列下标：矩形选区与复制都按可见列顺序算，隐藏列不参与 */
   const colIndex = useMemo(() => new Map(visibleColumns.map((c, i) => [c, i])), [visibleColumns])
   /**
@@ -339,7 +456,17 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const baseColKey = baseColumns.join('\u0000')
   useEffect(() => { setUserWidths({}) }, [baseColKey])
   useEffect(() => () => document.body.classList.remove('col-resizing'), [])
-  const finalWidths = useMemo(() => ({ ...colWidths, ...userWidths }), [colWidths, userWidths])
+  const finalWidthsRaw = useMemo(() => ({ ...colWidths, ...userWidths }), [colWidths, userWidths])
+  // 宽度没真变就保持同一引用：colWidths 随 rows 引用变化重算（改一格就换新对象），
+  // 不稳定化会让行 memo 在每次单元格提交后全表失效
+  const finalWidthsRef = useRef<Record<string, number>>({})
+  const finalWidths = useMemo(() => {
+    const prev = finalWidthsRef.current
+    const keys = Object.keys(finalWidthsRaw)
+    if (keys.length === Object.keys(prev).length && keys.every(k => prev[k] === finalWidthsRaw[k])) return prev
+    finalWidthsRef.current = finalWidthsRaw
+    return finalWidthsRaw
+  }, [finalWidthsRaw])
   /**
    * 拖拽列右边界调宽。
    * 只改这一列：其它列的宽度保持不动，表格总宽随之变化，超出容器就横向滚动。
@@ -509,13 +636,60 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     }
     return out
   }, [visibleColumns, columnTypes, inferredNum])
-  const isNumericCol = (c: string) => numCols.has(c)
   const useVirtual = !!virtual && rows.length > VIRTUAL_THRESHOLD
   const visible = useVirtual ? rows.slice(range.start, range.end) : rows
-  const colSpan = visibleColumns.length + (settings.showRowNumbers ? 1 : 0)
+
+  /**
+   * 列虚拟化（性能组 4）：宽表（>40 列）只渲染横向视口附近的列，
+   * 左右用等宽占位格撑住总宽。此前 200 列 × 47 可见行 = 9400 个单元格
+   * 每帧全绘；现在窗口内约 15 列 ≈ 700 格。复制/导出/查找/选区都走数据
+   * 而非 DOM，不受影响；编辑中的列强制留在窗口内，横滚时编辑框不被卸载丢草稿。
+   */
+  const useColVirtual = visibleColumns.length > COL_VIRTUAL_THRESHOLD
+  const [colRange, setColRange] = useState({ start: 0, end: COL_VIRTUAL_THRESHOLD })
+  const colOffsets = useMemo(() => {
+    const o = [showRowNumbers ? ROWNUM_W : 0]
+    for (const c of visibleColumns) o.push(o[o.length - 1] + (finalWidths[c] ?? 120))
+    return o
+  }, [visibleColumns, finalWidths, showRowNumbers])
+  const recomputeCols = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    if (visibleColumns.length <= COL_VIRTUAL_THRESHOLD) {
+      setColRange(prev => (prev.start === 0 && prev.end === visibleColumns.length ? prev : { start: 0, end: visibleColumns.length }))
+      return
+    }
+    const w = columnWindow(colOffsets, el.scrollLeft, el.clientWidth, COL_OVERSCAN_PX)
+    setColRange(prev => (prev.start === w.start && prev.end === w.end ? prev : { start: w.start, end: w.end }))
+  }, [visibleColumns.length, colOffsets])
+  useEffect(() => { recomputeCols() }, [recomputeCols])
+  // 容器尺寸变化（侧栏拖拽/窗口缩放/标签切回）后窗口要跟上，否则右侧露白或多渲染
+  const recomputeColsRef = useRef(recomputeCols)
+  recomputeColsRef.current = recomputeCols
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => recomputeColsRef.current())
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+  const colWin = (() => {
+    const n = visibleColumns.length
+    if (!useColVirtual || !n) return { start: 0, end: n, leftPad: 0, rightPad: 0 }
+    let start = Math.max(0, Math.min(colRange.start, n - 1))
+    let end = Math.max(start + 1, Math.min(colRange.end, n))
+    // 编辑中的列必须留在窗口内：横滚把编辑框滚出窗口会卸载它，草稿与焦点一起丢
+    const editCi = editing ? colIndex.get(editing.col) : undefined
+    if (editCi != null) { start = Math.min(start, editCi); end = Math.max(end, editCi + 1) }
+    return { start, end, leftPad: colOffsets[start] - colOffsets[0], rightPad: colOffsets[n] - colOffsets[end] }
+  })()
+  const windowCols = useMemo(
+    () => (colWin.start === 0 && colWin.end === visibleColumns.length ? visibleColumns : visibleColumns.slice(colWin.start, colWin.end)),
+    [visibleColumns, colWin.start, colWin.end]
+  )
+  const colSpan = windowCols.length + (showRowNumbers ? 1 : 0) + (colWin.leftPad > 0 ? 1 : 0) + (colWin.rightPad > 0 ? 1 : 0)
 
   /* —— 选择模型：整行多选 / 整列选择 / 单元格矩形选区 / Ctrl+C 复制所选 —— */
-  const isRowSelected = (i: number) => selectedRows.includes(i)
   const selectedRowList = () => (selectedRows.length
     ? selectedRows.slice().sort((a, b) => a - b)
     : selected != null ? [selected] : activeCell ? [activeCell.row] : [])
@@ -1218,27 +1392,39 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     }))
     return out
   }, [rows, columns, findQuery, useRegex, wholeWord])
-  /** 命中单元格查表：渲染时逐格判断，比每次 includes 一遍 hits 快 */
-  const hitSet = useMemo(() => new Set(hits.filter(h => h.row >= 0).map(h => `${h.row}\u0000${h.col}`)), [hits])
+  /** 命中按行分组：行 memo 只拿本行那份，查找变化不连带全部行重绘 */
+  const hitByRow = useMemo(() => {
+    const map = new Map<number, Set<string>>()
+    for (const h of hits) {
+      if (h.row < 0) continue
+      let set = map.get(h.row)
+      if (!set) { set = new Set(); map.set(h.row, set) }
+      set.add(h.col)
+    }
+    return map
+  }, [hits])
   /** 字段名命中集合（高亮对应表头） */
   const colHitSet = useMemo(() => new Set(hits.filter(h => h.row < 0).map(h => h.col)), [hits])
   /** 当前跳到的那一处命中：在满屏黄底里用橙底单独标出，否则点「下一个」看不出落在哪格 */
   const currentHit = hits.length ? hits[hitIndex % hits.length] : null
   /**
-   * 把命中项滚进可视区：水平按表头 th 的 x 位置把命中列滚出来（行号列 sticky 在左要让开），
+   * 把命中项滚进可视区：水平按列偏移算 scrollLeft（列虚拟化下命中列可能
+   * 根本不在 DOM 里，量表头 th 会找不到；行号列 sticky 在左要让开），
    * 垂直按行位置滚（虚拟滚动算 scrollTop，非虚拟直接量 DOM 行），已完整可见时不动，避免连续跳转时乱抖。
    */
   const scrollHitIntoView = (hit: { row: number; col: string }) => {
     const sc = scrollRef.current
     if (!sc) return
     const sr = sc.getBoundingClientRect()
-    const th = [...sc.querySelectorAll<HTMLElement>('.dtable thead th[data-col]')].find(el => el.dataset.col === hit.col)
-    if (th) {
-      const r = th.getBoundingClientRect()
-      const rn = sc.querySelector<HTMLElement>('.dtable thead th.rownum')
-      const leftEdge = sr.left + (rn ? rn.getBoundingClientRect().width : 0)
-      if (r.left < leftEdge) sc.scrollLeft -= (leftEdge - r.left) + r.width
-      else if (r.right > sr.right) sc.scrollLeft += Math.min((r.right - sr.right) + r.width, r.left - leftEdge)
+    const ci = colIndex.get(hit.col)
+    if (ci != null) {
+      const left = colOffsets[ci]
+      const right = colOffsets[ci + 1]
+      const viewLeft = sc.scrollLeft + (showRowNumbers ? ROWNUM_W : 0)
+      const viewRight = sc.scrollLeft + sc.clientWidth
+      if (left < viewLeft) sc.scrollLeft = Math.max(0, left - (showRowNumbers ? ROWNUM_W : 0))
+      else if (right > viewRight) sc.scrollLeft = right - sc.clientWidth
+      recomputeCols()
     }
     if (hit.row < 0) return
     const thead = sc.querySelector<HTMLElement>('.dtable thead')
@@ -1563,62 +1749,86 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
 
   const pages = total != null ? Math.max(1, Math.ceil(total / pageSize)) : 1
 
-  const renderRow = (r: Record<string, any>, ri: number, absoluteIndex: number) => {
-    // 每行只算一次，单元格里直接复用
-    const isNew = newSet.has(absoluteIndex)
-    // 多选时只高亮 selectedRows 里的行，避免「高亮行 ≠ 待复制/删除行」
-    const rowHl = selectedRows.length ? isRowSelected(absoluteIndex) : selected === absoluteIndex
-    // 块选区跨到的行整行压一层浅底
+  /* —— 行 memo 接线（性能组 4）：派生集合按行分组，事件走 ref 转发保持引用恒定 —— */
+  const selectedRowSet = useMemo(() => new Set(selectedRows), [selectedRows])
+  const selectedColSet = useMemo(() => new Set(selectedCols), [selectedCols])
+  const dirtyByRow = useMemo(() => {
+    const map = new Map<number, Set<string>>()
+    for (const k of Object.keys(pending)) {
+      const sep = k.indexOf(':')
+      const row = Number(k.slice(0, sep))
+      let set = map.get(row)
+      if (!set) { set = new Set(); map.set(row, set) }
+      set.add(k.slice(sep + 1))
+    }
+    return map
+  }, [pending])
+  const sparseByRow = useMemo(() => {
+    const map = new Map<number, Set<string>>()
+    sparseCells.forEach(k => {
+      const sep = k.indexOf('\u0000')
+      const row = Number(k.slice(0, sep))
+      let set = map.get(row)
+      if (!set) { set = new Set(); map.set(row, set) }
+      set.add(k.slice(sep + 1))
+    })
+    return map
+  }, [sparseCells])
+  const rowHandlersRef = useRef<RowHandlers | null>(null)
+  rowHandlersRef.current = {
+    clickRowNum,
+    cellMouseDown: (row, col, e) => {
+      if (e.button !== 0) return
+      // 编辑框里按下是拖选文字，不是拉选区
+      if ((e.target as HTMLElement).closest?.('input, textarea')) return
+      e.stopPropagation()
+      // Ctrl/Cmd+点击：离散多选，不进入拖选
+      if (e.ctrlKey || e.metaKey) { toggleSparseCell(row, col); return }
+      selectCell(row, col, e.shiftKey)
+      dragSelect.current = true
+      document.body.classList.add('grid-selecting')
+    },
+    cellMouseEnter: (row, col) => { if (dragSelect.current) selectCell(row, col, true) },
+    cellContextMenu: openCellMenu,
+    cellDoubleClick: beginEdit,
+    draftInput: onDraftInput,
+    commit: () => void commit(),
+    cancel: cancelEditing
+  }
+  const rowHandlers = useMemo<RowHandlers>(() => ({
+    clickRowNum: (i, e) => rowHandlersRef.current!.clickRowNum(i, e),
+    cellMouseDown: (r, c, e) => rowHandlersRef.current!.cellMouseDown(r, c, e),
+    cellMouseEnter: (r, c) => rowHandlersRef.current!.cellMouseEnter(r, c),
+    cellContextMenu: (r, c, e) => rowHandlersRef.current!.cellContextMenu(r, c, e),
+    cellDoubleClick: (r, c) => rowHandlersRef.current!.cellDoubleClick(r, c),
+    draftInput: v => rowHandlersRef.current!.draftInput(v),
+    commit: () => rowHandlersRef.current!.commit(),
+    cancel: () => rowHandlersRef.current!.cancel()
+  }), [])
+
+  const renderRow = (r: Record<string, any>, absoluteIndex: number) => {
     const inBand = !!cellRange && absoluteIndex >= cellRange.r1 && absoluteIndex <= cellRange.r2
-    // Ctrl 离散点选：不铺行底带、不画外框，由每个选中格各自描边
-    const sparse = sparseCells.size > 0
-    return (
-    <tr key={absoluteIndex} data-row={absoluteIndex} className={[rowHl ? 'selected' : '', selectedRows.length > 1 && isRowSelected(absoluteIndex) ? 'multisel' : '', inBand ? 'cell-band' : '', isNew ? 'row-new' : '', delSet.has(absoluteIndex) ? 'row-del' : ''].filter(Boolean).join(' ')}>
-      {settings.showRowNumbers && <td className="rownum" title={t('点击选中整行，Ctrl 加选、Shift 连选')}
-        onClick={e => { e.stopPropagation(); clickRowNum(absoluteIndex, e) }}>
-        {rowHl && <span className="row-marker">▶</span>}
-        {isNew ? '*' : baseOffset + absoluteIndex + 1}
-      </td>}
-      {visibleColumns.map(c => {
-        // 新增行：空值直接留白，其余与普通行一致
-        const d = isNew && (r[c] === null || r[c] === undefined) ? { text: '', isNull: true } : display(r[c], t)
-        const isEditing = editing?.row === absoluteIndex && editing.col === c
-        const isActive = !!activeCell && activeCell.row === absoluteIndex && activeCell.col === c
-        const isDirty = !!pending[`${absoluteIndex}:${c}`]
-        const ci = colIndex.get(c) ?? -1
-        const inSel = sparse
-          ? sparseCells.has(`${absoluteIndex}\u0000${c}`)
-          : !!cellRange && ci >= cellRange.c1 && ci <= cellRange.c2
-            && absoluteIndex >= cellRange.r1 && absoluteIndex <= cellRange.r2
-        // 块外沿只在选区边界上描边，块内部保持格线
-        const edges = inSel && cellRange && !sparse
-          ? [absoluteIndex === cellRange.r1 ? 'sel-t' : '', absoluteIndex === cellRange.r2 ? 'sel-b' : '',
-            ci === cellRange.c1 ? 'sel-l' : '', ci === cellRange.c2 ? 'sel-r' : ''].filter(Boolean).join(' ')
-          : ''
-        return <td key={c} className={[isEditing ? 'editing' : '', d.isNull ? 'null' : '', isNumericCol(c) ? 'num' : '', inSel ? 'cell-selected' : '', sparse && inSel ? 'sel-sparse' : '', edges, isActive ? 'cell-active' : '', isDirty ? 'dirty' : '', selectedCols.includes(c) ? 'col-selected' : '', hitSet.has(`${absoluteIndex}\u0000${c}`) ? 'hl' : '', currentHit && currentHit.row === absoluteIndex && currentHit.col === c ? 'hl-active' : ''].filter(Boolean).join(' ')}
-          title={d.text}
-          style={finalWidths[c] ? { maxWidth: finalWidths[c] } : undefined}
-          onMouseDown={e => {
-            if (e.button !== 0) return
-            // 编辑框里按下是拖选文字，不是拉选区
-            if ((e.target as HTMLElement).closest?.('input, textarea')) return
-            e.stopPropagation()
-            // Ctrl/Cmd+点击：离散多选，不进入拖选
-            if (e.ctrlKey || e.metaKey) { toggleSparseCell(absoluteIndex, c); return }
-            selectCell(absoluteIndex, c, e.shiftKey)
-            dragSelect.current = true
-            document.body.classList.add('grid-selecting')
-          }}
-          onMouseEnter={() => { if (dragSelect.current) selectCell(absoluteIndex, c, true) }}
-          onContextMenu={e => openCellMenu(absoluteIndex, c, e)}
-          onDoubleClick={() => beginEdit(absoluteIndex, c)}>
-          {isEditing
-            ? <CellEditor initial={editing?.initial ?? ''} onInput={onDraftInput} onCommit={() => void commit()} onCancel={cancelEditing} />
-            : d.text}
-        </td>
-      })}
-    </tr>
-    )
+    return <GridRow key={absoluteIndex}
+      row={r} index={absoluteIndex}
+      cols={windowCols} colStart={colWin.start}
+      widths={finalWidths} numCols={numCols}
+      showRowNumbers={!!showRowNumbers} baseOffset={baseOffset}
+      rowHl={selectedRows.length ? selectedRowSet.has(absoluteIndex) : selected === absoluteIndex}
+      multisel={selectedRows.length > 1 && selectedRowSet.has(absoluteIndex)}
+      inBand={inBand}
+      isNew={newSet.has(absoluteIndex)} isDel={delSet.has(absoluteIndex)}
+      sparse={sparseCells.size > 0} sparseCols={sparseByRow.get(absoluteIndex) || null}
+      cellRange={inBand ? cellRange : null}
+      activeCol={activeCell?.row === absoluteIndex ? activeCell.col : null}
+      editingCol={editing?.row === absoluteIndex ? editing.col : null}
+      editingInitial={editing?.row === absoluteIndex ? editing.initial : ''}
+      dirtyCols={dirtyByRow.get(absoluteIndex) || null}
+      selectedColSet={selectedColSet}
+      hitCols={hitByRow.get(absoluteIndex) || null}
+      currentHitCol={currentHit?.row === absoluteIndex ? currentHit.col : null}
+      lang={lang}
+      leftPad={colWin.leftPad} rightPad={colWin.rightPad}
+      handlers={rowHandlers} />
   }
 
   return (
@@ -1635,12 +1845,13 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         <button className="btn ghost" onClick={() => gotoHit(hitIndex + 1)}>▶</button>
         <button className="btn ghost icon" onClick={() => { setFindOpen(false); setFindText('') }}><Icon name="close" size={13} /></button>
       </div>}
-      <div className="grid-scroll" ref={scrollRef} onScroll={hideColTip}>
-        <table className={`dtable ${settings.gridZebra !== false ? 'zebra' : ''}`}>
+      <div className="grid-scroll" ref={scrollRef} onScroll={() => { hideColTip(); recomputeCols() }}>
+        <table className={`dtable ${gridZebra !== false ? 'zebra' : ''}`}>
           <thead>
             <tr>
-              {settings.showRowNumbers && <th className="rownum" style={{ minWidth: 44 }}>#</th>}
-              {visibleColumns.map(c => (
+              {showRowNumbers && <th className="rownum" style={{ minWidth: 44 }}>#</th>}
+              {colWin.leftPad > 0 && <th aria-hidden style={{ width: colWin.leftPad, minWidth: colWin.leftPad, maxWidth: colWin.leftPad, padding: 0, border: 'none' }} />}
+              {windowCols.map(c => (
                 <th key={c} data-col={c}
                   className={[selectedCols.includes(c) ? 'col-selected' : '', colHitSet.has(c) ? 'th-hit' : '', currentHit && currentHit.row < 0 && currentHit.col === c ? 'th-hit-active' : ''].filter(Boolean).join(' ')}
                   aria-label={columnComments[c] ? `${c} · ${columnTypes[c] || ''} · ${t('备注')}：${columnComments[c]}` : (columnTypes[c] ? `${c} · ${columnTypes[c]}` : t('点击选择整列，右键排序'))}
@@ -1668,11 +1879,12 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
                     onDoubleClick={e => autoFitCol(c, e)} />
                 </th>
               ))}
+              {colWin.rightPad > 0 && <th aria-hidden style={{ width: colWin.rightPad, minWidth: colWin.rightPad, maxWidth: colWin.rightPad, padding: 0, border: 'none' }} />}
             </tr>
           </thead>
           <tbody>
             {useVirtual && range.start > 0 && <tr style={{ height: range.start * rowH }} aria-hidden><td colSpan={colSpan} style={{ padding: 0, border: 'none' }} /></tr>}
-            {visible.map((r, ri) => renderRow(r, ri, useVirtual ? range.start + ri : ri))}
+            {visible.map((r, ri) => renderRow(r, useVirtual ? range.start + ri : ri))}
             {useVirtual && range.end < rows.length && <tr style={{ height: (rows.length - range.end) * rowH }} aria-hidden><td colSpan={colSpan} style={{ padding: 0, border: 'none' }} /></tr>}
             {/* 不再渲染底部星号空行：结果集有几条就显示几行。
                 新增记录走工具栏 ＋／快捷键，粘贴时落点自动落到末尾之后的暂存行 */}
@@ -1719,8 +1931,6 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         <span className="rec-pages">{t('第 {p} / {pages} 页', { p: page, pages })}</span>
         {!readOnly && ctx && <span className="mtb-sep" />}
         <div className="spacer" style={{ flex: 1 }} />
-        {!readOnly && ctx && <span className="form-stage-hint">{pendingCount || editingDirty ? t('已暂存 {n} 处，点 ✓ 应用', { n: pendingCount + (editingDirty ? 1 : 0) }) : t('双击或 F2 编辑单元格，回车暂存，点 ✓ 应用')}</span>}
-        <span className="rec-count" title={totalEstimated ? t('总行数为估算值，与实际行数可能有偏差') : undefined}>{totalEstimated ? t('共约 {total} 行', { total: total.toLocaleString() }) : t('共 {total} 行', { total: total.toLocaleString() })}</span>
         {onView && <div className="view-toggle">
           <button className={`vt-btn ${view !== 'form' ? 'on' : ''}`} title={t('网格视图')} onClick={() => void switchView('grid')}>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M3 15h18M9 9v11M15 9v11" /></svg>

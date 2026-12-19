@@ -2,7 +2,8 @@
 import { log } from '../services/log'
 import { existsSync, readFileSync, writeFileSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
-import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql } from './base'
+import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql, sortKeys, type QueryExecOptions } from './base'
+import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
@@ -83,12 +84,27 @@ export function isMutatingSqliteSql(sqlText: string): boolean {
  * 连接参数放在「数据库」字段里，填 .db / .sqlite 文件路径；文件不存在会自动创建。
  */
 export class SqliteAdapter extends BaseAdapter {
+  /** 服务端分页续取：LIMIT/OFFSET 改写（sql.js 同步执行，改写后只物化一批行） */
+  protected pagingDialect = 'sqlite' as const
   private db: Database | null = null
   private filePath = ''
 
   /** SQLite 只有主库，表名不能带库前缀（与 page 里的 FROM 写法一致，建议值查询也走这里） */
   protected tableRef(_database: string, table: string): string {
     return q(table)
+  }
+
+  /**
+   * 建议值采样：只扫前 5 万行取不同值（sql.js 同步执行无法超时中断，
+   * 全表 DISTINCT 大表会冻住主进程）；小表结果精确，大表为采样建议。
+   */
+  override async distinctValuesFresh(_database: string, table: string, column: string, limit = 300): Promise<string[]> {
+    const col = q(column)
+    const n = Math.max(1, Math.min(1000, limit))
+    const r = this.exec(
+      `SELECT DISTINCT v FROM (SELECT ${col} AS v FROM ${q(table)} WHERE ${col} IS NOT NULL LIMIT 50000) ORDER BY 1 LIMIT ${n}`
+    )
+    return r.rows.map((x: any) => String(x.v ?? '')).filter(v => v !== '' && v !== 'null')
   }
 
   async connect(): Promise<void> {
@@ -161,21 +177,24 @@ export class SqliteAdapter extends BaseAdapter {
     return [name || 'main']
   }
 
-  async listObjects(_database: string): Promise<DbObject[]> {
-    const r = this.exec(`SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name`)
-    const out: DbObject[] = []
-    for (const row of r.rows as any[]) out.push({ kind: row.type === 'view' ? 'view' : 'table', name: row.name, container: 'main' })
-    // 触发器
-    const tg = this.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name`)
-    for (const row of tg.rows as any[]) out.push({ kind: 'trigger', name: row.name, container: 'main' })
-    return out
+  async listObjectsFresh(_database: string): Promise<DbObject[]> {
+    // 一条查询取表/视图/触发器（原两条串行）
+    const r = this.exec(
+      `SELECT name, type FROM sqlite_master
+       WHERE type IN ('table','view','trigger') AND name NOT LIKE 'sqlite_%'
+       ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, type, name`
+    )
+    return (r.rows as any[]).map(row => ({
+      kind: row.type === 'trigger' ? 'trigger' as const : row.type === 'view' ? 'view' as const : 'table' as const,
+      name: row.name, container: 'main'
+    }))
   }
 
   private pragma(name: string, table: string): any[] {
     return this.exec(`PRAGMA ${name}(${lit(table)})`).rows
   }
 
-  async tableMeta(_database: string, table: string): Promise<TableMeta> {
+  async tableMetaFresh(_database: string, table: string): Promise<TableMeta> {
     const cols = this.pragma('table_info', table)
     const columns: ColumnMeta[] = cols.map((c: any) => {
       const type = String(c.type || 'TEXT')
@@ -198,15 +217,22 @@ export class SqliteAdapter extends BaseAdapter {
     }
     let indexes: IndexMeta[] = []
     try {
-      for (const ix of this.pragma('index_list', table) as any[]) {
-        const info = this.pragma('index_info', ix.name)
-        indexes.push({
-          name: ix.name,
-          columns: info.map((i: any) => i.name).filter(Boolean),
-          unique: Number(ix.unique) === 1,
-          primary: ix.origin === 'pk'
-        })
+      // pragma 表值函数一条查询取全部索引列（原每索引一条 PRAGMA，N+1）
+      const rows = this.exec(
+        `SELECT il.name AS ix_name, il."unique" AS ix_unique, il.origin AS ix_origin, ii.name AS col_name
+         FROM pragma_index_list(?) il
+         LEFT JOIN pragma_index_info(il.name) ii ON 1 = 1
+         ORDER BY il.seq, ii.seqno`, [table]).rows as any[]
+      const map = new Map<string, IndexMeta>()
+      for (const r of rows) {
+        let item = map.get(r.ix_name)
+        if (!item) {
+          item = { name: r.ix_name, columns: [], unique: Number(r.ix_unique) === 1, primary: r.ix_origin === 'pk' }
+          map.set(r.ix_name, item)
+        }
+        if (r.col_name) item.columns.push(r.col_name)
       }
+      indexes = [...map.values()]
     } catch (e) { log.warn('sqlite', e); /* ignore */ }
     let foreignKeys: ForeignKeyMeta[] = []
     try {
@@ -223,15 +249,21 @@ export class SqliteAdapter extends BaseAdapter {
       }
       foreignKeys = [...map.values()]
     } catch (e) { log.warn('sqlite', e); /* ignore */ }
-    const kind = this.exec(`SELECT type FROM sqlite_master WHERE name = ?`, [table]).rows[0]
-    let ddl = ''
-    try { ddl = await this.objectDefinition('main', (kind as any)?.type === 'view' ? 'view' : 'table', table) } catch (e) { log.warn('sqlite', e); /* ignore */ }
-    return { name: table, kind: (kind as any)?.type === 'view' ? 'view' : 'table', columns, primaryKeys: columns.filter(c => c.primaryKey).map(c => c.name), indexes, foreignKeys, ddl }
+    // 类型与 DDL 同一条 sqlite_master 查询（原先查类型后再 objectDefinition 查一次）
+    const master = this.exec(`SELECT type, sql FROM sqlite_master WHERE name = ?`, [table]).rows[0] as any
+    return {
+      name: table,
+      kind: master?.type === 'view' ? 'view' : 'table',
+      columns,
+      primaryKeys: columns.filter(c => c.primaryKey).map(c => c.name),
+      indexes, foreignKeys,
+      ddl: master?.sql || ''
+    }
   }
 
   /** 表属性：行数 COUNT + dbstat 大小（可用时）+ sqlite_master 触发器 */
-  override async tableProperties(database: string, table: string): Promise<TableProperties> {
-    const base = await super.tableProperties(database, table)
+  override async tablePropertiesFresh(database: string, table: string): Promise<TableProperties> {
+    const base = await super.tablePropertiesFresh(database, table)
     try {
       const r = this.exec(`SELECT COUNT(*) AS n FROM ${quoteIdent(table)}`)
       base.rowCount = Number(r.rows[0]?.n) || 0
@@ -250,10 +282,15 @@ export class SqliteAdapter extends BaseAdapter {
     return base
   }
 
-  async query(sqlText: string, _database?: string): Promise<QueryResult> {
+  async queryFresh(sqlText: string, _database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
-    const r = this.exec(sqlText, [], isMutatingSqliteSql(sqlText))
-    if (r.columns.length) return { ...makeResult(r.rows, t0, { maxRows: this.maxRowsLimit }), columns: r.columns }
+    // 分页取数：可分页 SELECT 改写成 LIMIT 1001 OFFSET n 只取一批，不可分页回落总上限
+    const plan = opts?.paged ? await this.planPageAsync(sqlText, _database, opts.offset || 0, opts.limit) : null
+    const r = this.exec(plan ? plan.sql : sqlText, [], plan ? false : isMutatingSqliteSql(sqlText))
+    if (r.columns.length) {
+      const res = { ...makeResult(r.rows, t0, { maxRows: plan ? plan.fetch : this.maxRowsLimit, homogeneous: true }), columns: r.columns }
+      return plan ? this.finalizePaged(res, plan, opts?.offset || 0) : res
+    }
     return makeResult([], t0, {
       affectedRows: r.affected,
       info: bi(`${r.affected} 行受影响`, `${r.affected} row(s) affected`)
@@ -275,8 +312,21 @@ export class SqliteAdapter extends BaseAdapter {
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
     const sortSql = orderBySql(opts, q)
     const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
-    const total = Number(this.exec(`SELECT COUNT(*) AS c FROM ${table}${whereSql}`, params).rows[0]?.c || 0)
-    const r = this.exec(`SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`, params)
+    // 计数 15s 缓存：翻页不再每页 COUNT 全扫（sql.js 同步执行，省的是主进程阻塞）
+    const total = await this.cachedCount(opts.database, opts.table, whereSql + JSON.stringify(params),
+      async () => Number(this.exec(`SELECT COUNT(*) AS c FROM ${table}${whereSql}`, params).rows[0]?.c || 0))
+    // 深分页延迟关联：主键优先，无主键的 rowid 表用 rowid，视图回落直查
+    let rowsSql = `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`
+    if (offset >= DEEP_OFFSET) {
+      const meta = await this.tableMeta(opts.database, opts.table).catch(() => null)
+      const pk = meta?.primaryKeys?.length ? meta.primaryKeys : meta?.kind === 'table' ? ['rowid'] : []
+      const dj = deferredJoinSql({
+        tableRef: table, pkCols: pk, whereSql, sorts: sortKeys(opts),
+        quote: q, offset, limit: opts.pageSize, dialect: 'limit'
+      })
+      if (dj) rowsSql = dj
+    }
+    const r = this.exec(rowsSql, params)
     const res = { ...makeResult(r.rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) }), columns: r.columns }
     return { ...res, total }
   }
@@ -289,7 +339,7 @@ export class SqliteAdapter extends BaseAdapter {
     return v
   }
 
-  async insert(_db: string, table: string, row: Record<string, any>) {
+  async insertFresh(_db: string, table: string, row: Record<string, any>) {
     const keys = Object.keys(row)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
     try {
@@ -298,7 +348,7 @@ export class SqliteAdapter extends BaseAdapter {
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async insertMany(_db: string, table: string, rows: Record<string, any>[]) {
+  async insertManyFresh(_db: string, table: string, rows: Record<string, any>[]) {
     if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
     const keys: string[] = []
     for (const r of rows) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k)
@@ -316,7 +366,7 @@ export class SqliteAdapter extends BaseAdapter {
     }
   }
 
-  async update(_db: string, table: string, key: RowKey, row: Record<string, any>) {
+  async updateFresh(_db: string, table: string, key: RowKey, row: Record<string, any>) {
     const keys = Object.keys(row)
     const kk = Object.keys(key)
     if (!keys.length) return { ok: false, message: bi('没有可更新的字段', 'No updatable columns') }
@@ -330,7 +380,7 @@ export class SqliteAdapter extends BaseAdapter {
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async remove(_db: string, table: string, key: RowKey) {
+  async removeFresh(_db: string, table: string, key: RowKey) {
     const kk = Object.keys(key)
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
     const params = kk.map(k => this.norm(key[k]))
@@ -343,34 +393,34 @@ export class SqliteAdapter extends BaseAdapter {
 
   async cancel(): Promise<void> { /* sql.js 为同步执行，无需取消 */ }
 
-  async createObject(_db: string, kind: string, name: string): Promise<void> {
+  async createObjectFresh(_db: string, kind: string, name: string): Promise<void> {
     if (kind !== 'table') throw new Error(bi('SQLite 请在 SQL 编辑器中创建视图/触发器', 'Create views/triggers in the SQL editor for SQLite'))
     this.exec(`CREATE TABLE ${q(name)} (id INTEGER PRIMARY KEY AUTOINCREMENT)`, [], true)
   }
-  async dropObject(_db: string, kind: string, name: string): Promise<void> {
+  async dropObjectFresh(_db: string, kind: string, name: string): Promise<void> {
     const kw = kind === 'view' ? 'VIEW' : kind === 'trigger' ? 'TRIGGER' : 'TABLE'
     this.exec(`DROP ${kw} IF EXISTS ${q(name)}`, [], true)
   }
-  async renameObject(_db: string, kind: string, oldName: string, newName: string): Promise<void> {
+  async renameObjectFresh(_db: string, kind: string, oldName: string, newName: string): Promise<void> {
     const kw = kind === 'view' ? 'VIEW' : 'TABLE'
     this.exec(`ALTER ${kw} ${q(oldName)} RENAME TO ${q(newName)}`, [], true)
   }
-  async truncateObject(_db: string, kind: string, name: string): Promise<void> {
+  async truncateObjectFresh(_db: string, kind: string, name: string): Promise<void> {
     if (kind !== 'table') throw new Error(bi('仅支持清空数据表', 'Only tables can be truncated'))
     this.exec(`DELETE FROM ${q(name)}`, [], true)
     try { this.run0(`DELETE FROM sqlite_sequence WHERE name = ${lit(name)}`) } catch (e) { log.warn('sqlite', e); /* 无 AUTOINCREMENT 时忽略 */ }
     this.persist()
   }
 
-  async createTableWithColumns(_db: string, table: string, columns: ColumnDef[]): Promise<string[]> {
+  async createTableWithColumnsFresh(_db: string, table: string, columns: ColumnDef[]): Promise<string[]> {
     if (!columns.length) throw new Error(bi('至少需要一个字段', 'At least one column is required'))
     const sql = `CREATE TABLE ${q(table)} (\n  ${sqliteDefs(columns).join(',\n  ')}\n)`
     this.exec(sql, [], true)
     return [sql]
   }
 
-  async alterTable(_db: string, table: string, plan: TableDesignPlan): Promise<string[]> {
-    const current = await this.tableMeta('main', table)
+  async alterTableFresh(_db: string, table: string, plan: TableDesignPlan): Promise<string[]> {
+    const current = await this.tableMetaFresh('main', table)
     const needRebuild = plan.modify.some(c => {
       const old = current.columns.find(x => x.name === (c.oldName || c.name))
       return !old || simplify(old.type) !== simplify(c.type) || old.nullable !== c.nullable
@@ -443,20 +493,20 @@ export class SqliteAdapter extends BaseAdapter {
     return String((r.rows[0] as any)?.sql || '')
   }
 
-  async createIndex(_db: string, table: string, index: IndexMeta): Promise<string> {
+  async createIndexFresh(_db: string, table: string, index: IndexMeta): Promise<string> {
     const sql = `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${q(index.name)} ON ${q(table)} (${index.columns.map(q).join(', ')})`
     this.exec(sql, [], true)
     return sql
   }
-  async dropIndex(_db: string, _table: string, name: string): Promise<string> {
+  async dropIndexFresh(_db: string, _table: string, name: string): Promise<string> {
     const sql = `DROP INDEX ${q(name)}`
     this.exec(sql, [], true)
     return sql
   }
-  async addForeignKey(): Promise<string> {
+  async addForeignKeyFresh(): Promise<string> {
     throw new Error(bi('SQLite 不支持为已有表添加外键（需在 CREATE TABLE 时定义）；可在表设计器中重建表', 'SQLite cannot add foreign keys to an existing table; define them at CREATE TABLE time'))
   }
-  async dropForeignKey(): Promise<string> {
+  async dropForeignKeyFresh(): Promise<string> {
     throw new Error(bi('SQLite 不支持删除已有外键（需重建表）', 'SQLite cannot drop foreign keys on an existing table'))
   }
 

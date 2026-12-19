@@ -58,9 +58,31 @@
       "output": "dist",
       "buildResources": "build"
     },
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "files": [
       "out/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/react/**",
+      "!node_modules/react-dom/**",
+      "!node_modules/scheduler/**",
+      "!node_modules/zustand/**",
+      "!node_modules/lucide-react/**",
+      "!node_modules/@codemirror/**",
+      "!node_modules/@uiw/**",
+      "!node_modules/@lezer/**",
+      "!node_modules/codemirror/**",
+      "!node_modules/crelt/**",
+      "!node_modules/style-mod/**",
+      "!node_modules/w3c-keyname/**",
+      "!node_modules/sql.js/dist/*-debug*",
+      "!node_modules/sql.js/dist/sql-asm*",
+      "!node_modules/sql.js/dist/*browser*",
+      "!node_modules/sql.js/dist/worker*",
+      "!node_modules/sql.js/dist/*.zip",
+      "!node_modules/sql.js/dist/sql-wasm-inline*"
     ],
     "extraFiles": [
       {

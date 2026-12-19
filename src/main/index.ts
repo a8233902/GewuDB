@@ -28,6 +28,8 @@ import type {
 } from '../shared/types'
 import { bi, tr } from '../shared/i18n'
 import { packResult } from '../shared/resultWire'
+import { clampMaxRowsSetting, MAX_ROWS_REV, countNeedsSession, type PagingDialect } from '../shared/queryPaging'
+import { normalizeResultPageSize, RESULT_PAGE_SIZES } from '../shared/resultPaging'
 import { checkUpdate } from './services/updater'
 import { startUpdateDownload, cancelUpdateDownload, downloadState, isDownloadedFile } from './services/downloader'
 import { installUpdate } from './services/installer'
@@ -86,6 +88,38 @@ const tunnels = new Map<string, Tunnel | HttpTunnel>()
  * 这样标签 A 的 BEGIN/ROLLBACK/USE/#temp/@变量 不会串到标签 B（W10-4）。
  */
 const sessionAdapters = new Map<string, BaseAdapter>()
+/**
+ * 独立 COUNT 适配器（每连接一条）：自动 COUNT 保留现有规则，但普通 SELECT
+ * 在这条连接上与翻页并行数，不占查询会话队列（爸爸决定 COUNT 不加开关）。
+ * 依赖会话上下文的语句仍回落标签会话串行（见 query:count）。
+ */
+const countAdapters = new Map<string, BaseAdapter>()
+const countConnecting = new Map<string, Promise<BaseAdapter>>()
+/** 正在独立 COUNT 的标签 → 适配器：「停止」/新执行时一并取消，不串话 */
+const countInflight = new Map<string, BaseAdapter>()
+/**
+ * 标签会话状态跟踪：事务内未提交数据 / 临时表 / 会话变量只在这条物理
+ * 连接上可见，命中时 COUNT 必须回落同会话串行。由 query:run 的语句更新。
+ */
+const sessionState = new Map<string, { inTx: boolean; sessionBound: boolean }>()
+function noteSessionStatements(key: string, statements: string[]): void {
+  if (!key) return
+  const st = sessionState.get(key) || { inTx: false, sessionBound: false }
+  for (const raw of statements) {
+    const t = raw.replace(/^\s*(--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)+/, '')
+    if (/^(BEGIN|START\s+TRANSACTION)\b/i.test(t)) st.inTx = true
+    else if (/^(COMMIT|ROLLBACK|END)\b/i.test(t)) st.inTx = false
+    if (/^CREATE\s+(TEMP|TEMPORARY)\b/i.test(t) || /\bINTO\s+#/i.test(t)
+      || /^SET\s+@/i.test(t) || /^SET\s+SESSION\b/i.test(t) || /:=/.test(t)) st.sessionBound = true
+  }
+  sessionState.set(key, st)
+}
+function pagingDialectOf(type: string): PagingDialect | null {
+  return type === 'mysql' || type === 'mariadb' ? 'mysql'
+    : type === 'postgres' ? 'postgres'
+    : type === 'sqlite' ? 'sqlite'
+    : type === 'mssql' ? 'mssql' : null
+}
 const sessionConnecting = new Map<string, Promise<BaseAdapter>>()
 /** runId → 该次查询所属连接与标签，保证「停止」只取消对应标签的那一次执行 */
 const runOwners = new Map<string, { connId: string; tabId?: string }>()
@@ -335,9 +369,31 @@ async function ensureSession(connId: string, tabId: string): Promise<BaseAdapter
   try { return await task } finally { sessionConnecting.delete(key) }
 }
 
+/** 取该连接的独立 COUNT 适配器（与查询会话并行计数，隧道按 connId 复用） */
+async function ensureCountAdapter(connId: string): Promise<BaseAdapter> {
+  await ensureConnected(connId)
+  const live = countAdapters.get(connId)
+  if (live && await live.ping().catch(() => false)) return live
+  if (live) { await live.close().catch(() => {}); countAdapters.delete(connId) }
+  const inflight = countConnecting.get(connId)
+  if (inflight) return inflight
+  const cfg = store.listConnections().find(c => c.id === connId)
+  if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
+  const task = (async () => {
+    const a = await buildAdapter(cfg, connId)
+    await a.connect()
+    countAdapters.set(connId, a)
+    return a
+  })()
+  countConnecting.set(connId, task)
+  try { return await task } finally { countConnecting.delete(connId) }
+}
+
 /** 标签关闭时释放它的专属会话 */
 function closeSession(connId: string, tabId: string): void {
   const key = `${connId}::${tabId}`
+  sessionState.delete(key)
+  countInflight.delete(key)
   const a = sessionAdapters.get(key)
   if (!a) return
   sessionAdapters.delete(key)
@@ -346,7 +402,11 @@ function closeSession(connId: string, tabId: string): void {
 
 /** 连接断开/删除时释放该连接下所有标签会话 */
 function closeSessionsOfConn(connId: string): void {
+  const ca = countAdapters.get(connId)
+  if (ca) { countAdapters.delete(connId); void ca.close().catch((e: any) => log.warn('index', e)) }
   const prefix = `${connId}::`
+  for (const key of [...sessionState.keys()]) if (key.startsWith(prefix)) sessionState.delete(key)
+  for (const key of [...countInflight.keys()]) if (key.startsWith(prefix)) countInflight.delete(key)
   for (const [key, a] of sessionAdapters) {
     if (!key.startsWith(prefix)) continue
     sessionAdapters.delete(key)
@@ -358,6 +418,7 @@ function closeSessionsOfConn(connId: string): void {
 function applySettingsToAdapters(s: AppSettings): void {
   for (const a of adapters.values()) a.setMaxRows(s.maxRows)
   for (const a of sessionAdapters.values()) a.setMaxRows(s.maxRows)
+  for (const a of countAdapters.values()) a.setMaxRows(s.maxRows)
 }
 
 function registerIpc(): void {
@@ -605,7 +666,7 @@ function registerIpc(): void {
   })
 
   // ---------- 查询 ----------
-  handle('query:run', packOut(async (e, id: string, sql: string, database?: string, runId?: string, tabId?: string, continueOnError?: boolean) => {
+  handle('query:run', packOut(async (e, id: string, sql: string, database?: string, runId?: string, tabId?: string, continueOnError?: boolean, pageSize?: number) => {
     requireOwn(e)
     const cfg = store.listConnections().find(c => c.id === id)
     const started = Date.now()
@@ -648,10 +709,15 @@ function registerIpc(): void {
      * db 显式传入：多语句脚本里只有第一条带工具栏库，后续不再 `USE`，
      * 否则脚本自己的 `USE mysql;` 会被工具栏库覆盖，后面的语句跑错库。
      */
-    const runOne = async (adapter: any, text: string, db?: string): Promise<QueryResult> =>
+    // 离散分页第一页大小：渲染层每页行数（=配置 settings.pageSize）；
+    // 不传时回落配置值，配置选项 50/200 等原样接受，不再打回 1000
+    const firstPageLimit = pageSize == null
+      ? normalizeResultPageSize(store.settings().pageSize)
+      : normalizeResultPageSize(Math.floor(Number(pageSize)))
+    const runOne = async (adapter: any, text: string, db?: string, paged = false): Promise<QueryResult> =>
       typeof adapter.queryStream === 'function'
-        ? adapter.queryStream(text, db, onProgress)
-        : adapter.query(text, db)
+        ? adapter.queryStream(text, db, onProgress, paged ? { paged: true, offset: 0, limit: firstPageLimit } : undefined)
+        : adapter.query(text, db, paged ? { paged: true, offset: 0, limit: firstPageLimit } : undefined)
     try {
       // 每个查询标签用独立物理会话：BEGIN/ROLLBACK/USE/#temp/@变量 互不干扰（W10-4）
       const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
@@ -664,6 +730,7 @@ function registerIpc(): void {
       // 按方言切分：MySQL 认 DELIMITER（存储过程/触发器）、SQL Server 认独占一行的 GO；
       // 纯注释语句会被剔除（ 否则 `-- 说明` 这种脚本会报 Query was empty）
       const statements = splitStatements(sql, cfg?.type)
+      if (tabId) noteSessionStatements(`${id}::${tabId}`, statements)
       if (!statements.length) {
         const empty: QueryResult = {
           columns: [], rows: [], rowCount: 0, affectedRows: 0, durationMs: Date.now() - started,
@@ -675,7 +742,15 @@ function registerIpc(): void {
       if (statements.length <= 1) {
         // 用切分后的文本执行：脚本里可能带 DELIMITER / GO 这类客户端指令，原样发过去会报错
         sendStmt({ begin: true, index: 0, total: 1, sql: statements[0] ?? sql })
-        const result = await runOne(a, statements[0] ?? sql, database)
+        // 单条语句走服务端离散分页：可分页 SELECT 首次只取第一页（limit=每页行数），
+        // 翻页经 query:page 按 offset/limit 取目标页替换显示；不可分页语句单页取回。
+        // 多语句不分页取页：后续语句可能已改变会话状态，重跑前面的 SELECT 会取错数据。
+        const result = await runOne(a, statements[0] ?? sql, database, true)
+        // 真实总行数不在这里同步 COUNT：结果先返回渲染层显示首屏，
+        // 渲染层随后经 query:count 异步 COUNT（普通 SELECT 独立连接并行）
+        // 回填 totalRowsExact / 总页数，计数中状态栏显示「共 … 条」。
+        // 同步 COUNT 会让大表/复杂查询的首屏被一次慢 COUNT 挡住；
+        // 依赖 USE/#temp/@变量/事务上下文的语句由 query:count 回落同会话串行。
         writeHistory(!result.error, result.rowCount, result.durationMs, result.error, result.affectedRows)
         // 单条语句也带一行清单：对单条 DELETE/UPDATE/INSERT 同样在「信息」页签
         // 记一行 `Affected rows: N`，DDL 记 `OK`。默认停在哪个页签由渲染进程按有无结果集决定
@@ -861,6 +936,74 @@ function registerIpc(): void {
     const key = sid ? `${id}::${sid}` : ''
     const target = (key && sessionAdapters.get(key)) || getAdapter(id)
     await target?.cancel()
+    // 独立 COUNT 连接上的在途计数一并取消：新执行/停止后旧 COUNT 不串话
+    const counting = key ? countInflight.get(key) : undefined
+    if (counting && counting !== target) await counting.cancel().catch(() => {})
+  })
+  /**
+   * 服务端离散分页取一页：offset=(page-1)*limit、limit=每页行数，
+   * 返回行替换当前页。只接受单条语句且适配器判定可分页；多语句/锁读/
+   * INTO 等直接报错，绝不重跑原语句冒充翻页。走标签专属会话，
+   * USE/#temp/@变量上下文与首次一致。limit 不传回落配置 pageSize。
+   */
+  handle('query:page', packOut(async (e, id: string, sql: string, database?: string, offset?: number, tabId?: string, limit?: number) => {
+    requireOwn(e)
+    const cfg = store.listConnections().find(c => c.id === id)
+    if (!cfg) throw userError(bi('连接不存在', 'Connection not found'))
+    const off = Math.floor(Number(offset))
+    if (!Number.isFinite(off) || off < 0 || off > 100000000) {
+      throw userError(bi('分页偏移不合法', 'Invalid page offset'))
+    }
+    const lim = limit == null
+      ? normalizeResultPageSize(store.settings().pageSize)
+      : Math.floor(Number(limit))
+    if (!(RESULT_PAGE_SIZES as readonly number[]).includes(lim)) {
+      throw userError(bi('每页行数不合法（只支持 50/100/200/500/1000/5000）', 'Invalid page size (only 50/100/200/500/1000/5000)'))
+    }
+    const statements = splitStatements(String(sql || ''), cfg.type)
+    if (statements.length !== 1) {
+      throw userError(bi('该语句不支持分页取页（多语句/锁读/INTO 等只能单页取回）',
+        'This statement does not support paged fetching (multi-statement/locking/INTO results are fetched as a single page)'))
+    }
+    const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
+    try {
+      return await a.queryPage(statements[0], database || undefined, off, lim)
+    } catch (err: any) {
+      throw userError(err?.message || String(err))
+    }
+  }))
+  /**
+   * 真实总行数 COUNT（自动 COUNT / 末页先 COUNT 再跳 / 「计算总数」按钮）。
+   * 爸爸决定 COUNT 不加开关、按现有规则自动数；普通 SELECT 走独立 COUNT
+   * 连接与翻页并行，不占查询会话队列。依赖会话上下文（未选库靠 USE 解析、
+   * @变量/#temp/临时表/会话变量、事务内未提交数据）回落标签会话串行。
+   * 失败返回 total=null + 原因，渲染层明示，不静默当总数未知假翻页。
+   */
+  handle('query:count', async (e, id: string, sql: string, database?: string, tabId?: string) => {
+    requireOwn(e)
+    const cfg = store.listConnections().find(c => c.id === id)
+    if (!cfg) throw userError(bi('连接不存在', 'Connection not found'))
+    const statements = splitStatements(String(sql || ''), cfg.type)
+    if (statements.length !== 1) {
+      return { total: null, error: bi('该语句不可安全计算总数（多语句），总页数未知', 'This statement cannot be counted safely (multi-statement); total pages unknown') }
+    }
+    const dialect = pagingDialectOf(cfg.type)
+    const key = tabId ? `${id}::${tabId}` : ''
+    const st = key ? sessionState.get(key) : undefined
+    // SQLite 是本地文件副本，独立适配器会读到旧数据，必须同会话
+    const needsSession = !dialect || dialect === 'sqlite' || !tabId || !!st?.inTx || !!st?.sessionBound
+      || countNeedsSession(statements[0], dialect, !!database)
+    if (needsSession) {
+      const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
+      return await a.countQueryRowsDetailed(statements[0], database || undefined)
+    }
+    const a = await ensureCountAdapter(id)
+    countInflight.set(key, a)
+    try {
+      return await a.countQueryRowsDetailed(statements[0], database || undefined)
+    } finally {
+      if (countInflight.get(key) === a) countInflight.delete(key)
+    }
   })
   // 标签关闭时释放它的专属会话（W10-4）
   handle('query:closeSession', (e, id: string, tabId: string) => {
@@ -1245,8 +1388,9 @@ function registerIpc(): void {
     // 0 = 不限制（设置里「不限制（谨慎）」），上限与选项面板的 500,000 对齐；
     // 之前用 `Number(n) || 5000` 会把 0 当成非法值悄悄改回 5000，选「不限制」实际不生效
     if (clean.maxRows != null) {
-      const n = Math.floor(Number(clean.maxRows))
-      clean.maxRows = Number.isFinite(n) && n >= 0 ? Math.min(500000, n) : 5000
+      clean.maxRows = clampMaxRowsSetting(clean.maxRows)
+      // 保存即确认当前值：手动改回 1000 后 rev=2，启动迁移不再把它改回 100000
+      clean.maxRowsRev = MAX_ROWS_REV
     }
     if (clean.pageSize != null) clean.pageSize = Math.min(10000, Math.max(1, Math.floor(Number(clean.pageSize) || 100)))
     store.saveSettings(clean)

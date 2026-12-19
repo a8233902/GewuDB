@@ -167,12 +167,31 @@ function zoomOnWheel(onZoom?: (size: number) => void): Extension {
   })
 }
 
+/**
+ * 扩展单例缓存（性能组 10）：主题/语言切换时 extensions 数组会重建，
+ * 此前每次都新建 chrome 主题、高亮、缩放扩展，CodeMirror 要对每个挂载的
+ * 编辑器做一次全量 reconfigure（keep-alive 下最多 9 个）。
+ * 颜色全部走 CSS 变量，明暗只差 chrome 的 dark 标志，所以 chrome 只需
+ * 深/浅两个单例来回换，其余扩展引用恒定，reconfigure 退化为近乎空操作。
+ * 语言切换不进 extensions（文案在调用时按当前语言取），天然不重建。
+ */
+const chromeDark = buildChrome(true)
+const chromeLight = buildChrome(false)
+const highlightExt = Prec.highest(syntaxHighlighting(highlight))
+const zoomCache = new WeakMap<Function, Extension>()
+const zoomNoop = zoomOnWheel(undefined)
+
 export function sqlEditorExtensions(dark: boolean, syntaxOff = false, onZoom?: (size: number) => void): Extension[] {
+  let zoom = zoomNoop
+  if (onZoom) {
+    zoom = zoomCache.get(onZoom) || zoomOnWheel(onZoom)
+    zoomCache.set(onZoom, zoom)
+  }
   // @uiw/react-codemirror 自带的默认高亮会在后面覆盖普通扩展，这里用最高优先级压住它
   return [
-    ...(syntaxOff ? [] : [Prec.highest(syntaxHighlighting(highlight))]),
-    buildChrome(dark),
+    ...(syntaxOff ? [] : [highlightExt]),
+    dark ? chromeDark : chromeLight,
     statementBand,
-    zoomOnWheel(onZoom)
+    zoom
   ]
 }

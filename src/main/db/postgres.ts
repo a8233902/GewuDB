@@ -1,7 +1,8 @@
 ﻿import { Pool, type PoolClient } from 'pg'
 import { log } from '../services/log'
 import { readFileSync } from 'node:fs'
-import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse, pgTriggerTimingEvent } from './base'
+import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse, pgTriggerTimingEvent, sortKeys, type QueryExecOptions } from './base'
+import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
@@ -35,10 +36,22 @@ function readFileSafe(p?: string): string | undefined {
 }
 
 export class PostgresAdapter extends BaseAdapter {
+  /** 服务端分页续取：LIMIT/OFFSET 改写 */
+  protected pagingDialect = 'postgres' as const
   private pool: Pool | null = null
   private active: PoolClient | null = null
   /** 本次查询的 backend pid，停止时只取消它，避免误杀同库其它会话 */
   private activePid: number | undefined
+
+  /** 建议值走连接池（不占查询窗口的专用 client、不污染 cancel 的 pid）；基类超时竞速兜底 */
+  override async distinctValuesFresh(database: string, table: string, column: string, limit = 300): Promise<string[]> {
+    const col = quoteIdent(column)
+    const n = Math.max(1, Math.min(1000, limit))
+    const r = await this.q<any>(
+      `SELECT DISTINCT ${col} AS v FROM ${quoteIdent(database)}.${quoteIdent(table)} WHERE ${col} IS NOT NULL ORDER BY 1 LIMIT ${n}`
+    )
+    return r.rows.map((x: any) => String(x.v ?? '')).filter(v => v !== '' && v !== 'null')
+  }
 
   async connect(): Promise<void> {
     this.pool = new Pool({
@@ -96,22 +109,25 @@ export class PostgresAdapter extends BaseAdapter {
     return r.rows.map(x => x.datname).filter(n => !SYSTEM_DBS.has(n))
   }
 
-  async listObjects(database: string): Promise<DbObject[]> {
-    const rel = await this.q<any>(
-      `SELECT c.relname AS name, c.relkind AS kind, obj_description(c.oid) AS comment
-       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f')
-       ORDER BY c.relname`, [database])
+  async listObjectsFresh(database: string): Promise<DbObject[]> {
+    // 表/视图与函数互不依赖，池上并行（原串行 2 轮）
+    const [rel, fns] = await Promise.all([
+      this.q<any>(
+        `SELECT c.relname AS name, c.relkind AS kind, obj_description(c.oid) AS comment
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f')
+         ORDER BY c.relname`, [database]),
+      this.q<any>(
+        `SELECT p.proname AS name, p.prokind AS kind FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = $1 AND p.prokind IN ('f','p') ORDER BY p.proname`, [database])
+    ])
     const out: DbObject[] = rel.rows.map((r: any) => ({
       kind: r.kind === 'v' || r.kind === 'm' ? 'view' : 'table',
       name: r.name,
       container: database,
       meta: { schema: database, comment: r.comment || '' }
     }))
-    const fns = await this.q<any>(
-      `SELECT p.proname AS name, p.prokind AS kind FROM pg_proc p
-       JOIN pg_namespace n ON n.oid = p.pronamespace
-       WHERE n.nspname = $1 AND p.prokind IN ('f','p') ORDER BY p.proname`, [database])
     for (const f of fns.rows) out.push({ kind: f.kind === 'p' ? 'procedure' : 'function', name: f.name, container: database })
     return out
   }
@@ -130,39 +146,26 @@ export class PostgresAdapter extends BaseAdapter {
     return map[base] || base
   }
 
-  async tableMeta(database: string, table: string): Promise<TableMeta> {
-    const cols = await this.q<any>(
-      `SELECT c.column_name, c.data_type, c.character_maximum_length, c.numeric_precision, c.numeric_scale,
-              c.is_nullable, c.column_default, c.ordinal_position, c.is_identity,
-              col_description(pgc.oid, c.ordinal_position) AS comment
-       FROM information_schema.columns c
-       JOIN pg_class pgc ON pgc.relname = c.table_name
-       JOIN pg_namespace pgn ON pgn.oid = pgc.relnamespace AND pgn.nspname = c.table_schema
-       WHERE c.table_schema = $1 AND c.table_name = $2
-       ORDER BY c.ordinal_position`, [database, table])
-    const columns: ColumnMeta[] = cols.rows.map((r: any) => ({
-      name: r.column_name,
-      type: this.typeText(r),
-      nullable: r.is_nullable === 'YES',
-      defaultValue: r.column_default ?? null,
-      primaryKey: false,
-      autoIncrement: r.is_identity === 'YES' || /nextval\(/.test(String(r.column_default || '')),
-      comment: r.comment || '',
-      ordinal: r.ordinal_position
-    }))
-
-    const pk = await this.q<any>(
-      `SELECT a.attname AS name FROM pg_index i
-       JOIN pg_class c ON c.oid = i.indrelid
-       JOIN pg_namespace n ON n.oid = c.relnamespace
-       JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
-       WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2`, [database, table])
-    const primaryKeys = pk.rows.map((r: any) => r.name as string)
-    for (const c of columns) if (primaryKeys.includes(c.name)) c.primaryKey = true
-
-    let indexes: IndexMeta[] = []
-    try {
-      const ix = await this.q<any>(
+  async tableMetaFresh(database: string, table: string): Promise<TableMeta> {
+    // 列/主键/索引/外键/类型 5 条互不依赖，池上并行（原串行 5 轮，视图再加 DDL 1 轮）
+    const empty = { rows: [] as any[] }
+    const [cols, pk, ix, fk, k] = await Promise.all([
+      this.q<any>(
+        `SELECT c.column_name, c.data_type, c.character_maximum_length, c.numeric_precision, c.numeric_scale,
+                c.is_nullable, c.column_default, c.ordinal_position, c.is_identity,
+                col_description(pgc.oid, c.ordinal_position) AS comment
+         FROM information_schema.columns c
+         JOIN pg_class pgc ON pgc.relname = c.table_name
+         JOIN pg_namespace pgn ON pgn.oid = pgc.relnamespace AND pgn.nspname = c.table_schema
+         WHERE c.table_schema = $1 AND c.table_name = $2
+         ORDER BY c.ordinal_position`, [database, table]),
+      this.q<any>(
+        `SELECT a.attname AS name FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+         WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2`, [database, table]),
+      this.q<any>(
         `SELECT i.relname AS name, ix.indisunique AS uniq, ix.indisprimary AS pk, a.attname AS col, k.ord
          FROM pg_index ix
          JOIN pg_class t ON t.oid = ix.indrelid
@@ -170,19 +173,9 @@ export class PostgresAdapter extends BaseAdapter {
          JOIN pg_namespace n ON n.oid = t.relnamespace
          JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
          JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
-         WHERE n.nspname = $1 AND t.relname = $2 ORDER BY i.relname, k.ord`, [database, table])
-      const map = new Map<string, IndexMeta>()
-      for (const r of ix.rows as any[]) {
-        let item = map.get(r.name)
-        if (!item) { item = { name: r.name, columns: [], unique: !!r.uniq, primary: !!r.pk }; map.set(r.name, item) }
-        item.columns.push(r.col)
-      }
-      indexes = [...map.values()]
-    } catch (e) { log.warn('postgres', e); /* ignore */ }
-
-    let foreignKeys: ForeignKeyMeta[] = []
-    try {
-      const fk = await this.q<any>(
+         WHERE n.nspname = $1 AND t.relname = $2 ORDER BY i.relname, k.ord`, [database, table]
+      ).catch(e => { log.warn('postgres', e); return empty }),
+      this.q<any>(
         `SELECT tc.constraint_name AS name, kcu.column_name AS col, ccu.table_name AS ref_table, ccu.column_name AS ref_col,
                 rc.delete_rule AS on_delete, rc.update_rule AS on_update, kcu.ordinal_position AS ord
          FROM information_schema.table_constraints tc
@@ -190,30 +183,43 @@ export class PostgresAdapter extends BaseAdapter {
          JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
          JOIN information_schema.referential_constraints rc ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
          WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 AND tc.table_name = $2
-         ORDER BY tc.constraint_name, kcu.ordinal_position`, [database, table])
-      const map = new Map<string, ForeignKeyMeta>()
-      for (const r of fk.rows as any[]) {
-        let item = map.get(r.name)
-        if (!item) { item = { name: r.name, columns: [], refTable: r.ref_table, refColumns: [], onDelete: r.on_delete, onUpdate: r.on_update }; map.set(r.name, item) }
-        item.columns.push(r.col)
-        item.refColumns.push(r.ref_col)
-      }
-      foreignKeys = [...map.values()]
-    } catch (e) { log.warn('postgres', e); /* ignore */ }
-
-    let kind: TableMeta['kind'] = 'table'
-    try {
-      const k = await this.q<any>(`SELECT relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2`, [database, table])
-      const rk = k.rows[0]?.relkind
-      if (rk === 'v' || rk === 'm') kind = 'view'
-    } catch (e) { log.warn('postgres', e); /* ignore */ }
-
+         ORDER BY tc.constraint_name, kcu.ordinal_position`, [database, table]
+      ).catch(e => { log.warn('postgres', e); return empty }),
+      this.q<any>(`SELECT relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2`, [database, table]
+      ).catch(e => { log.warn('postgres', e); return empty })
+    ])
+    const primaryKeys = pk.rows.map((r: any) => r.name as string)
+    const columns: ColumnMeta[] = cols.rows.map((r: any) => ({
+      name: r.column_name,
+      type: this.typeText(r),
+      nullable: r.is_nullable === 'YES',
+      defaultValue: r.column_default ?? null,
+      primaryKey: primaryKeys.includes(r.column_name),
+      autoIncrement: r.is_identity === 'YES' || /nextval\(/.test(String(r.column_default || '')),
+      comment: r.comment || '',
+      ordinal: r.ordinal_position
+    }))
+    const ixMap = new Map<string, IndexMeta>()
+    for (const r of ix.rows as any[]) {
+      let item = ixMap.get(r.name)
+      if (!item) { item = { name: r.name, columns: [], unique: !!r.uniq, primary: !!r.pk }; ixMap.set(r.name, item) }
+      item.columns.push(r.col)
+    }
+    const fkMap = new Map<string, ForeignKeyMeta>()
+    for (const r of fk.rows as any[]) {
+      let item = fkMap.get(r.name)
+      if (!item) { item = { name: r.name, columns: [], refTable: r.ref_table, refColumns: [], onDelete: r.on_delete, onUpdate: r.on_update }; fkMap.set(r.name, item) }
+      item.columns.push(r.col)
+      item.refColumns.push(r.ref_col)
+    }
+    const rk = k.rows[0]?.relkind
+    const kind: TableMeta['kind'] = rk === 'v' || rk === 'm' ? 'view' : 'table'
     let ddl = ''
     // 只有视图才走 objectDefinition；表 DDL 直接由列信息拼（objectDefinition 的表分支会回调
     // tableMeta，二者互相 await 会无限递归，把连接池占满 —— 与 SQL Server 同一个坑）
     if (kind === 'view') { try { ddl = await this.objectDefinition(database, 'view', table) } catch (e) { log.warn('postgres', e); /* ignore */ } }
     if (!ddl) ddl = this.buildCreateTable(database, table, columns, primaryKeys)
-    return { name: table, kind, columns, primaryKeys, indexes, foreignKeys, ddl }
+    return { name: table, kind, columns, primaryKeys, indexes: [...ixMap.values()], foreignKeys: [...fkMap.values()], ddl }
   }
 
   /** 由列/主键信息拼 CREATE TABLE（objectDefinition 的表分支共用） */
@@ -233,11 +239,13 @@ export class PostgresAdapter extends BaseAdapter {
   }
 
   /** 表属性：pg_class 统计 + 触发器；database 参数在本适配器里是 schema 名 */
-  override async tableProperties(database: string, table: string): Promise<TableProperties> {
-    const base = await super.tableProperties(database, table)
+  override async tablePropertiesFresh(database: string, table: string): Promise<TableProperties> {
     const num = (v: any) => (v === null || v === undefined || v === '' ? undefined : Number(v))
-    try {
-      const r = await this.q<any>(
+    const empty = { rows: [] as any[] }
+    // 基础信息（共享 tableMeta 缓存）/ 统计 / 触发器三路并行
+    const [base, stats, trgs] = await Promise.all([
+      super.tablePropertiesFresh(database, table),
+      this.q<any>(
         `SELECT c.reltuples::bigint AS rows_est,
                 pg_total_relation_size(c.oid) AS total_size,
                 pg_relation_size(c.oid) AS data_size,
@@ -247,32 +255,34 @@ export class PostgresAdapter extends BaseAdapter {
          FROM pg_class c
          JOIN pg_namespace n ON n.oid = c.relnamespace
          LEFT JOIN pg_am am ON am.oid = c.relam
-         WHERE n.nspname = $1 AND c.relname = $2`, [database, table])
-      const row: any = r.rows[0]
-      if (row) {
-        base.rowCount = num(row.rows_est) !== undefined && Number(row.rows_est) >= 0 ? Number(row.rows_est) : undefined
-        base.totalSize = num(row.total_size)
-        base.dataSize = num(row.data_size)
-        base.indexSize = num(row.index_size)
-        base.comment = row.comment || undefined
-        base.engine = row.engine || undefined
-      }
-    } catch (e) { log.warn('postgres', e); /* ignore */ }
-    try {
-      const r = await this.q<any>(
+         WHERE n.nspname = $1 AND c.relname = $2`, [database, table]
+      ).catch(e => { log.warn('postgres', e); return empty }),
+      this.q<any>(
         `SELECT t.tgname AS name, t.tgtype AS tgtype, pg_get_triggerdef(t.oid) AS def
          FROM pg_trigger t
          JOIN pg_class c ON c.oid = t.tgrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal
-         ORDER BY t.tgname`, [database, table])
-      base.triggers = r.rows.map((x: any) => ({ name: x.name, ...pgTriggerTimingEvent(x.tgtype), statement: x.def || '' }))
+         ORDER BY t.tgname`, [database, table]
+      ).catch(e => { log.warn('postgres', e); return null })
+    ])
+    const row: any = stats.rows[0]
+    if (row) {
+      base.rowCount = num(row.rows_est) !== undefined && Number(row.rows_est) >= 0 ? Number(row.rows_est) : undefined
+      base.totalSize = num(row.total_size)
+      base.dataSize = num(row.data_size)
+      base.indexSize = num(row.index_size)
+      base.comment = row.comment || undefined
+      base.engine = row.engine || undefined
+    }
+    if (trgs) {
+      base.triggers = trgs.rows.map((x: any) => ({ name: x.name, ...pgTriggerTimingEvent(x.tgtype), statement: x.def || '' }))
       base.supported.triggers = true
-    } catch (e) { log.warn('postgres', e); /* ignore */ }
+    }
     return base
   }
 
-  async query(sqlText: string, database?: string): Promise<QueryResult> {
+  async queryFresh(sqlText: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
     // 用专用 client 执行查询并记录其 backend pid，使「停止」只取消本次查询
     if (!this.pool) throw new Error(bi('连接未建立', 'Not connected'))
@@ -282,13 +292,22 @@ export class PostgresAdapter extends BaseAdapter {
       if (database && database !== this.currentDb()) await client.query(`SET search_path TO ${quoteIdent(database)}`)
       const pidRows = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
       this.activePid = pidRows.rows[0]?.pid
-      const r: any = await client.query(sqlText)
-      if (Array.isArray(r.rows) && r.rows.length) return makeResult(r.rows, t0, { maxRows: this.maxRowsLimit, columnTypes: typesOfPgFields(r.fields) })
+      // 分页取数：可分页 SELECT 改写成 LIMIT 1001 OFFSET n 只取一批，不可分页回落总上限
+      const plan = opts?.paged ? await this.planPageAsync(sqlText, database, opts.offset || 0, opts.limit) : null
+      const r: any = await client.query(plan ? plan.sql : sqlText)
+      if (Array.isArray(r.rows) && r.rows.length) {
+        const res = makeResult(r.rows, t0, {
+          maxRows: plan ? plan.fetch : this.maxRowsLimit,
+          homogeneous: true,
+          columnTypes: typesOfPgFields(r.fields)
+        })
+        return plan ? this.finalizePaged(res, plan, opts?.offset || 0) : res
+      }
       const affected = r.rowCount ?? 0
       // SELECT 命中 0 行：r.rows 为空但仍有 fields，表头照样能显示列名和类型
       const empty = makeResult([], t0, { affectedRows: affected, info: bi(`${affected} 行受影响`, `${affected} row(s) affected`), columnTypes: typesOfPgFields(r.fields) })
       if (!affected && Array.isArray(r.fields) && r.fields.length) empty.columns = r.fields.map((f: any) => f.name)
-      return empty
+      return plan ? this.finalizePaged(empty, plan, opts?.offset || 0) : empty
     } finally {
       this.activePid = undefined
       this.active = null
@@ -300,7 +319,6 @@ export class PostgresAdapter extends BaseAdapter {
   async page(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
     const table = `${quoteIdent(opts.database)}.${quoteIdent(opts.table)}`
-    // 文本类运算符走 CAST(col AS TEXT) ILIKE；= > < 等不转类型，由服务端按列类型推断参数类型
     const w = buildWhere(
       opts.conditions,
       { quote: f => quoteIdent(f), ph: i => `$${i + 1}`, like: 'ILIKE', text: col => `CAST(${col} AS TEXT)` },
@@ -313,24 +331,46 @@ export class PostgresAdapter extends BaseAdapter {
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
     const sortSql = orderBySql(opts, s => quoteIdent(s))
     const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
-    // 裸表浏览读 pg_class.reltuples（ANALYZE 后的估算行数，毫秒级）；筛选时才 COUNT(*)
     const plain = isPlainBrowse(opts)
-    let total = 0
-    let totalEstimated = false
-    if (plain) {
-      const est = await this.q<any>(
-        `SELECT c.reltuples::bigint AS c FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p','m','v') LIMIT 1`,
-        [opts.database, opts.table]
-      )
-      const c = est.rows[0]?.c
-      if (c != null && Number(c) > 0) { total = Number(c); totalEstimated = true }
+    const rowsSql = async (): Promise<string> => {
+      if (offset >= DEEP_OFFSET) {
+        const pk = await this.pkForPage(opts.database, opts.table)
+        const dj = deferredJoinSql({
+          tableRef: table, pkCols: pk, whereSql, sorts: sortKeys(opts),
+          quote: c => quoteIdent(c), offset, limit: opts.pageSize, dialect: 'limit'
+        })
+        if (dj) return dj
+      }
+      return `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`
     }
-    if (!plain || total <= 0) {
-      const count = await this.q<any>(`SELECT COUNT(*)::bigint AS c FROM ${table}${whereSql}`, params)
-      total = Number(count.rows[0]?.c || 0)
+    // 计数与取页并行；筛选计数 15s 缓存（翻页不再每页全表 COUNT）；
+    // 裸表读 reltuples 估算，无效才回退精确计数
+    const countTask = plain
+      ? this.q<any>(
+          `SELECT c.reltuples::bigint AS c FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p','m','v') LIMIT 1`,
+          [opts.database, opts.table]
+        ).then(est => {
+          const c = est.rows[0]?.c
+          return c != null && Number(c) > 0 ? { total: Number(c), estimated: true } : null
+        })
+      : this.cachedCount(opts.database, opts.table, whereSql + JSON.stringify(params), async () => {
+          const count = await this.q<any>(`SELECT COUNT(*)::bigint AS c FROM ${table}${whereSql}`, params)
+          return Number(count.rows[0]?.c || 0)
+        }).then(total => ({ total, estimated: false }))
+    const [counted, r] = await Promise.all([
+      countTask,
+      rowsSql().then(sql => this.q<any>(sql, params))
+    ])
+    let total = counted?.total ?? 0
+    let totalEstimated = counted?.estimated ?? false
+    if (!counted) {
+      total = await this.cachedCount(opts.database, opts.table, 'plain', async () => {
+        const count = await this.q<any>(`SELECT COUNT(*)::bigint AS c FROM ${table}`, [])
+        return Number(count.rows[0]?.c || 0)
+      })
+      totalEstimated = false
     }
-    const r = await this.q<any>(`SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`, params)
     const res = makeResult(r.rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
     return { ...res, total, totalEstimated }
   }
@@ -342,7 +382,7 @@ export class PostgresAdapter extends BaseAdapter {
     return v
   }
 
-  async insert(database: string, table: string, row: Record<string, any>) {
+  async insertFresh(database: string, table: string, row: Record<string, any>) {
     const keys = Object.keys(row)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
     const sql = `INSERT INTO ${quoteIdent(database)}.${quoteIdent(table)} (${keys.map(k => quoteIdent(k)).join(',')}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(',')})`
@@ -352,7 +392,7 @@ export class PostgresAdapter extends BaseAdapter {
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async insertMany(database: string, table: string, rows: Record<string, any>[]) {
+  async insertManyFresh(database: string, table: string, rows: Record<string, any>[]) {
     if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
     if (!this.pool) return { ok: false, message: bi('连接未建立', 'Not connected') }
     const keys: string[] = []
@@ -381,7 +421,7 @@ export class PostgresAdapter extends BaseAdapter {
     } finally { c.release() }
   }
 
-  async update(database: string, table: string, key: RowKey, row: Record<string, any>) {
+  async updateFresh(database: string, table: string, key: RowKey, row: Record<string, any>) {
     const keys = Object.keys(row)
     const kk = Object.keys(key)
     if (!keys.length) return { ok: false, message: bi('没有可更新的字段', 'No updatable columns') }
@@ -395,7 +435,7 @@ export class PostgresAdapter extends BaseAdapter {
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
-  async remove(database: string, table: string, key: RowKey) {
+  async removeFresh(database: string, table: string, key: RowKey) {
     const kk = Object.keys(key)
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
     const params: any[] = []
@@ -416,29 +456,29 @@ export class PostgresAdapter extends BaseAdapter {
   }
 
   // ——— DDL ———
-  async createDatabase(name: string): Promise<void> { await this.q(`CREATE DATABASE ${quoteIdent(name)}`, [], 'postgres') }
-  async dropDatabase(name: string): Promise<void> {
+  async createDatabaseFresh(name: string): Promise<void> { await this.q(`CREATE DATABASE ${quoteIdent(name)}`, [], 'postgres') }
+  async dropDatabaseFresh(name: string): Promise<void> {
     await this.q(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, [name], 'postgres')
     await this.q(`DROP DATABASE ${quoteIdent(name)}`, [], 'postgres')
   }
-  async createObject(database: string, kind: string, name: string): Promise<void> {
+  async createObjectFresh(database: string, kind: string, name: string): Promise<void> {
     if (kind !== 'table') throw new Error(bi('请使用 SQL 编辑器创建该对象', 'Use the SQL editor to create this object'))
     await this.q(`CREATE TABLE ${quoteIdent(database)}.${quoteIdent(name)} (id BIGSERIAL PRIMARY KEY)`, [], database)
   }
-  async dropObject(database: string, kind: string, name: string): Promise<void> {
+  async dropObjectFresh(database: string, kind: string, name: string): Promise<void> {
     const kw = kind === 'view' ? 'VIEW' : kind === 'procedure' ? 'PROCEDURE' : kind === 'function' ? 'FUNCTION' : 'TABLE'
     await this.q(`DROP ${kw} IF EXISTS ${quoteIdent(database)}.${quoteIdent(name)} CASCADE`, [], database)
   }
-  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> {
+  async renameObjectFresh(database: string, kind: string, oldName: string, newName: string): Promise<void> {
     const kw = kind === 'view' ? 'VIEW' : 'TABLE'
     await this.q(`ALTER ${kw} ${quoteIdent(database)}.${quoteIdent(oldName)} RENAME TO ${quoteIdent(newName)}`, [], database)
   }
-  async truncateObject(database: string, kind: string, name: string): Promise<void> {
+  async truncateObjectFresh(database: string, kind: string, name: string): Promise<void> {
     if (kind !== 'table') throw new Error(bi('仅支持清空数据表', 'Only tables can be truncated'))
     await this.q(`TRUNCATE TABLE ${quoteIdent(database)}.${quoteIdent(name)}`, [], database)
   }
 
-  async createTableWithColumns(database: string, table: string, columns: ColumnDef[]): Promise<string[]> {
+  async createTableWithColumnsFresh(database: string, table: string, columns: ColumnDef[]): Promise<string[]> {
     if (!columns.length) throw new Error(bi('至少需要一个字段', 'At least one column is required'))
     const q = (s: string) => quoteIdent(s, '"')
     const serial = (t: string) => /^bigint/i.test(t) ? 'BIGSERIAL' : /^smallint/i.test(t) ? 'SMALLSERIAL' : 'SERIAL'
@@ -452,7 +492,7 @@ export class PostgresAdapter extends BaseAdapter {
     return [sql]
   }
 
-  async alterTable(database: string, table: string, plan: TableDesignPlan): Promise<string[]> {
+  async alterTableFresh(database: string, table: string, plan: TableDesignPlan): Promise<string[]> {
     const q = (s: string) => quoteIdent(s, '"')
     const full = `${q(database)}.${q(table)}`
     const stmts: string[] = []
@@ -465,7 +505,7 @@ export class PostgresAdapter extends BaseAdapter {
       stmts.push(c.defaultValue ? `ALTER TABLE ${full} ALTER COLUMN ${q(c.name)} SET DEFAULT ${c.defaultValue}` : `ALTER TABLE ${full} ALTER COLUMN ${q(c.name)} DROP DEFAULT`)
     }
     if (plan.primaryKey) {
-      const current = await this.tableMeta(database, table)
+      const current = await this.tableMetaFresh(database, table)
       const next = plan.primaryKey.filter(Boolean)
       if (next.join(',') !== current.primaryKeys.join(',')) {
         if (current.primaryKeys.length) stmts.push(`ALTER TABLE ${full} DROP CONSTRAINT ${q(`${table}_pkey`)}`)
@@ -492,18 +532,18 @@ export class PostgresAdapter extends BaseAdapter {
     return this.buildCreateTable(database, name, meta.columns, meta.primaryKeys)
   }
 
-  async createIndex(database: string, table: string, index: IndexMeta): Promise<string> {
+  async createIndexFresh(database: string, table: string, index: IndexMeta): Promise<string> {
     const q = (s: string) => quoteIdent(s, '"')
     const sql = `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${q(index.name)} ON ${q(database)}.${q(table)} (${index.columns.map(q).join(', ')})`
     await this.q(sql, [], database)
     return sql
   }
-  async dropIndex(database: string, table: string, name: string): Promise<string> {
+  async dropIndexFresh(database: string, table: string, name: string): Promise<string> {
     const sql = `DROP INDEX ${quoteIdent(database)}.${quoteIdent(name)}`
     await this.q(sql, [], database)
     return sql
   }
-  async addForeignKey(database: string, table: string, fk: ForeignKeyMeta): Promise<string> {
+  async addForeignKeyFresh(database: string, table: string, fk: ForeignKeyMeta): Promise<string> {
     const q = (s: string) => quoteIdent(s, '"')
     const sql = `ALTER TABLE ${q(database)}.${q(table)} ADD CONSTRAINT ${q(fk.name)} FOREIGN KEY (${fk.columns.map(q).join(', ')}) `
       + `REFERENCES ${q(database)}.${q(fk.refTable)} (${fk.refColumns.map(q).join(', ')})`
@@ -512,7 +552,7 @@ export class PostgresAdapter extends BaseAdapter {
     await this.q(sql, [], database)
     return sql
   }
-  async dropForeignKey(database: string, table: string, name: string): Promise<string> {
+  async dropForeignKeyFresh(database: string, table: string, name: string): Promise<string> {
     const q = (s: string) => quoteIdent(s, '"')
     const sql = `ALTER TABLE ${q(database)}.${q(table)} DROP CONSTRAINT ${q(name)}`
     await this.q(sql, [], database)
@@ -534,28 +574,30 @@ export class PostgresAdapter extends BaseAdapter {
   async serverStatus(): Promise<ServerStatusItem[]> {
     const out: ServerStatusItem[] = []
     try {
-      const v = await this.q<any>(`SELECT version() AS v, current_database() AS db, pg_size_pretty(pg_database_size(current_database())) AS size`)
+      const [v, s, a, t] = await Promise.all([
+        this.q<any>(`SELECT version() AS v, current_database() AS db, pg_size_pretty(pg_database_size(current_database())) AS size`),
+        this.q<any>(
+          `SELECT COUNT(*)::int AS sessions,
+                  COUNT(*) FILTER (WHERE state = 'active')::int AS active,
+                  COUNT(*) FILTER (WHERE state = 'idle')::int AS idle,
+                  COUNT(*) FILTER (WHERE wait_event_type IS NOT NULL)::int AS waiting
+           FROM pg_stat_activity WHERE datname = current_database()`),
+        this.q<any>(
+          `SELECT pid, usename, state, wait_event_type,
+                  EXTRACT(EPOCH FROM (now() - query_start))::int AS secs, LEFT(query, 80) AS q
+           FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+           ORDER BY query_start LIMIT 20`),
+        this.q<any>(
+          `SELECT relname AS name, n_live_tup::bigint AS rows, pg_size_pretty(pg_total_relation_size(relid)) AS size
+           FROM pg_stat_user_tables ORDER BY n_live_tup DESC LIMIT 15`)
+      ])
       out.push({ key: 'version', value: String(v.rows[0]?.v || '').split(' ').slice(0, 2).join(' '), group: 'Server' })
       out.push({ key: 'database', value: String(v.rows[0]?.db || '-'), group: 'Server' })
       out.push({ key: 'database_size', value: String(v.rows[0]?.size || '-'), group: 'Storage' })
-      const s = await this.q<any>(
-        `SELECT COUNT(*)::int AS sessions,
-                COUNT(*) FILTER (WHERE state = 'active')::int AS active,
-                COUNT(*) FILTER (WHERE state = 'idle')::int AS idle,
-                COUNT(*) FILTER (WHERE wait_event_type IS NOT NULL)::int AS waiting
-         FROM pg_stat_activity WHERE datname = current_database()`)
       for (const [k, val] of Object.entries(s.rows[0] || {})) out.push({ key: k, value: String(val), group: 'Sessions' })
-      const a = await this.q<any>(
-        `SELECT pid, usename, state, wait_event_type, 
-                EXTRACT(EPOCH FROM (now() - query_start))::int AS secs, LEFT(query, 80) AS q
-         FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
-         ORDER BY query_start LIMIT 20`)
       for (const row of a.rows as any[]) {
         out.push({ key: `${row.pid} · ${row.usename || '-'}`, value: `${row.state || ''}${row.wait_event_type ? '/' + row.wait_event_type : ''} · ${row.secs}s · ${row.q || ''}`, group: 'Activity' })
       }
-      const t = await this.q<any>(
-        `SELECT relname AS name, n_live_tup::bigint AS rows, pg_size_pretty(pg_total_relation_size(relid)) AS size
-         FROM pg_stat_user_tables ORDER BY n_live_tup DESC LIMIT 15`)
       for (const row of t.rows as any[]) out.push({ key: `${row.name}`, value: `${row.rows} rows · ${row.size}`, group: 'Top tables' })
     } catch (e: any) { out.push({ key: 'error', value: e?.message || String(e), group: 'Error' }) }
     return out

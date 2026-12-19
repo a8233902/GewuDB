@@ -36,9 +36,15 @@ type StatusInfo = {
   /** 只读的具体原因（鼠标悬停在状态栏「只读」上时显示，说明为什么不能改） */
   roWhy?: string
   running?: boolean
+  /** 查询结果分页（底部状态栏右侧）：当前页 / 每页条数（=配置 pageSize）/ 总页数（真实总数未知时 undefined，不冒充） */
   page?: number
   pageSize?: number
   pageCount?: number
+  /** 取页 / COUNT 中：状态栏分页控件禁用，防重复点击 */
+  pageBusy?: boolean
+  canPrev?: boolean
+  canNext?: boolean
+  canLast?: boolean
   pending?: number
 }
 
@@ -62,6 +68,9 @@ type State = {
   objectSel: { connId: string; db: string; category: string; name: string } | null
   setObjectSel: (v: State['objectSel']) => void
   settings: AppSettings
+  /** 设置已从主进程载入（区分启动载入与之后在选项里改设置） */
+  settingsLoaded: boolean
+  markSettingsLoaded: () => void
   infoOpen: boolean
   infoTarget: { connId: string; database: string; table: string } | null
   /** 会话级界面状态（不写入设置文件） */
@@ -94,20 +103,14 @@ type State = {
   pendingInsert: { tabId: string; text: string; token: number } | null
   requestInsert: (text: string, tabId?: string) => void
   clearPendingInsert: () => void
-  /** toast 的文本落点：状态栏一行（历史入口）+ 右下角独立浮层堆叠 */
+  /** toast 的文本落点：状态栏一行 + 右下角独立浮层堆叠 */
   notice: { text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number } | null
   /** 右下角 toast 浮层队列（最多 3 条；错误停留 12s，成功 3s，可手动关闭/复制） */
   toasts: Array<{ text: string; kind: 'ok' | 'err' | 'info'; id: number; at: number }>
   dismissToast: (id: number) => void
-  /** 消息历史浮层开关（状态栏隐藏时由 toast 区的历史按钮打开，仍可回看） */
-  msgHistoryOpen: boolean
-  setMsgHistoryOpen: (open: boolean) => void
-  /** 消息历史：状态栏提示 4 秒消失，这里保留最近 50 条供回看（含取消/失败等提示） */
-  noticeHistory: Array<{ text: string; kind: 'ok' | 'err' | 'info'; at: number }>
   /** 复制成功浮层：与状态栏 notice 并存，自动淡出 */
   copyToast: { id: number; text: string } | null
   flashCopyToast: (text: string) => void
-  clearNoticeHistory: () => void
   // actions
   setConnections: (c: ConnectionConfig[]) => void
   setConnectedIds: (ids: string[]) => void
@@ -160,7 +163,7 @@ export const useStore = create<State>((set) => ({
   treeSel: null,
   objectSel: null,
   settings: {
-    theme: 'dark', language: 'zh', maxRows: 5000, pageSize: 100, autoComplete: true, showRowNumbers: true,
+    theme: 'dark', language: 'zh', maxRows: 100000, maxRowsRev: 2, pageSize: 100, autoComplete: true, showRowNumbers: true,
     minimizeToTray: true, notifyOnFailure: true, autoCheckUpdate: true,
     accent: 'auto', palette: 'pearl', uiFont: '', radius: 'default', density: 'default', uiScale: 1,
     fontSmoothing: true, selectStyle: 'soft', colorTabs: false, motion: true,
@@ -186,9 +189,6 @@ export const useStore = create<State>((set) => ({
   notice: null,
   toasts: [],
   dismissToast: id => set(s => ({ toasts: s.toasts.filter(x => x.id !== id) })),
-  msgHistoryOpen: false,
-  setMsgHistoryOpen: open => set({ msgHistoryOpen: open }),
-  noticeHistory: [],
   copyToast: null,
   flashCopyToast: (text) => {
     const id = Date.now() + Math.random()
@@ -280,6 +280,8 @@ export const useStore = create<State>((set) => ({
     const active = activeTab && uniq.some(t => t.id === activeTab) ? activeTab : (uniq[uniq.length - 1]?.id || null)
     return { tabs: uniq, activeTab: active, statusByTab: {} }
   }),
+  settingsLoaded: false,
+  markSettingsLoaded: () => set(s => (s.settingsLoaded ? s : { settingsLoaded: true })),
   setSettings: settings => set({ settings }),
   // 右侧「对象信息」常驻，只切换展示的目标对象
   setInfo: (_open, infoTarget) => set(s => ({ infoOpen: true, infoTarget: infoTarget || s.infoTarget })),
@@ -325,7 +327,7 @@ export const useStore = create<State>((set) => ({
     return { favorites: list }
   }),
   clearFavorites: () => set(() => { try { localStorage.setItem('gewudb.favorites', '[]') } catch { /* ignore */ } return { favorites: [] } }),
-  // toast 三处落点：右下角浮层（主反馈，独立于状态栏开关）+ 状态栏一行 + 消息历史（可回看）。
+  // toast 两处落点：右下角浮层（主反馈，独立于状态栏开关）+ 状态栏一行。
   // 错误停留 12s 并可手动关闭/复制原文，成功 3s、提示 4s；浮层最多堆 3 条，
   // 溢出时先挤掉最旧的非错误条，错误不被成功提示顶掉。
   toast: (text, kind = 'info') => {
@@ -342,8 +344,7 @@ export const useStore = create<State>((set) => ({
       }
       return {
         notice: entry,
-        toasts,
-        noticeHistory: [...s.noticeHistory, { text: entry.text, kind, at: entry.at }].slice(-50)
+        toasts
       }
     })
     const life = kind === 'err' ? 12000 : kind === 'ok' ? 3000 : 4000
@@ -352,7 +353,6 @@ export const useStore = create<State>((set) => ({
       toasts: s.toasts.filter(x => x.id !== id)
     })), life)
   },
-  clearNoticeHistory: () => set({ noticeHistory: [] }),
 }))
 
 export const metaKey = (connId: string, db: string) => `${connId}::${db}`

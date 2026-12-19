@@ -45,7 +45,7 @@ function SaveSplit({ disabled, onSave, onClear, savedLabel }: {
   }, [open])
   return <div className="nbd-split" ref={ref}>
     <button className="nbd-btn" disabled={disabled} onClick={onSave} title={savedLabel}>{t('保存')}</button>
-    <button className="nbd-btn nbd-caret" disabled={disabled} onClick={() => setOpen(v => !v)} aria-label="more">▾</button>
+    <button className="nbd-btn nbd-caret" disabled={disabled} onClick={() => setOpen(v => !v)} aria-label="more" aria-haspopup="menu" aria-expanded={open}><Icon name="chevronDown" size={14} strokeWidth={2.4} /></button>
     {open && <div className="nbd-menu">
       <div className="nbd-menu-item" onClick={() => { onSave(); setOpen(false) }}>{t('保存为默认配置')}</div>
       <div className="nbd-menu-item" onClick={() => { onClear(); setOpen(false) }}>{t('清除已保存配置')}</div>
