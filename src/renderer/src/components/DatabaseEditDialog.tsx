@@ -13,7 +13,7 @@ export function DatabaseEditDialog({ connId, db, onClose, onSaved }: {
   onClose: () => void
   onSaved: (message: string) => void
 }) {
-  const { t, m, friendly } = useI18n()
+  const { t, friendly } = useI18n()
   useEscClose(onClose)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)

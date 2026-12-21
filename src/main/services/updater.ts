@@ -1,5 +1,10 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { bi } from '../../shared/i18n'
 import type { UpdateCheckResult } from '../../shared/types'
+import { configDir } from './paths'
+import { log } from './log'
+import { isGeoCacheFresh, effectiveManifestVersion } from '../../shared/batchL'
 
 /**
  * 检查更新：请求内置的更新清单地址（写死，客户端不提供配置项），把结果与本机版本比对。
@@ -40,14 +45,47 @@ const GEO_PROBES: Array<{ url: string; parse: (body: string) => boolean }> = [
   { url: 'https://ipinfo.io/json', parse: body => JSON.parse(body)?.country === 'CN' }
 ]
 
+/**
+ * L6：地理探测结果缓存 24h（落盘 config/update-geo.json，只存 cn 布尔+时间，
+ * 不存 IP）。探测会向第三方暴露 IP 与使用时点，缓存后同一天内重复检查更新不再外发；
+ * 缓存读写失败静默回落到实时探测，绝不阻塞更新检查。
+ */
+interface GeoCache { cn: boolean; at: number }
+let geoMem: GeoCache | null = null
+function readGeoCache(): GeoCache | null {
+  if (geoMem && isGeoCacheFresh(geoMem.at)) return geoMem
+  try {
+    const f = join(configDir(), 'update-geo.json')
+    if (!existsSync(f)) return null
+    const d = JSON.parse(readFileSync(f, 'utf8')) as Partial<GeoCache>
+    if (typeof d.cn === 'boolean' && typeof d.at === 'number' && isGeoCacheFresh(d.at)) {
+      geoMem = { cn: d.cn, at: d.at }
+      return geoMem
+    }
+  } catch (e) { log.warn('updater', e) }
+  return null
+}
+function writeGeoCache(cn: boolean): void {
+  geoMem = { cn, at: Date.now() }
+  try {
+    const dir = configDir()
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'update-geo.json'), JSON.stringify(geoMem), 'utf8')
+  } catch (e) { log.warn('updater', e) }
+}
+
 async function isChinaIp(): Promise<boolean | null> {
+  const cached = readGeoCache()
+  if (cached) return cached.cn
   for (const probe of GEO_PROBES) {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 3_000)
     try {
       const res = await fetch(probe.url, { signal: ctrl.signal, headers: { 'User-Agent': 'GewuDB' } })
       if (!res.ok) continue
-      return probe.parse(await res.text())
+      const cn = probe.parse(await res.text())
+      writeGeoCache(cn)
+      return cn
     } catch {
       // 探测失败（超时 / 解析不了 / 该服务在本网络不可达）→ 换下一个
     } finally {
@@ -57,7 +95,7 @@ async function isChinaIp(): Promise<boolean | null> {
   return null
 }
 
-type AnyObj = Record<string, any>
+type AnyObj = Record<string, unknown>
 
 /** 取第一个存在的字符串字段；值不是字符串时转字符串（数字版本号也接受） */
 const pick = (o: AnyObj, keys: string[]): string => {
@@ -96,11 +134,11 @@ export function compareVersion(a: string, b: string): number {
 }
 
 /** 从接口返回值里解析出最新版本号；兼容直接返回字符串 / 数组的常见写法 */
-function parseLatest(data: any): string {
+function parseLatest(data: unknown): string {
   if (typeof data === 'string') return normVersion(data)
   if (Array.isArray(data)) return parseLatest(data[0])
   if (!data || typeof data !== 'object') return ''
-  return normVersion(pick(data, ['version', 'latest', 'latestVersion', 'tag_name', 'tag', 'name']))
+  return normVersion(pick(data as AnyObj, ['version', 'latest', 'latestVersion', 'tag_name', 'tag', 'name']))
 }
 
 /** 清单内容不合规（HTTP 非 2xx / 非 JSON / 无版本号）时抛出，文案已本地化 */
@@ -117,13 +155,13 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
     })
     if (!res.ok) throw new ManifestError(bi(`更新接口返回 HTTP ${res.status}`, `Update endpoint returned HTTP ${res.status}`))
     const text = await res.text()
-    let data: any
+    let data: unknown
     try { data = JSON.parse(text) } catch { throw new ManifestError(bi('更新接口返回的不是合法 JSON', 'Update endpoint did not return valid JSON')) }
 
-    const latest = parseLatest(data)
-    if (!latest) throw new ManifestError(bi('更新接口未返回版本号（需要 version 字段）', 'Update endpoint returned no version (needs a version field)'))
+    const manifestLatest = parseLatest(data)
+    if (!manifestLatest) throw new ManifestError(bi('更新接口未返回版本号（需要 version 字段）', 'Update endpoint returned no version (needs a version field)'))
 
-    const d = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+    const d: AnyObj = data && typeof data === 'object' && !Array.isArray(data) ? data as AnyObj : {}
     // 按本次命中的清单源选下载页：国内清单用 urlCn，境外清单用 urlGlobal，都没有再回退通用 url
     const cnSource = url === MANIFEST_URLS.cn
     const downloadUrl = pick(d,
@@ -142,6 +180,10 @@ async function fetchManifest(url: string, current: string, ignored?: string): Pr
     const notes = pick(d, ['notes', 'releaseNotes', 'changelog', 'body', 'description'])
     const publishedAt = pick(d, ['publishedAt', 'published_at', 'date'])
 
+    // L6：清单 version 与安装包文件名版本不一致时取较大者（如 version=1.0.0
+    // 配 GewuDB-Setup-1.0.3.exe），避免老用户查不到更新；一致时无影响
+    const latest = effectiveManifestVersion(manifestLatest, fileName || fileUrl, compareVersion)
+    if (latest !== manifestLatest) log.warn('updater', `清单版本 ${manifestLatest} 与安装包文件版本不一致，按 ${latest} 判断更新`)
     const newer = compareVersion(latest, current) > 0
     const isIgnored = newer && !!ignored && compareVersion(latest, ignored) <= 0
     return {

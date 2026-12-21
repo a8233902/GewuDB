@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { EmptyState } from './EmptyState'

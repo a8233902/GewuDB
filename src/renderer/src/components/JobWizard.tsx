@@ -1,10 +1,10 @@
-﻿import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Icon, dbLabel, dbGlyph } from './Icon'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
-import type { JobConfig, JobProgress, ConnectionConfig, DbObject, SyncPreview, FieldMapping, ImportInspection } from '@shared/types'
+import type { JobConfig, JobProgress, DbObject, SyncPreview, FieldMapping, ImportInspection } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
 import { exportExt, rememberExportFormat, type AnyExportFormat } from './ExportFormatMenu'
 import { AsyncButton } from './AsyncButton'
@@ -44,7 +44,6 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJ
   const [deleteExtra, setDeleteExtra] = useState(true)
   const [syncCols, setSyncCols] = useState('')
   const [preview, setPreview] = useState<SyncPreview | null>(null)
-  const [pickCols, setPickCols] = useState<string[]>([])
   const [mapping, setMapping] = useState<FieldMapping[]>([])
   const [mapInfo, setMapInfo] = useState<ImportInspection | null>(null)
   const [exportCols, setExportCols] = useState<string[] | null>(null)
@@ -99,7 +98,6 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJ
       .catch(() => { setTableCols([]); setExportCols(null) })
   }, [kind, sourceConn, sourceDb, sourceTable])
 
-  const conn = connections.find(c => c.id === sourceConn)
   const tables = objects.filter(o => o.kind === 'table' || o.kind === 'collection' || o.kind === 'view')
 
   const buildConfig = (): JobConfig => {
@@ -138,7 +136,6 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJ
         options: { keys: syncKeys.split(',').map(s => s.trim()).filter(Boolean), where: syncWhere.trim() || undefined, columns: syncCols.split(',').map(s => s.trim()).filter(Boolean), updateExisting }
       })
       setPreview(r)
-      setPickCols(r.columns)
     } catch (e: any) { toast(t('预览失败：{msg}', { msg: m(e?.message) }), 'err') }
     finally { setBusy(false) }
   }

@@ -3,9 +3,12 @@ import { createClient } from 'redis'
 import type { RedisClientType } from 'redis'
 import { BaseAdapter, makeResult } from './base'
 import { bi } from '../../shared/i18n'
-import { shapeRedisReply } from '../../shared/redisReply'
+import { shapeRedisReply, sanitizeRedisReply } from '../../shared/redisReply'
+import { safePageWindow } from '../../shared/security'
+import { parseRedisDbIndex, redisScanTruncated } from '../../shared/batchL'
+import type { QueryExecOptions } from './base'
 import type {
-  DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey, DbUser, ServerStatusItem
+  DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, DbUser, ServerStatusItem
 } from '../../shared/types'
 
 /** 单次 SCAN 拉取的键数量上限（避免大库卡死） */
@@ -16,11 +19,9 @@ const MAX_CLIENTS = 12
 /** 只读命令白名单：多行全只读时可 pipeline（服务端按序执行，错误不影响后续只读结果） */
 const READONLY_CMDS = new Set(['GET','MGET','HGET','HGETALL','HMGET','HLEN','HEXISTS','HKEYS','HVALS','LRANGE','LLEN','LINDEX','SMEMBERS','SCARD','SISMEMBER','ZRANGE','ZCARD','ZSCORE','TYPE','TTL','PTTL','EXISTS','STRLEN','GETRANGE','SCAN','HSCAN','SSCAN','ZSCAN','INFO','DBSIZE','PING','ECHO','TIME','XRANGE','XLEN','XREVRANGE'])
 
-/** 把 "0" / "db3" 这类输入解析成库编号，非法值回落到 0 */
+/** L9：严格解析 "0" / "db3"，`db3x` 等非法值回落 0，不抠数字误切库 */
 function dbIndexOf(name?: string): number {
-  const m = /(\d+)/.exec(String(name || ''))
-  const n = m ? Number(m[1]) : 0
-  return Number.isFinite(n) && n >= 0 ? n : 0
+  return parseRedisDbIndex(name)
 }
 
 /** 命令行走廊：按空白切分参数，支持单/双引号与转义（与 redis-cli 的习惯一致） */
@@ -157,6 +158,10 @@ export class RedisAdapter extends BaseAdapter {
     return client
   }
 
+  private raw(c: RedisClientType, args: string[]): Promise<any> {
+    return c.sendCommand(args as any, { returnBuffers: true } as any)
+  }
+
   private entryOf(client: RedisClientType) {
     for (const [key, v] of this.clients) if (v.client === client) return { key, ...v }
     return null
@@ -200,22 +205,29 @@ export class RedisAdapter extends BaseAdapter {
     const gen = this.cancelGen
     const keys: string[] = []
     let cursor = '0'
+    let dropped = false // 同批扫到但超上限被丢弃的键
     do {
       if (gen !== this.cancelGen) break // 用户已停止：返回已扫到的部分
       const r: any = await c.scan(Number(cursor), { MATCH: '*', COUNT: 200 })
       cursor = String(r?.cursor ?? '0')
       for (const k of (r?.keys || []) as string[]) {
-        if (keys.length >= KEY_SCAN_LIMIT) break
+        if (keys.length >= KEY_SCAN_LIMIT) { dropped = true; break }
         keys.push(String(k))
       }
     } while (cursor !== '0' && keys.length < KEY_SCAN_LIMIT)
+    // L9：扫满上限但游标未走完 = 列表被截断，标记给 UI 在既有注释列注明，不再静默
+    const truncated = dropped || redisScanTruncated(keys.length, KEY_SCAN_LIMIT, cursor === '0')
+    if (truncated) log.warn('redis', `键列表超过 ${KEY_SCAN_LIMIT} 个，仅显示前 ${KEY_SCAN_LIMIT} 个`)
 
     // TYPE 全量 pipeline：500 条命令一次 flush（node-redis 同 tick 写入即流水线），
     // 原按 100 分批串行等回复，共 5 轮往返；现 1 轮（回复流式返回）。
     const types = await Promise.all(keys.map(k => this.typeOf(c, k).catch(() => 'unknown')))
-    return keys
-      .map((k, j) => ({ kind: 'key' as const, name: k, container: database, meta: { type: types[j] } }))
+    const objs = keys
+      .map((k, j) => ({ kind: 'key' as const, name: k, container: database, meta: { type: types[j] } as Record<string, any> }))
       .sort((a, b) => a.name.localeCompare(b.name))
+    // 截断标记只挂首行注释列，避免 500 行重复同一提示
+    if (truncated && objs.length) { objs[0].meta.truncated = true; objs[0].meta.scanLimit = KEY_SCAN_LIMIT }
+    return objs
   }
 
   async tableMetaFresh(database: string, key: string): Promise<TableMeta> {
@@ -280,23 +292,27 @@ export class RedisAdapter extends BaseAdapter {
         while (pending.length && rows.length < pageSize) take(pending.shift())
         const gen = this.cancelGen
         while (rows.length < pageSize && gen === this.cancelGen && (cursor !== 0 || !resume && skipped === 0 && rows.length === 0)) {
-          const r: any = type === 'hash'
-            ? await c.hScan(key, cursor, { COUNT: Math.min(1000, Math.max(pageSize, 100)) })
-            : await c.sScan(key, cursor, { COUNT: Math.min(1000, Math.max(pageSize, 100)) })
-          cursor = Number(r?.cursor ?? 0)
-          for (const item of (type === 'hash' ? r?.tuples : r?.members) || []) take(item)
+          const r: any = await this.raw(c, [type === 'hash' ? 'HSCAN' : 'SSCAN', key, String(cursor), 'COUNT', String(Math.min(1000, Math.max(pageSize, 100)))])
+          cursor = Number(sanitizeRedisReply(r?.[0]) ?? 0) || 0
+          const flat: any[] = Array.isArray(r?.[1]) ? r[1] : []
+          const items = type === 'hash'
+            ? Array.from({ length: Math.floor(flat.length / 2) }, (_, i) => ({ field: sanitizeRedisReply(flat[i * 2]), value: sanitizeRedisReply(flat[i * 2 + 1]) }))
+            : flat.map((m: any) => sanitizeRedisReply(m))
+          for (const item of items) take(item)
           if (cursor === 0) break
         }
         this.scanCache.set(cacheKey, { page, pageSize, cursor, leftover: pending })
         return { rows, total: await totalPromise }
       }
       case 'list': {
-        const arr: any[] = await c.lRange(key, start, start + pageSize - 1)
-        return { rows: (arr || []).map((value, i) => ({ index: start + i, value })), total: await totalPromise }
+        const arr: any[] = await this.raw(c, ['LRANGE', key, String(start), String(start + pageSize - 1)])
+        return { rows: (arr || []).map((value, i) => ({ index: start + i, value: sanitizeRedisReply(value) })), total: await totalPromise }
       }
       case 'zset': {
-        const arr: any[] = await c.zRangeWithScores(key, start, start + pageSize - 1)
-        return { rows: (arr || []).map((it: any) => ({ member: it.value, score: it.score })), total: await totalPromise }
+        const flat: any[] = await this.raw(c, ['ZRANGE', key, String(start), String(start + pageSize - 1), 'WITHSCORES'])
+        const rows = []
+        for (let i = 0; i + 1 < (flat || []).length; i += 2) rows.push({ member: sanitizeRedisReply(flat[i]), score: Number(sanitizeRedisReply(flat[i + 1])) })
+        return { rows, total: await totalPromise }
       }
       case 'stream': {
         const cacheKey = `${db}:${key}:stream`
@@ -305,15 +321,21 @@ export class RedisAdapter extends BaseAdapter {
         const resume = cached && cached.page === page - 1 && cached.pageSize === pageSize && cached.lastId ? cached : null
         // 顺序翻页：从上一页末尾 id 之后（XRANGE '(' 排他）续取单页；
         // 跳页/首屏：COUNT 截到本页末尾再切片，传输量随页码而非键总量增长
-        const arr: any[] = resume
-          ? await c.xRange(key, '(' + resume.lastId, '+', { COUNT: pageSize })
-          : await c.xRange(key, '-', '+', { COUNT: start + pageSize })
-        const slice = resume ? (arr || []) : (arr || []).slice(start, start + pageSize)
-        const rows = slice.map((it: any) => ({
-          id: it.id,
-          fields: Object.entries(it.message || {}).map(([k, v]) => `${k}=${v}`).join('  ')
-        }))
-        this.scanCache.set(cacheKey, { page, pageSize, cursor: 0, leftover: [], lastId: slice.length ? String(slice[slice.length - 1].id) : resume?.lastId })
+        const arr: any[] = await this.raw(c, resume
+          ? ['XRANGE', key, '(' + resume.lastId, '+', 'COUNT', String(pageSize)]
+          : ['XRANGE', key, '-', '+', 'COUNT', String(start + pageSize)])
+        const entries = (arr || []).map((it: any) => {
+          const flat: any[] = Array.isArray(it?.[1]) ? it[1] : []
+          const parts: string[] = []
+          for (let i = 0; i + 1 < flat.length; i += 2) {
+            const fv = sanitizeRedisReply(flat[i + 1])
+            parts.push(`${sanitizeRedisReply(flat[i])}=${fv && typeof fv === 'object' ? `base64:${fv.data}` : fv}`)
+          }
+          return { id: String(sanitizeRedisReply(it?.[0]) ?? ''), fields: parts.join('  ') }
+        })
+        const slice = resume ? entries : entries.slice(start, start + pageSize)
+        const rows = slice
+        this.scanCache.set(cacheKey, { page, pageSize, cursor: 0, leftover: [], lastId: slice.length ? slice[slice.length - 1].id : resume?.lastId })
         return { rows, total: await totalPromise }
       }
       default: {
@@ -321,20 +343,20 @@ export class RedisAdapter extends BaseAdapter {
         const CAP = 1024 * 1024
         const len = Number(await c.sendCommand(['STRLEN', key]).catch(() => 0)) || 0
         if (!len) {
-          const v = await c.get(key).catch(() => null)
-          return { rows: v === null ? [] : [{ value: v }], total: v === null ? 0 : 1 }
+          const v = await this.raw(c, ['GET', key]).catch(() => null)
+          return { rows: v === null ? [] : [{ value: sanitizeRedisReply(v) }], total: v === null ? 0 : 1 }
         }
-        const v = await c.getRange(key, 0, CAP - 1).catch(() => null)
+        const v = await this.raw(c, ['GETRANGE', key, '0', String(CAP - 1)]).catch(() => null)
         if (v === null) return { rows: [], total: 0 }
         return {
-          rows: [{ value: v }], total: 1,
+          rows: [{ value: sanitizeRedisReply(v) }], total: 1,
           note: len > CAP ? bi(`值共 ${len} 字节，仅预览前 ${CAP} 字节`, `value is ${len} bytes, previewing first ${CAP}`) : undefined
         }
       }
     }
   }
 
-  async queryFresh(text: string, database?: string): Promise<QueryResult> {
+  async queryFresh(text: string, database?: string, _opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
     const gen = this.cancelGen
     let db = dbIndexOf(database)
@@ -373,8 +395,8 @@ export class RedisAdapter extends BaseAdapter {
       const c0 = Date.now()
       try {
         const settled = await Promise.allSettled(parsed.map(x => {
-          this.lastSql.push(x.line)
-          return client.sendCommand(x.args as any)
+          this.noteSql(x.line)
+          return client.sendCommand(x.args as any, { returnBuffers: true } as any)
         }))
         settled.forEach((r, idx) => {
           const { line, args } = parsed[idx]
@@ -401,7 +423,7 @@ export class RedisAdapter extends BaseAdapter {
           break
         }
         const c0 = Date.now()
-        this.lastSql.push(line)
+        this.noteSql(line)
         try {
           if (cmd === 'SELECT') {
             db = dbIndexOf(args[1])
@@ -414,7 +436,7 @@ export class RedisAdapter extends BaseAdapter {
           if (entry) this.clients.get(entry.key)!.busy = true
           this.queryInFlight = { key: entry?.key || `query:${db}`, client, id: entry?.id ?? null }
           try {
-            const reply: any = await client.sendCommand(args as any)
+            const reply: any = await client.sendCommand(args as any, { returnBuffers: true } as any)
             record(line, cmd, reply, c0)
           } finally {
             this.queryInFlight = null
@@ -460,14 +482,12 @@ export class RedisAdapter extends BaseAdapter {
     }
   }
 
-  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+  async pageFresh(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
     const db = dbIndexOf(opts.database)
     const c = await this.clientFor(db, 'meta')
     const type = await this.typeOf(c, opts.table)
-    const pageSize = Math.max(1, opts.pageSize || 100)
-    const page = Math.max(1, opts.page || 1)
-    const start = (page - 1) * pageSize
+    const { pageSize, offset: start } = safePageWindow(opts.page, opts.pageSize)
     const { rows, total, note } = await this.pageOfKey(c, db, opts.table, type, start, pageSize)
     const result = makeResult(rows, t0, { maxRows: this.maxRowsLimit, info: `${type} · ${total}${note ? ' · ' + note : ''}` })
     return { ...result, total }
@@ -551,6 +571,3 @@ export class RedisAdapter extends BaseAdapter {
     return out
   }
 }
-
-/** 引用占位，避免 RowKey 未使用告警 */
-export type RedisRowKey = RowKey

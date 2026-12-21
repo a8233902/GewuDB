@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Icon, dbGlyph } from './Icon'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
@@ -7,7 +7,6 @@ import { useEscClose } from '../utils/useEscClose'
 import type { DbUser, ServerStatusItem } from '@shared/types'
 import { copyToClipboard } from '../utils/clipboard'
 import { EmptyState } from './EmptyState'
-import { AsyncButton } from './AsyncButton'
 
 /** 服务器监控 + 用户与角色（只读视图，含权限脚本预览） */
 export function MonitorDialog({ initialConn, initialTab, onClose }: {

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
@@ -7,11 +7,12 @@ import { useEscClose } from '../utils/useEscClose'
  * 通用输入弹窗 —— 替代 Electron 不支持的 window.prompt。
  * 支持确定/取消、回车提交、Esc 关闭、自动聚焦并选中文本。
  */
-export function InputDialog({ title, message, defaultValue = '', placeholder, onConfirm, onClose }: {
+export function InputDialog({ title, message, defaultValue = '', placeholder, password, onConfirm, onClose }: {
   title: string
   message?: string
   defaultValue?: string
   placeholder?: string
+  password?: boolean
   onConfirm: (value: string) => void
   onClose: () => void
 }) {
@@ -22,12 +23,12 @@ export function InputDialog({ title, message, defaultValue = '', placeholder, on
 
   useEffect(() => {
     const el = inputRef.current
-    if (el) { el.focus(); if (defaultValue) el.select() }
+    if (el) { el.focus(); if (defaultValue && !password) el.select() }
   }, [])
 
   const confirm = () => {
     if (!value.trim()) return
-    onConfirm(value.trim())
+    onConfirm(password ? value : value.trim())
   }
 
   return (
@@ -40,7 +41,7 @@ export function InputDialog({ title, message, defaultValue = '', placeholder, on
         </div>
         <div className="modal-body">
           {message && <div style={{ fontSize: 12.5, color: 'var(--fg-2)', marginBottom: 8 }}>{message}</div>}
-          <input ref={inputRef} className="input" value={value} placeholder={placeholder}
+          <input ref={inputRef} className="input" type={password ? 'password' : 'text'} value={value} placeholder={placeholder}
             onChange={e => setValue(e.target.value)} />
         </div>
         <div className="modal-foot">

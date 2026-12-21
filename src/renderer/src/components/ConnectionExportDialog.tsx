@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Icon, DbTypeIcon, dbLabel } from './Icon'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
@@ -11,12 +11,13 @@ import type { ConnectionConfig } from '@shared/types'
 export function ConnectionExportDialog({ connections, onClose, onConfirm }: {
   connections: ConnectionConfig[]
   onClose: () => void
-  onConfirm: (ids: string[]) => void
+  onConfirm: (ids: string[], exportPassword: string) => void
 }) {
   const { t } = useI18n()
   useEscClose(onClose)
   const [q, setQ] = useState('')
   const [picked, setPicked] = useState<string[]>(() => connections.map(c => c.id))
+  const [exportPassword, setExportPassword] = useState('')
 
   const list = useMemo(() => {
     const kw = q.trim().toLowerCase()
@@ -70,13 +71,13 @@ export function ConnectionExportDialog({ connections, onClose, onConfirm }: {
           })}
         </div>
 
-        <div className="picker-tip">
-          <Icon name="info" size={12} color="var(--fg-3)" />
-          {t('导出文件包含连接密码，仅用于本机迁移或在可信环境中分享，请妥善保管。')}
+        <div className="field" style={{ marginTop: 10 }}>
+          <label>{t('导出密码（留空则不含连接密码）')}</label>
+          <input className="input" type="password" value={exportPassword} onChange={e => setExportPassword(e.target.value)} autoComplete="new-password" />
         </div>
       </div>
       <div className="modal-foot">
-        <button className="btn primary" disabled={!picked.length} onClick={() => onConfirm(picked)}>
+        <button className="btn primary" disabled={!picked.length} onClick={() => onConfirm(picked, exportPassword)}>
           <Icon name="upload" size={13} /> {t('导出 {n} 个连接', { n: picked.length })}
         </button>
         <button className="btn" onClick={onClose}>{t('取消')}</button>

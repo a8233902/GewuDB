@@ -32,7 +32,7 @@ test('ToastHost 浮层已删除：组件文件、挂载点、样式均无残留'
 
 test('重要警告/危险结果只延长状态栏停留，不再带 popup', () => {
   assert.match(comp('ObjectListPanel.tsx'), /toast\(t\('已清空数据'\), 'ok', \{ important: true \}\)/)
-  assert.match(comp('ConnectionConfigMenu.tsx'), /含密码，请妥善保管.*\{ important: true \}/)
+  assert.match(comp('ConnectionConfigMenu.tsx'), /不含密码.*\{ important: true \}/s)
   assert.match(comp('QueryEditor.tsx'), /不是全量结果.*\{ important: true \}/)
   for (const f of ['Sidebar.tsx', 'BackupDialog.tsx', 'BackupPanel.tsx', 'DataGrid.tsx',
     'HistoryPanel.tsx', 'ObjectListPanel.tsx', 'OptionsDialog.tsx', 'QueryEditor.tsx',

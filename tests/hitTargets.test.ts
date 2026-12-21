@@ -44,10 +44,10 @@ test('UX-13 标签关闭 20×20 且选中常显；色点 24', () => {
   assert.match(bodies('.accent-dot').join(' '), /width: 24px; height: 24px/)
 })
 
-test('UX-13 图标按钮统一 --hit（≥28 / compact ≥26）', () => {
+test('UX-13 图标按钮统一 --hit（≥28 / compact ≥26）；底部编辑钮热区至少 30', () => {
   const square = [
-    '.tb-btn.icon', '.sb-ibtn', '.sidebar-search .ss-btn', '.grid-editbar button',
-    '.vt-btn', '.row-act', '.sc-reset', '.query-toolbar .q-icon', '.flt-mini',
+    '.tb-btn.icon', '.sb-ibtn', '.sidebar-search .ss-btn',
+    '.row-act', '.sc-reset', '.query-toolbar .q-icon', '.flt-mini',
     '.tabbar-add', '.sidebar-search .btn.icon', '.flt-group-add',
     '.hist-head .btn.ghost.icon'
   ]
@@ -56,6 +56,35 @@ test('UX-13 图标按钮统一 --hit（≥28 / compact ≥26）', () => {
       `${sel} 宽应为 var(--hit)`)
     assert.ok(bodyHas(sel, 'height: var(--hit)'), `${sel} 高应为 var(--hit)`)
   }
+  // 表数据 rec-nav / 查询 grid-editbar / grid-status / 视图切换：compact 也不低于 30
+  for (const sel of ['.grid-editbar button', '.vt-btn']) {
+    assert.ok(bodyHas(sel, 'width: max(var(--hit), 30px)'), `${sel} 宽热区应至少 30px`)
+    assert.ok(bodyHas(sel, 'height: max(var(--hit), 30px)'), `${sel} 高热区应至少 30px`)
+  }
+  for (const sel of ['.rec-nav .btn.icon', '.grid-status .btn.icon']) {
+    assert.ok(bodyHas(sel, 'min-width: max(var(--hit), 30px)'), `${sel} 宽热区应至少 30px`)
+    assert.ok(bodyHas(sel, 'height: max(var(--hit), 30px)'), `${sel} 高热区应至少 30px`)
+  }
+  for (const sel of ['.rec-nav', '.grid-editbar', '.grid-status']) {
+    assert.ok(bodies(sel).some(b => /height: max\(34px, calc\(var\(--hit\) \+ [24]px\)\)/.test(b)),
+      `${sel} 栏高应容纳 30px 热区且不乱`)
+  }
+  // 底部编辑图标统一 17px（✕ 16px）；分页/视图切换 15px 协调略小
+  const grid = comp('DataGrid.tsx'), query = comp('QueryEditor.tsx'), tdata = comp('TableDataView.tsx')
+  for (const src of [grid, tdata]) {
+    assert.match(src, /<Icon name="plus" size=\{17\} \/>/)
+    assert.match(src, /<Icon name="minusCircle" size=\{17\} \/>/)
+    assert.match(src, /<Icon name="refresh" size=\{17\} \/>/)
+    assert.match(src, /<Icon name="check" size=\{17\} color="var\(--green\)" \/>/)
+    assert.match(src, /<Icon name="close" size=\{16\} \/>/)
+    assert.match(src, /<svg width="15" height="15"/)
+  }
+  assert.match(query, /<Icon name="plus" size=\{17\} strokeWidth=\{3\.2\} \/>/)
+  assert.match(query, /<Icon name="minus" size=\{17\} strokeWidth=\{3\.2\} \/>/)
+  assert.match(query, /<Icon name="check" size=\{17\} strokeWidth=\{3\.2\} \/>/)
+  assert.match(query, /<Icon name="close" size=\{16\} strokeWidth=\{3\} \/>/)
+  assert.match(grid, /<Icon name="skipStart" size=\{15\} \/>/)
+  assert.match(grid, /<Icon name="skipEnd" size=\{15\} \/>/)
   assert.ok(bodyHas('.btn.icon', 'min-width: var(--hit)'))
   assert.ok(bodyHas('.btn.icon', 'min-height: var(--hit)'))
   // .tb-btn 两处定义高度都必须走 --hit，不许一处漏改回 26

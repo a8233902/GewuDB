@@ -1,6 +1,6 @@
 ﻿import { safeStorage } from 'electron'
 import { log } from './log'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, renameSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, renameSync, readdirSync, rmSync, statSync, openSync, fsyncSync, closeSync, copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes, createCipheriv, createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto'
 import { configDir, dataRoot } from './paths'
@@ -13,6 +13,7 @@ import {
 } from './queryFiles'
 import type { ConnectionConfig, AppSettings, HistoryEntry, GeneratorProfile, TransferProfile, TablePref, SavedQuery, QueryGroup } from '../../shared/types'
 import { migrateMaxRows } from '../../shared/queryPaging'
+import { redactSecrets } from '../../shared/security'
 
 /** 配置文件统一放 <root>/config */
 const cfgFile = (name: string) => join(configDir(), name)
@@ -56,6 +57,10 @@ function archiveBrokenKey(osWrapped: string): void {
   } catch (e) { log.warn('store', e) }
 }
 
+/** M16：凭据主密钥是否降级为裸文件存放（无系统凭据存储时），供状态栏提示 */
+let credentialDegraded = false
+export function credentialStorageDegraded(): boolean { return credentialDegraded }
+
 function machineKey(forWrite = false): Buffer {
   ensureDir()
   const osWrapped = KEY_FILE + '.os'
@@ -65,11 +70,13 @@ function machineKey(forWrite = false): Buffer {
       const raw = readFileSync(osWrapped)
       if (safeStorage.isEncryptionAvailable()) return Buffer.from(safeStorage.decryptString(raw), 'base64')
       // 没有系统凭据存储（个别精简系统/容器）时，文件里就是裸 base64
+      credentialDegraded = true
       return Buffer.from(raw.toString('utf8').trim(), 'base64')
     } catch (e) {
       // 先排除「其实是裸 base64」：44 字符的 base64 被当成 OSCrypt 密文解析必然失败
       const asText = readFileSync(osWrapped).toString('utf8').trim()
       if (/^[A-Za-z0-9+/]{43}=?$/.test(asText)) {
+        credentialDegraded = true
         log.warn('store', '主密钥以裸 base64 形式存放，按明文读取')
         return Buffer.from(asText, 'base64')
       }
@@ -82,6 +89,7 @@ function machineKey(forWrite = false): Buffer {
     }
   }
   if (existsSync(KEY_FILE)) {
+    if (!safeStorage.isEncryptionAvailable()) credentialDegraded = true
     const old = Buffer.from(readFileSync(KEY_FILE, 'utf8').trim(), 'base64')
     // 迁移：把旧主密钥交给系统凭据存储保护，删除明文文件
     try {
@@ -99,8 +107,8 @@ function machineKey(forWrite = false): Buffer {
   const b64 = key.toString('base64')
   try {
     if (safeStorage.isEncryptionAvailable()) writeFileSync(osWrapped, safeStorage.encryptString(b64), { mode: 0o600 })
-    else writeFileSync(KEY_FILE, b64, { mode: 0o600 })
-  } catch (e) { log.warn('store', e); writeFileSync(KEY_FILE, b64, { mode: 0o600 }) }
+    else { credentialDegraded = true; writeFileSync(KEY_FILE, b64, { mode: 0o600 }) }
+  } catch (e) { log.warn('store', e); credentialDegraded = true; writeFileSync(KEY_FILE, b64, { mode: 0o600 }) }
   return key
 }
 
@@ -225,29 +233,100 @@ export function redactConnection(c: ConnectionConfig): ConnectionConfig {
   }
 }
 
+/**
+ * M1+M15：配置读写收口。
+ * - 内存缓存（mtime+size 校验）：listConnections/settings 等热路径不再每次读盘+解析；
+ *   返回克隆，调用方改动不污染缓存。
+ * - 原子写：tmp 写满+fsync → 旧文件复制为 .bak → rename 覆盖。崩溃/断电时
+ *   要么旧文件完整、要么新文件完整，绝不出现写一半的 JSON。
+ * - 读到损坏文件时尝试 .bak 恢复并记录提示（状态栏告知），不再静默回空列表。
+ */
+const jsonCache = new Map<string, { mtimeMs: number; size: number; data: any }>()
+const recoveryNotices: string[] = []
+let tmpCounter = 0
+
+export function takeStoreNotices(): string[] {
+  const out = [...recoveryNotices]
+  recoveryNotices.length = 0
+  if (credentialDegraded) {
+    out.push('本机系统凭据存储不可用，连接密码的主密钥以本机文件形式存放，请勿把应用数据目录分享给他人')
+  }
+  return out
+}
+
 function readJson<T>(file: string, fallback: T): T {
   ensureDir()
-  if (!existsSync(file)) return fallback
-  try { return JSON.parse(readFileSync(file, 'utf8')) as T } catch (e) { log.warn('store', e); return fallback }
+  let st: ReturnType<typeof statSync>
+  try { st = statSync(file) } catch { return fallback }
+  const hit = jsonCache.get(file)
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return structuredClone(hit.data) as T
+  try {
+    const data = JSON.parse(readFileSync(file, 'utf8')) as T
+    jsonCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, data: structuredClone(data) })
+    return data
+  } catch (e) {
+    log.warn('store', e)
+    // 主文件损坏：尝试 .bak（上一次成功写入前的完整副本）
+    try {
+      const bak = JSON.parse(readFileSync(file + '.bak', 'utf8')) as T
+      log.warn('store', `配置文件损坏，已从备份恢复：${file}`)
+      recoveryNotices.push('检测到配置文件损坏，已从备份恢复（最近一次修改可能丢失）')
+      try { writeJson(file, bak, true) } catch (e2) { log.warn('store', e2) }
+      return structuredClone(bak)
+    } catch {
+      recoveryNotices.push('配置文件损坏且无可用备份，已按空配置启动，原文件已保留请勿删除')
+      return fallback
+    }
+  }
 }
-function writeJson(file: string, data: any): void {
+
+function writeJson(file: string, data: any, keepBak = false): void {
   ensureDir()
-  writeFileSync(file, JSON.stringify(data, null, 2), 'utf8')
+  const text = JSON.stringify(data, null, 2)
+  const tmp = `${file}.tmp-${process.pid}-${++tmpCounter}`
+  const fd = openSync(tmp, 'w')
+  try {
+    writeFileSync(fd, text, 'utf8')
+    fsyncSync(fd)
+  } finally { closeSync(fd) }
+  try {
+    if (!keepBak && existsSync(file)) {
+      try { copyFileSync(file, file + '.bak') } catch (e) { log.warn('store', e) }
+    }
+    renameSync(tmp, file)
+  } catch (e) {
+    try { unlinkSync(tmp) } catch { /* 清理失败不掩盖原错误 */ }
+    throw e
+  }
+  try {
+    const st = statSync(file)
+    jsonCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, data: structuredClone(data) })
+  } catch { jsonCache.delete(file) }
+  if (file === CONN_FILE) connCache = null
+}
+
+let historyCache: HistoryEntry[] | null = null
+let historyTimer: ReturnType<typeof setTimeout> | null = null
+
+/** M1：连接解密/脱敏结果缓存（文件未变不重复解密 4 个凭据字段） */
+let connCache: { stamp: string; opened: ConnectionConfig[]; redacted: ConnectionConfig[] } | null = null
+function connectionsCached(): { opened: ConnectionConfig[]; redacted: ConnectionConfig[] } {
+  let stamp = ''
+  try { const st = statSync(CONN_FILE); stamp = `${st.mtimeMs}:${st.size}` } catch { stamp = 'none' }
+  if (connCache && connCache.stamp === stamp) return connCache
+  const raw = readJson<ConnectionConfig[]>(CONN_FILE, [])
+  connCache = { stamp, opened: raw.map(openConnection), redacted: raw.map(c => redactConnection(c)) }
+  return connCache
 }
 
 export const store = {
   /** 主进程内部用：拿到解密后的完整凭证 */
   listConnections(): ConnectionConfig[] {
-    return readJson<ConnectionConfig[]>(CONN_FILE, []).map(openConnection)
+    return structuredClone(connectionsCached().opened)
   },
   /** 渲染层用：脱敏副本，不含任何口令 */
   listConnectionsRedacted(): ConnectionConfig[] {
-    return readJson<ConnectionConfig[]>(CONN_FILE, []).map(c => redactConnection(c))
-  },
-  /** 单个连接的脱敏副本（编辑对话框按需读取时使用） */
-  getConnectionRedacted(id: string): ConnectionConfig | null {
-    const c = readJson<ConnectionConfig[]>(CONN_FILE, []).find(x => x.id === id)
-    return c ? redactConnection(c) : null
+    return structuredClone(connectionsCached().redacted)
   },
   saveConnection(cfg: ConnectionConfig): ConnectionConfig {
     const list = readJson<ConnectionConfig[]>(CONN_FILE, [])
@@ -298,14 +377,29 @@ export const store = {
   saveSettings(s: AppSettings): void { writeJson(SETTINGS_FILE, s) },
   /** 历史日志：保留最近 300 条 */
   history(limit = HISTORY_MAX): HistoryEntry[] {
-    return readJson<HistoryEntry[]>(HISTORY_FILE, []).slice(-Math.min(HISTORY_MAX, Math.max(1, limit))).reverse()
+    const list = historyCache ?? readJson<HistoryEntry[]>(HISTORY_FILE, [])
+    return list.slice(-Math.min(HISTORY_MAX, Math.max(1, limit))).reverse()
+      .map(e => ({ ...e, sql: redactSecrets(e.sql || ''), error: e.error ? redactSecrets(e.error) : e.error }))
   },
   addHistory(e: HistoryEntry): void {
-    const list = readJson<HistoryEntry[]>(HISTORY_FILE, [])
-    list.push(e)
-    writeJson(HISTORY_FILE, list.slice(-HISTORY_MAX))
+    // M1：内存追加 + 500ms 防抖落盘，每条查询不再同步重写整个 history.json
+    if (!historyCache) historyCache = readJson<HistoryEntry[]>(HISTORY_FILE, [])
+    // H8：历史落盘前脱敏（CREATE USER 口令、连接串口令等不进 history.json）
+    historyCache.push({ ...e, sql: redactSecrets(e.sql || ''), error: e.error ? redactSecrets(e.error) : e.error })
+    if (historyCache.length > HISTORY_MAX) historyCache = historyCache.slice(-HISTORY_MAX)
+    if (!historyTimer) {
+      historyTimer = setTimeout(() => {
+        historyTimer = null
+        try { if (historyCache) writeJson(HISTORY_FILE, historyCache) } catch (err) { log.warn('store', err) }
+      }, 500)
+      historyTimer.unref?.()
+    }
   },
-  clearHistory(): void { writeJson(HISTORY_FILE, []) },
+  clearHistory(): void {
+    historyCache = []
+    if (historyTimer) { clearTimeout(historyTimer); historyTimer = null }
+    writeJson(HISTORY_FILE, [])
+  },
 
   // ————————————————— 已保存的查询（「查询」对象 = 真实 .sql 文件） —————————————————
   /** 连接 + 库下的查询列表；按创建时间升序（与树里的顺序一致） */

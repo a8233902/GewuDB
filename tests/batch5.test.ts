@@ -65,7 +65,7 @@ test('UX-30 对象树键盘：roving tabindex/方向键/Enter/F2/type-ahead/焦�
 
 test('UX-31 info-pane 可折叠拖宽记忆、窄窗自动收起、删 880 死代码', () => {
   const main = read('src/renderer/src/main.tsx')
-  assert.match(main, /infoShown && <InfoPane \/>/)
+  assert.match(main, /infoShown && <React\.Suspense[^>]*><InfoPane \/>/) // M18 懒加载
   assert.match(main, /shouldAutoCollapseInfo\(winW\)/)
   const util = comp('UtilityPanel.tsx')
   assert.match(util, /info-resizer/)

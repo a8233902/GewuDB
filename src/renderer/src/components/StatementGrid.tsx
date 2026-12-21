@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../i18n'
-import { useStore } from '../store/useStore'
 import type { QueryResult } from '@shared/types'
 import { copyToClipboard } from '../utils/clipboard'
 
@@ -137,7 +136,7 @@ export function StatementGrid({ batches, live, onLocate }: {
           </thead>
           <tbody>
             {rows.map((r, i) => (
-              <tr key={i}
+              <tr key={`${r.sql}\u0000${rows.slice(0, i).filter(x => x.sql === r.sql).length}`}
                 className={`${i === sel ? 'selected' : ''} ${r.status === 'error' ? 'stmt-fail' : ''} ${r.status === 'cancelled' || r.status === 'skipped' ? 'stmt-muted' : ''}`}
                 onClick={() => { setSel(i); boxRef.current?.focus() }}
                 onDoubleClick={() => onLocate?.(i)}>

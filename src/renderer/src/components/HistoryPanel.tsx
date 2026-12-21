@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
 import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'

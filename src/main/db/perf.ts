@@ -41,6 +41,12 @@ export class TtlCache<V> {
     }
     const promise = (async () => loader())()
     this.map.set(key, { at: now, ttlMs, promise })
+    // M6：缓存上限 1000 条，淘汰最旧
+    while (this.map.size > 1000) {
+      const first = this.map.keys().next()
+      if (first.done) break
+      this.map.delete(first.value)
+    }
     try {
       const value = await promise
       // 期间若已被失效（写操作清掉），不要把旧结果写回缓存
@@ -146,13 +152,15 @@ export function deferredJoinSql(o: DeferredJoinOpts): string | null {
   if (!o.pkCols.length || offset < DEEP_OFFSET || limit < 1) return null
   const q = o.quote
   const sorts = o.sorts.length ? o.sorts : o.pkCols.map(field => ({ field, order: 'asc' as const }))
-  const orderInner = sorts.map(s => `${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`).join(', ')
-  const orderOuter = sorts.map(s => `t.${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`).join(', ')
   const pkList = o.pkCols.map(q).join(', ')
-  // 平局裁决：排序键未含全部主键时补主键升序，保证跨页边界稳定
+  // 平局裁决（L11）：排序键未含全部主键时补主键升序，内层选页与外层展示同序，
+  // 否则排序值大量相同时内层跨页边界不稳定，会重复/漏行
   const sortFields = new Set(sorts.map(s => s.field))
-  const tie = o.pkCols.filter(c => !sortFields.has(c)).map(c => `t.${q(c)} ASC`)
-  const outerOrder = tie.length ? `${orderOuter}, ${tie.join(', ')}` : orderOuter
+  const tieCols = o.pkCols.filter(c => !sortFields.has(c))
+  const orderInner = [...sorts.map(s => `${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`),
+    ...tieCols.map(c => `${q(c)} ASC`)].join(', ')
+  const outerOrder = [...sorts.map(s => `t.${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`),
+    ...tieCols.map(c => `t.${q(c)} ASC`)].join(', ')
   const pageClause = o.dialect === 'mssql'
     ? `OFFSET ${offset} ROWS FETCH NEXT ${limit} ROWS ONLY`
     : `LIMIT ${limit} OFFSET ${offset}`

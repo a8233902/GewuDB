@@ -1,5 +1,8 @@
 import { log } from './log'
-import { existsSync, openSync, readSync, closeSync, statSync } from 'node:fs'
+import { existsSync, openSync, readSync, closeSync, createReadStream, createWriteStream } from 'node:fs'
+import { rename, unlink } from 'node:fs/promises'
+import { createGzip, createGunzip } from 'node:zlib'
+import { pipeline } from 'node:stream/promises'
 import { gzipSync, gunzipSync } from 'node:zlib'
 
 /**
@@ -138,13 +141,76 @@ export const NB3_FOREIGN_HINT =
   '这是 其他工具 生成的 .nb3（私有二进制容器），GewuDB 无法直接解包。\n' +
   '请先在 其他工具 里右键备份 →「提取 SQL」，再用导出的 .sql 还原；或在新版本中直接用 GewuDB 生成的 .nb3。'
 
+/** H5：正文已流式写到临时文件时，再流式 gzip 打包成 .nb3（manifest 仍精确含 bodySize）。 */
+export async function writeNb3FromBodyFile(
+  target: string, meta: Nb3Meta, bodyPath: string, shouldStop?: () => boolean
+): Promise<boolean> {
+  const manifest = Buffer.from(JSON.stringify(meta), 'utf8')
+  const head = Buffer.alloc(HEAD_LEN)
+  MAGIC.copy(head, 0)
+  head.writeUInt32LE(manifest.length, 4)
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
+  try {
+    if (shouldStop?.()) { await unlink(bodyPath).catch(() => {}); return false }
+    const out = createWriteStream(tmp)
+    out.write(head)
+    out.write(manifest)
+    await pipeline(createReadStream(bodyPath), createGzip({ level: 6 }), out)
+    await unlink(bodyPath).catch(() => {})
+    if (shouldStop?.()) { await unlink(tmp).catch(() => {}); return false }
+    await rename(tmp, target)
+    return true
+  } catch (e) {
+    await unlink(tmp).catch(() => {})
+    await unlink(bodyPath).catch(() => {})
+    throw e
+  }
+}
+
+/** H5：流式读备份正文（.nb3 / gzip / 纯文本），按行产出，避免整文件+解压副本常驻。 */
+export async function* streamBackupLines(filePath: string): AsyncGenerator<string> {
+  if (!existsSync(filePath)) throw new Error('FILE_NOT_FOUND')
+  let input: NodeJS.ReadableStream
+  if (sniffNb3(filePath)) {
+    const metaLen = (() => {
+      const fd = openSync(filePath, 'r')
+      try { const h = Buffer.alloc(HEAD_LEN); readSync(fd, h, 0, HEAD_LEN, 0); return h.readUInt32LE(4) } finally { closeSync(fd) }
+    })()
+    input = createReadStream(filePath, { start: HEAD_LEN + metaLen }).pipe(createGunzip())
+  } else {
+    const fd = openSync(filePath, 'r')
+    const magic = Buffer.alloc(2)
+    try { readSync(fd, magic, 0, 2, 0) } finally { closeSync(fd) }
+    input = magic[0] === 0x1f && magic[1] === 0x8b
+      ? createReadStream(filePath).pipe(createGunzip())
+      : createReadStream(filePath)
+  }
+  const decoder = new TextDecoder()
+  let pending = ''
+  for await (const chunk of input as AsyncIterable<Buffer>) {
+    pending += decoder.decode(chunk, { stream: true })
+    let idx: number
+    while ((idx = pending.indexOf('\n')) >= 0) {
+      yield pending.slice(0, idx).replace(/\r$/, '')
+      pending = pending.slice(idx + 1)
+    }
+    // 单行异常巨大时不无限攒：按块产出，调用方 JSON.parse 会自然失败并跳过
+    if (pending.length > 16 * 1024 * 1024) { yield pending; pending = '' }
+  }
+  pending += decoder.decode()
+  if (pending) yield pending.replace(/\r$/, '')
+}
+
+/** 流式读正文并拼回字符串（仅供确实需要整段计划的 SQL 还原；解压本身不再同步阻塞）。 */
+export async function readBackupBodyStreaming(filePath: string): Promise<string> {
+  const parts: string[] = []
+  for await (const line of streamBackupLines(filePath)) parts.push(line)
+  return parts.join('\n')
+}
+
 function readFileBuffer(filePath: string): Buffer {
   // 避免把 fs 全量 import 到顶部，保持与其它服务一致的写法
   const { readFileSync } = require('node:fs') as typeof import('node:fs')
   return readFileSync(filePath)
 }
 
-/** 备份文件大小（字节） */
-export function nb3Size(filePath: string): number {
-  try { return statSync(filePath).size } catch (e) { log.warn('nb3', e); return 0 }
-}

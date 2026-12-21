@@ -1,12 +1,15 @@
 ﻿import mysql, { type Connection, type Pool, type ResultSetHeader, type FieldPacket } from 'mysql2/promise'
 import { log } from '../services/log'
-import { BaseAdapter, makeResult, sanitizeRows, arrayRowsToObjects, columnsOf, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse, sortKeys, type MaintainResult, type QueryExecOptions } from './base'
+import { BaseAdapter, makeResult, arrayRowsToObjects, quoteIdent, columnDdl, buildWhere, isPlainBrowse, sortKeys, type MaintainResult, type QueryExecOptions, decodeBinaryValue } from './base'
 import { deferredJoinSql, isMutatingText, DEEP_OFFSET } from './perf'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
   ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo, ObjectDependency, TableProperties
 } from '../../shared/types'
 import { bi } from '../../shared/i18n'
+import { normalizeFkAction, assertSingleSqlFragment, affectedResult, isTzAwareIso, propNum as num, propDateText as dt } from '../../shared/batchM'
+import { safePageWindow } from '../../shared/security'
+import { stableOrderBySql } from '../../shared/batchL'
 
 const SYSTEM_DBS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys'])
 
@@ -91,7 +94,6 @@ export class MysqlAdapter extends BaseAdapter {
   private pool: Pool | null = null
   private sessionPending: Promise<Connection> | null = null
   /** 用户点过「停止」：流式查询据此把半截结果当成功返回 */
-  private cancelled = false
   /** 正在流式返回的查询的收尾钩子（销毁连接不一定触发 Query 的 error/end） */
   private cancelHook: (() => void) | null = null
   /** 连接参数：停止时用另一条连接发 KILL QUERY，真正中止服务端执行 */
@@ -175,11 +177,11 @@ export class MysqlAdapter extends BaseAdapter {
    * 注意网格 DML 不再与查询窗口同事务——用户在查询窗口 BEGIN 后，
    * 网格编辑是独立自动提交（会话隔离的预期语义）。
    */
-  private async exec(sql: string, params?: any[], lane: 'meta' | 'session' = 'meta'): Promise<[any, FieldPacket[]]> {
-    this.lastSql.push(sql)
+  private async exec(sql: string, params?: any[], lane: 'meta' | 'session' = 'meta', timeoutMs = 0): Promise<[any, FieldPacket[]]> {
+    this.noteSql(sql)
     if (lane === 'session') {
       const conn = await this.ensureSession()
-      return conn.query(sql, params) as Promise<[any, FieldPacket[]]>
+      return (timeoutMs ? conn.query({ sql, timeout: timeoutMs }, params) : conn.query(sql, params)) as Promise<[any, FieldPacket[]]>
     }
     if (!this.pool) throw new Error(bi('连接未建立', 'Not connected'))
     return this.pool.query(sql, params) as Promise<[any, FieldPacket[]]>
@@ -327,6 +329,7 @@ export class MysqlAdapter extends BaseAdapter {
     // 原 6 条串行（列/索引/外键/类型/SHOW CREATE/字符集）；现合并类型+字符集+注释+行数
     // 为一条 TABLES 查询，与列/索引/外键 4 路并行，SHOW CREATE 依赖类型再发：共 2 轮。
     const empty: [any[], any] = [[], []]
+    const warnings: string[] = []
     const [[cols], [idx], [fks], [tinfo]] = await Promise.all([
       this.exec(
         `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA,
@@ -335,7 +338,7 @@ export class MysqlAdapter extends BaseAdapter {
          ORDER BY ORDINAL_POSITION`,
         [database, table]
       ),
-      this.exec(`SHOW INDEX FROM ${quoteIdent(database, '`')}.${quoteIdent(table, '`')}`).catch(() => empty),
+      this.exec(`SHOW INDEX FROM ${quoteIdent(database, '`')}.${quoteIdent(table, '`')}`).catch(e => { log.warn('mysql', e); warnings.push(bi('索引读取失败（可能无权限）', 'Failed to read indexes (permission?)')); return empty }),
       this.exec(
         `SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
                 r.DELETE_RULE, r.UPDATE_RULE, k.ORDINAL_POSITION
@@ -345,7 +348,7 @@ export class MysqlAdapter extends BaseAdapter {
          WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL
          ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
         [database, table]
-      ).catch(e => { log.warn('mysql', e); return empty /* 权限不足时忽略 */ }),
+      ).catch(e => { log.warn('mysql', e); warnings.push(bi('外键读取失败（可能无权限）', 'Failed to read foreign keys (permission?)')); return empty }),
       this.exec(
         `SELECT t.TABLE_TYPE, t.TABLE_COMMENT, t.TABLE_ROWS, t.TABLE_COLLATION AS c, co.CHARACTER_SET_NAME AS s
          FROM information_schema.TABLES t
@@ -402,18 +405,13 @@ export class MysqlAdapter extends BaseAdapter {
       charset: kind === 'table' ? (trow.s || '') : '',
       collation: kind === 'table' ? (trow.c || '') : '',
       comment: trow.TABLE_COMMENT || '',
-      rowCount: trow.TABLE_ROWS == null ? undefined : Number(trow.TABLE_ROWS)
+      rowCount: trow.TABLE_ROWS == null ? undefined : Number(trow.TABLE_ROWS),
+      warnings: warnings.length ? warnings : undefined
     }
   }
 
   /** 表属性：与 tableMeta 共享缓存；统计/触发器与基础信息并行（原 8 条串行 → 2 轮，缓存命中 0 条） */
   override async tablePropertiesFresh(database: string, table: string): Promise<TableProperties> {
-    const num = (v: any) => (v === null || v === undefined || v === '' ? undefined : Number(v))
-    const dt = (v: any) => {
-      if (!v) return undefined
-      const d = v instanceof Date ? v : new Date(v)
-      return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('sv-SE').replace('T', ' ')
-    }
     const empty: [any[], any] = [[], []]
     const [base, [rows], [trgs]] = await Promise.all([
       super.tablePropertiesFresh(database, table),
@@ -461,20 +459,23 @@ export class MysqlAdapter extends BaseAdapter {
 
   async queryFresh(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
-    this.cancelled = false
     if (database) await this.exec(`USE ${quoteIdent(database, '`')}`, undefined, 'session')
     // 分页取数：可分页 SELECT 改写成 LIMIT 1001 OFFSET n 只取一批；
     // 不可分页语句 plan 为 null，回落原路径按总上限截断
     const plan = opts?.paged ? await this.planPageAsync(sql, database, opts.offset || 0, opts.limit) : null
-    const [rows, fields] = await this.exec(navicatQuotes(plan ? plan.sql : sql), undefined, 'session')
+    const capPlan = !plan && opts?.capRows ? this.planCap(sql) : null
+    const effective = plan || capPlan
+    const [rows, fields] = await this.exec(
+      navicatQuotes(effective ? effective.sql : (opts?.capRows ? limitSelect(sql, this.maxRowsLimit) : sql)),
+      undefined, 'session', this.timeoutOf(opts))
     if (Array.isArray(rows)) {
       const r = makeResult(rows, t0, {
-        // 分页批次不能让总上限把探针行（第 1001 行）先截掉，否则 hasMore 误判
-        maxRows: plan ? plan.fetch : this.maxRowsLimit,
+        maxRows: effective ? effective.fetch : this.maxRowsLimit,
         homogeneous: true,
         columnTypes: typesOfFields(fields as any[])
       })
-      return plan ? this.finalizePaged(r, plan, opts?.offset || 0) : r
+      if (plan) return this.finalizePaged(r, plan, opts?.offset || 0)
+      return capPlan ? this.finalizeCapped(r, capPlan) : r
     }
     const header = rows as ResultSetHeader & { warningCount?: number }
     return makeResult([], t0, {
@@ -496,11 +497,10 @@ export class MysqlAdapter extends BaseAdapter {
     opts?: QueryExecOptions
   ): Promise<QueryResult> {
     const t0 = Date.now()
-    this.cancelled = false
     this.cancelHook = null
     await this.ensureSession()
     if (database) await this.exec(`USE ${quoteIdent(database, '`')}`, undefined, 'session')
-    this.lastSql.push(sql)
+    this.noteSql(sql)
     const core: any = (this.conn as any).connection
     // 分页取数（查询窗口单条 SELECT）：改写成 LIMIT 1001 OFFSET n，每次只取一批，
     // 翻页再续取下一批，能看完全部；不可分页语句回落总上限注入（服务端只发 maxRows+1 行）
@@ -514,13 +514,12 @@ export class MysqlAdapter extends BaseAdapter {
       let columns: string[] = []
       let fieldTypes: Record<string, string> | undefined
       let header: any = null
-      let hasFields = false
       let truncated = false
       /** 已达行数上限：此时断开连接会把 error 当取消处理，不能当失败抛给界面 */
       let limitHit = false
       let lastEmit = 0
       let settled = false
-      /** 本流是否被取消（流级标记：共享 this.cancelled 会被下一条流重置/误标） */
+      /** 本流是否被取消（流级标记：共享标记会被下一条流重置/误标） */
       let streamCancelled = false
       const hook = () => { streamCancelled = true; settle() }
       /** 累计已取回行数（多结果集时按段累加，进度条不回跳） */
@@ -614,13 +613,12 @@ export class MysqlAdapter extends BaseAdapter {
 
       let q: any
       try {
-        q = core.query({ sql: finalSql, timeout: 0, rowsAsArray: true })
+        q = core.query({ sql: finalSql, timeout: this.timeoutOf(opts), rowsAsArray: true })
       } catch (err) { reject(err); return }
       // 停止时由 cancel() 直接调用，带着当前 rows 收尾
       this.cancelHook = hook
 
       q.on('fields', (f: any[]) => {
-        hasFields = true
         // 这段是「下一段结果集」的开头：先把上一段收走（CALL 存储过程会连发多段 fields/result）
         if (f && f.length && (columns.length || rows.length)) {
           flushSet()
@@ -633,7 +631,7 @@ export class MysqlAdapter extends BaseAdapter {
       })
       q.on('result', (row: any) => {
         // 非查询语句（INSERT/UPDATE/DDL）只会给出一个 ResultSetHeader（OkPacket）。
-        // 注意：mysql2 对 DDL 也会先发一次空的 fields 事件，所以不能只看 hasFields，
+        // 注意：mysql2 对 DDL 也会先发一次空的 fields 事件，所以不能只看 fields 事件，
         // 否则 OkPacket 会被当成一行数据，界面就冒出 fieldCount/affectedRows 这种「结果集」。
         const isOkPacket = row && typeof row === 'object' &&
           'affectedRows' in row && 'serverStatus' in row && 'insertId' in row && 'fieldCount' in row
@@ -674,37 +672,39 @@ export class MysqlAdapter extends BaseAdapter {
   }
 
   /** 离散分页取页走流式通道：与首次加载一致，可「停止」、有进度 */
-  override async queryPage(sql: string, database: string | undefined, offset: number, limit?: number): Promise<QueryResult> {
+  override async queryPage(sql: string, database: string | undefined, offset: number, limit?: number, timeoutMs = 0): Promise<QueryResult> {
     if (!(await this.planPageAsync(sql, database, offset, limit))) {
       throw new Error(bi('该语句不支持分页取页（多语句/锁读/INTO 等只能单页取回）',
         'This statement does not support paged fetching (multi-statement/locking/INTO results are fetched as a single page)'))
     }
-    return this.queryStream(sql, database, undefined, { paged: true, offset, limit })
+    return this.queryStream(sql, database, undefined, { paged: true, offset, limit, timeoutMs, capRows: true })
   }
 
-  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+  async pageFresh(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
     const table = quoteIdent(opts.database, '`') + '.' + quoteIdent(opts.table, '`')
     const where: string[] = []
-    const w = buildWhere(opts.conditions, { quote: f => quoteIdent(f, '`'), ph: () => '?', like: 'LIKE' }, opts.filters)
+    const columnTypes = opts.conditions?.length ? await this.columnTypesOf(opts.database, opts.table) : undefined
+    const w = buildWhere(opts.conditions, { quote: f => quoteIdent(f, '`'), ph: () => '?', like: 'LIKE', columnTypes }, opts.filters)
     if (w.sql) where.push(w.sql)
     const params = w.params
-    if (opts.whereSql && opts.whereSql.trim()) where.push('(' + opts.whereSql.trim() + ')')
+    if (opts.whereSql && opts.whereSql.trim()) where.push('(' + assertSingleSqlFragment(opts.whereSql, '自定义 WHERE') + ')')
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
-    const sortSql = orderBySql(opts, s => quoteIdent(s, '`'))
-    const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
+    const { pageSize, offset } = safePageWindow(opts.page, opts.pageSize)
     const plain = isPlainBrowse(opts)
-    // 深分页延迟关联：主键走 tableMeta 缓存；无主键/浅页回落直查
+    // L11：浅页也定序——无显式排序按主键序，显式排序补主键 tiebreaker，翻页不重复/漏行；
+    // 主键走 tableMeta 缓存。深分页延迟关联同理（perf 内层已补 tiebreaker）。
     const rowsSql = async (): Promise<string> => {
+      const pk = await this.pkForPage(opts.database, opts.table)
       if (offset >= DEEP_OFFSET) {
-        const pk = await this.pkForPage(opts.database, opts.table)
         const dj = deferredJoinSql({
           tableRef: table, pkCols: pk, whereSql, sorts: sortKeys(opts),
-          quote: c => quoteIdent(c, '`'), offset, limit: opts.pageSize, dialect: 'limit'
+          quote: c => quoteIdent(c, '`'), offset, limit: pageSize, dialect: 'limit'
         })
         if (dj) return dj
       }
-      return `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`
+      const sortSql = stableOrderBySql(sortKeys(opts), pk, s => quoteIdent(s, '`'))
+      return `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${pageSize} OFFSET ${offset}`
     }
     // 计数与取页并行（池上两条连接）：原串行 COUNT 全表扫完才取页，
     // 筛选翻页每页都付一次全表扫；现计数 15s 缓存，翻页只取页。
@@ -735,7 +735,7 @@ export class MysqlAdapter extends BaseAdapter {
       })
       totalEstimated = false
     }
-    const res = makeResult(rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
+    const res = makeResult(rows, t0, { maxRows: Math.max(this.maxRowsLimit, pageSize) })
     return { ...res, total, totalEstimated }
   }
 
@@ -745,7 +745,7 @@ export class MysqlAdapter extends BaseAdapter {
     const sql = `INSERT INTO ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} (${keys.map(k => quoteIdent(k, '`')).join(',')}) VALUES (${keys.map(() => '?').join(',')})`
     try {
       const [r] = await this.exec(sql, keys.map(k => this.norm(row[k])))
-      return { ok: true, message: bi(`已插入 ${(r as ResultSetHeader).affectedRows} 行`, `Inserted ${(r as ResultSetHeader).affectedRows} row(s)`) }
+      return affectedResult((r as ResultSetHeader).affectedRows, 'insert', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
@@ -759,7 +759,7 @@ export class MysqlAdapter extends BaseAdapter {
     const sql = `UPDATE ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} SET ${sets} WHERE ${cond}`
     try {
       const [r] = await this.exec(sql, [...keys.map(k => this.norm(row[k])), ...kk.map(k => this.norm(key[k]))])
-      return { ok: true, message: bi(`已更新 ${(r as ResultSetHeader).affectedRows} 行`, `Updated ${(r as ResultSetHeader).affectedRows} row(s)`) }
+      return affectedResult((r as ResultSetHeader).affectedRows, 'update', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
@@ -770,14 +770,13 @@ export class MysqlAdapter extends BaseAdapter {
     const sql = `DELETE FROM ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} WHERE ${cond}`
     try {
       const [r] = await this.exec(sql, kk.map(k => this.norm(key[k])))
-      return { ok: true, message: bi(`已删除 ${(r as ResultSetHeader).affectedRows} 行`, `Deleted ${(r as ResultSetHeader).affectedRows} row(s)`) }
+      return affectedResult((r as ResultSetHeader).affectedRows, 'remove', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
   async cancel(): Promise<void> {
     // 只取消会话连接上的查询窗口语句：元数据池上的分页/对象树不受影响，
     // 也不再 destroy 连接打断其它标签。流式查询带着已取回的行正常结束。
-    this.cancelled = true
     const threadId = Number((this.conn as any)?.connection?.threadId || 0)
     const hook = this.cancelHook
     this.cancelHook = null
@@ -840,8 +839,8 @@ export class MysqlAdapter extends BaseAdapter {
     const refTable = refParts.length > 1 ? `${q(refParts[0])}.${q(refParts.slice(1).join('.'))}` : `${q(database)}.${q(fk.refTable)}`
     const sql = `ALTER TABLE ${q(database)}.${q(table)} ADD CONSTRAINT ${q(fk.name)} FOREIGN KEY (${fk.columns.map(q).join(', ')}) `
       + `REFERENCES ${refTable} (${fk.refColumns.map(q).join(', ')})`
-      + (fk.onDelete ? ` ON DELETE ${fk.onDelete}` : '')
-      + (fk.onUpdate ? ` ON UPDATE ${fk.onUpdate}` : '')
+      + (normalizeFkAction(fk.onDelete) ? ` ON DELETE ${normalizeFkAction(fk.onDelete)}` : '')
+      + (normalizeFkAction(fk.onUpdate) ? ` ON UPDATE ${normalizeFkAction(fk.onUpdate)}` : '')
     await this.exec(sql)
     return sql
   }
@@ -900,7 +899,7 @@ export class MysqlAdapter extends BaseAdapter {
     }
     return out
   }
-  async explain(sqlText: string, database?: string): Promise<QueryResult> {
+  async explain(sqlText: string, database?: string, _timeoutMs = 0): Promise<QueryResult> {
     const head = sqlText.trim().slice(0, 12).toUpperCase()
     if (!/^(SELECT|UPDATE|DELETE|INSERT|REPLACE|WITH|TABLE)/.test(head)) {
       throw new Error(bi('仅支持对 SELECT/UPDATE/DELETE/INSERT 语句生成执行计划', 'Execution plan is only available for SELECT/UPDATE/DELETE/INSERT'))
@@ -1038,7 +1037,7 @@ export class MysqlAdapter extends BaseAdapter {
     return (rows as any[]).map(r => ({ name: r.name, expression: r.expr }))
   }
   async addCheckFresh(database: string, table: string, name: string, expression: string): Promise<string> {
-    const sql = `ALTER TABLE ${this.q(database)}.${this.q(table)} ADD CONSTRAINT ${this.q(name)} CHECK (${expression})`
+    const sql = `ALTER TABLE ${this.q(database)}.${this.q(table)} ADD CONSTRAINT ${this.q(name)} CHECK (${assertSingleSqlFragment(expression, 'CHECK 表达式')})`
     await this.exec(sql)
     return sql
   }
@@ -1061,12 +1060,14 @@ export class MysqlAdapter extends BaseAdapter {
     }))
   }
   async setPartitionFresh(database: string, table: string, sql: string): Promise<string> {
-    // 只允许 ALTER TABLE ... PARTITION 语句，避免前端误传任意 SQL
-    if (!/^\s*ALTER\s+TABLE/i.test(sql) || !/PARTITION/i.test(sql)) {
-      throw new Error(bi('分区语句必须是 ALTER TABLE ... PARTITION BY', 'Partition statement must be ALTER TABLE ... PARTITION BY'))
+    // M8：只允许对目标表本身的 ALTER TABLE ... PARTITION，且单条语句
+    const stmt = assertSingleSqlFragment(sql.replace(/;\s*$/, ''), '分区语句')
+    const m = /^ALTER\s+TABLE\s+(?:`([^`]+)`\s*\.\s*)?`?([A-Za-z0-9_$]+)`?\b[\s\S]*\bPARTITION\b/i.exec(stmt)
+    if (!m || (m[1] && m[1] !== database) || m[2] !== table) {
+      throw new Error(bi('分区语句必须是针对当前表的 ALTER TABLE ... PARTITION BY', 'Partition statement must be ALTER TABLE ... PARTITION BY for the current table'))
     }
-    await this.exec(sql)
-    return sql
+    await this.exec(stmt)
+    return stmt
   }
 
   /** 复制表：CREATE TABLE ... LIKE 复制结构，可选 INSERT ... SELECT 复制数据 */
@@ -1085,7 +1086,8 @@ export class MysqlAdapter extends BaseAdapter {
 
   /** 表维护：CHECK / OPTIMIZE / ANALYZE / REPAIR —— 返回结果行，界面里逐行展示 */
   async maintainTableFresh(database: string, table: string, op: string): Promise<MaintainResult> {
-    const kw = op === 'optimize' ? 'OPTIMIZE' : op === 'analyze' ? 'ANALYZE' : op === 'repair' ? 'REPAIR' : 'CHECK'
+    const kw = op === 'optimize' ? 'OPTIMIZE' : op === 'analyze' ? 'ANALYZE' : op === 'repair' ? 'REPAIR' : op === 'check' ? 'CHECK' : ''
+    if (!kw) throw new Error(bi(`不支持的维护操作: ${op}`, `Unsupported maintain operation: ${op}`))
     const sql = `${kw} TABLE ${this.q(database)}.${this.q(table)}`
     const [rows] = await this.exec(sql)
     const lines = (Array.isArray(rows) ? rows : []).map((r: any) =>
@@ -1095,9 +1097,9 @@ export class MysqlAdapter extends BaseAdapter {
 
   private norm(v: any): any {
     if (v === undefined) return null
-    if (v && typeof v === 'object' && v.__binary) return null
+    const bin = decodeBinaryValue(v); if (bin) return bin
     if (typeof v === 'string') {
-      if (/^\d{4}-\d{2}-\d{2}T/.test(v)) return new Date(v)
+      if (isTzAwareIso(v)) return new Date(v) // M12：naive ISO 文本不误转
     }
     return v
   }

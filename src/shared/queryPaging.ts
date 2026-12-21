@@ -449,7 +449,7 @@ function rewriteLimit(
 
 /** SQL Server：TOP / OFFSET-FETCH 改写（OFFSET/FETCH 必须有 ORDER BY） */
 function rewriteMssql(
-  body: string, text: string, tokens: Token[], top: Token[],
+  body: string, text: string, _tokens: Token[], top: Token[],
   mainSelect: Token, off: number, want: number
 ): Rewrite | null {
   const hasUnion = top.some(tk => ['UNION', 'EXCEPT', 'INTERSECT'].includes(tk.word))

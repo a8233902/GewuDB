@@ -1195,17 +1195,17 @@ kbd {
 .dtable tbody tr.row-new td.rownum { color: var(--fg-2); font-weight: 700; }
 .dtable tbody tr.row-del td { opacity: .45; text-decoration: line-through; }
 /* 查询结果网格底栏：横向通栏（不是浮层小胶囊）、
-   高 20px、浅一档灰底（#404040 / 亮色 #eceef1）、左侧 ＋ − ✓ ✕ 四个 24px 宽按钮，
-   图标 12px 居中；只读时四个按钮同为暗灰，无边框无圆角。 */
+   浅一档灰底（#404040 / 亮色 #eceef1）、左侧 ＋ − ✓ ✕ 按钮，
+   图标 17px（✕ 16px）居中、热区至少 30px；只读时四个按钮同为暗灰，无边框无圆角。 */
 .grid-editbar {
   display: flex; align-items: center; gap: 0; flex-shrink: 0;
-  height: calc(var(--hit) + 2px); padding: 0 4px;
+  height: max(34px, calc(var(--hit) + 2px)); padding: 0 4px;
   background: var(--grid-foot-bg);
   border-top: 1px solid var(--grid-foot-line);
 }
-/* 图标按钮命中区 = --hit（UX-13） */
+/* 图标按钮命中区至少 30px（compact 的 --hit 26px 也不缩小底部编辑钮） */
 .grid-editbar button {
-  width: var(--hit); height: var(--hit); display: inline-flex; align-items: center; justify-content: center;
+  width: max(var(--hit), 30px); height: max(var(--hit), 30px); display: inline-flex; align-items: center; justify-content: center;
   border: none; background: transparent; color: var(--grid-foot-fg); border-radius: 0; padding: 0; cursor: pointer;
 }
 .grid-editbar button:hover:not(:disabled) { background: var(--grid-foot-hover); color: var(--grid-foot-fg); }
@@ -1216,7 +1216,7 @@ kbd {
 .grid-editbar button.ok.armed { color: var(--accent-ink); opacity: 1; }
 /* 导出：和 ＋ − ✓ ✕ 同排、靠这条底栏最右端；比图标按钮大一号，带文字 */
 .grid-editbar button.ge-export {
-  margin-left: auto; width: auto; height: var(--hit); padding: 0 10px; gap: 5px;
+  margin-left: auto; width: auto; height: max(var(--hit), 30px); padding: 0 10px; gap: 5px;
   font-size: 12.5px; border: 1px solid var(--grid-foot-line); border-radius: 3px;
 }
 .grid-toolbar {
@@ -2376,7 +2376,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 
 /* —— 底部视图切换（▦ 网格 / ▤ 表单，当前项蓝底） —— */
 .view-toggle { display: flex; flex: none; gap: 2px; margin-left: 8px; padding-left: 8px; border-left: 1px solid var(--line); }
-.vt-btn { width: var(--hit); height: var(--hit); display: grid; place-items: center; background: transparent; border: 1px solid transparent; border-radius: 3px; color: var(--fg-3); }
+.vt-btn { width: max(var(--hit), 30px); height: max(var(--hit), 30px); display: grid; place-items: center; background: transparent; border: 1px solid transparent; border-radius: 3px; color: var(--fg-3); }
 .vt-btn:hover { color: var(--fg); background: var(--sel); }
 .vt-btn.on { background: var(--accent-fill-strong); border-color: var(--accent-fill-strong); color: #fff; }
 
@@ -2730,12 +2730,13 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .pf-fill { height: 100%; background: var(--accent-ink); }
 .pf-fill.err { background: var(--red); }
 .pf-time { font-family: var(--mono); font-size: 11px; color: var(--fg-3); text-align: right; }
-.rec-nav { display: flex; align-items: center; gap: 3px; padding: 0 10px; height: calc(var(--hit) + 4px); flex-wrap: nowrap; overflow: hidden; border-top: 1px solid var(--line); background: var(--panel); flex-shrink: 0; font-size: 11px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.rec-nav { display: flex; align-items: center; gap: 3px; padding: 0 10px; height: max(34px, calc(var(--hit) + 4px)); flex-wrap: nowrap; overflow: hidden; border-top: 1px solid var(--line); background: var(--panel); flex-shrink: 0; font-size: 11px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .rec-nav > * { flex: none; white-space: nowrap; }
 .rec-nav .spacer, .rec-nav > div[style] { flex: 1 1 0; min-width: 0; }
-/* 底部记录导航的小方钮：热区 --hit，字放大到 14px，避免 ⏮ ▶ 等符号看不清 */
+/* 底部记录导航的小方钮：热区至少 30px（编辑图标 17px/✕ 16px），
+   表单视图 ◀ ▶ ⏮ ⏭ 等文字符号保持 13.5px，避免撑乱底栏 */
 .rec-nav .btn.icon {
-  height: var(--hit); min-width: var(--hit); padding: 0; font-size: 13.5px; line-height: 1;
+  height: max(var(--hit), 30px); min-width: max(var(--hit), 30px); padding: 0; font-size: 13.5px; line-height: 1;
   border-radius: var(--radius-sm); color: var(--fg-2);
 }
 .rec-nav .btn.icon:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
@@ -3583,7 +3584,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 
 /* —— 查询结果底栏 —— */
 .grid-status {
-  display: flex; align-items: center; gap: 6px; height: calc(var(--hit) + 2px); padding: 0 10px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap;
+  display: flex; align-items: center; gap: 6px; height: max(34px, calc(var(--hit) + 2px)); padding: 0 10px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap;
   border-top: 1px solid var(--line); background: var(--bg-2); flex-shrink: 0;
   font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums;
 }
@@ -3592,7 +3593,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .grid-status .gs-hint { color: var(--fg-3); margin-right: 4px; }
 .grid-status > * { flex: none; }
 .grid-status .spacer { flex: 1 1 0; min-width: 0; }
-.grid-status .btn.icon { height: var(--hit); min-width: var(--hit); padding: 0 4px; }
+.grid-status .btn.icon { height: max(var(--hit), 30px); min-width: max(var(--hit), 30px); padding: 0 4px; }
 
 /* 报错头的小标签（ 消息面板的 severity chip） */
 .qerr-badge {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
 import { Icon, dbLabel, DbBrandIcon } from './Icon'
 import type { ConnectionConfig, DbType } from '@shared/types'
 import { useStore } from '../store/useStore'
@@ -7,6 +7,7 @@ import { useEscClose } from '../utils/useEscClose'
 import { AsyncButton } from './AsyncButton'
 import { TEST_CONNECTION_TIMEOUT_MS } from '@shared/friendlyError'
 import { validateConnection, connFieldTab, type ConnField } from '@shared/uxLayout'
+import { defaultSslForNewConnection } from '@shared/security'
 
 const defaultPort: Record<DbType, number> = { mysql: 3306, mariadb: 3306, mssql: 1433, mongodb: 27017, postgres: 5432, sqlite: 0, redis: 6379 }
 const defaultUser: Partial<Record<DbType, string>> = { mysql: 'root', mariadb: 'root', mssql: 'sa', postgres: 'postgres', redis: '' }
@@ -15,7 +16,7 @@ const defaultDb: Partial<Record<DbType, string>> = { mongodb: 'admin', redis: '0
 const empty = (type: DbType = 'mysql'): ConnectionConfig => ({
   id: '', name: '', type, host: '127.0.0.1', port: defaultPort[type] || 3306, user: defaultUser[type] ?? 'root', password: '',
   database: defaultDb[type] ?? '', color: '#1f82c5', group: '', ssh: { enabled: false, host: '', port: 22, user: '', password: '', privateKeyPath: '' },
-  ssl: { enabled: false, rejectUnauthorized: true }, createdAt: Date.now()
+  ssl: defaultSslForNewConnection(type), createdAt: Date.now()
 })
 
 /**
@@ -42,7 +43,9 @@ function pickType(c: ConnectionConfig, type: DbType): Partial<ConnectionConfig> 
     port: defaultPort[type],
     user: defaultUser[type] ?? '',
     database: defaultDb[type] ?? '',
-    host: c.host === 'local' ? '127.0.0.1' : c.host
+    host: c.host === 'local' ? '127.0.0.1' : c.host,
+    // H7：新建 MSSQL 默认加密+验证书；存量连接编辑不走选类型，不会被改写
+    ssl: defaultSslForNewConnection(type)
   }
 }
 

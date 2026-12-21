@@ -67,7 +67,7 @@ function lazyRows(columns: string[], cols: any[][], offset: number, count: numbe
     has(t, k) {
       return idx(k) >= 0 || Reflect.has(t, k)
     },
-    ownKeys(t) {
+    ownKeys(_t) {
       const keys: string[] = new Array(count + 1)
       for (let i = 0; i < count; i++) keys[i] = String(i)
       keys[count] = 'length'

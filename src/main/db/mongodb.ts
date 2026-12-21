@@ -1,8 +1,11 @@
-﻿import { MongoClient, Db, ObjectId, Long, type Collection, type Filter, type Document } from 'mongodb'
+﻿import { MongoClient, Db, ObjectId, Long, Binary, type Collection, type Filter, type Document } from 'mongodb'
 import { log } from '../services/log'
-import { BaseAdapter, makeResult, sortKeys, isPlainBrowse } from './base'
+import { BaseAdapter, makeResult, sortKeys, isPlainBrowse, decodeBinaryValue, type QueryExecOptions } from './base'
 import { bi } from '../../shared/i18n'
+import { mongoFilterValues } from '../../shared/batchM'
+import { mongoSampleSize, stableSortKeys } from '../../shared/batchL'
 import { buildFilterTree, treeToMongo, splitFilterList } from '../../shared/filters'
+import { safePageWindow } from '../../shared/security'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
   ColumnDef, TableDesignPlan, IndexMeta, DbUser, ServerStatusItem, FilterCondition, TableProperties
@@ -35,6 +38,11 @@ export class MongoAdapter extends BaseAdapter {
   protected override onMetaInvalidated(): void { this.keysetCache.clear() }
 
   private client: MongoClient | null = null
+  private activeCursors = new Set<any>()
+  private async drainCursor(cursor: any): Promise<any[]> {
+    this.activeCursors.add(cursor)
+    try { return await cursor.toArray() } finally { this.activeCursors.delete(cursor) }
+  }
 
   async connect(): Promise<void> {
     const host = this.cfg.host.includes('://') ? this.cfg.host : `mongodb://${this.cfg.host}:${this.cfg.port || 27017}`
@@ -102,11 +110,14 @@ export class MongoAdapter extends BaseAdapter {
 
   async tableMetaFresh(database: string, collection: string): Promise<TableMeta> {
     const col = this.db(database).collection(collection)
-    // 采样/行数估算/索引三路并行；行数用 estimatedDocumentCount（元数据，
-    // 原 countDocuments({}) 大集合全扫）
-    const [sample, count, idx] = await Promise.all([
-      col.find({}).limit(50).maxTimeMS(10000).toArray(),
-      col.estimatedDocumentCount().catch(() => undefined),
+    // L10：行数用 estimatedDocumentCount（元数据，原 countDocuments({}) 大集合全扫）；
+    // 列推断采样加大到 200 且走 $sample 随机取样（原自然序前 50，稀疏字段易漏列），
+    // $sample 不可用（视图等）回落 find limit；索引与采样并行。
+    const count = await col.estimatedDocumentCount().catch(() => undefined)
+    const sampleSize = mongoSampleSize(count)
+    const [sample, idx] = await Promise.all([
+      col.aggregate([{ $sample: { size: sampleSize } }], { maxTimeMS: 10000 }).toArray()
+        .catch(e => { log.warn('mongodb', e); return col.find({}).limit(sampleSize).maxTimeMS(10000).toArray() }),
       col.indexes().catch(e => { log.warn('mongodb', e); return [] as any[] })
     ])
     const typeMap = new Map<string, Set<string>>()
@@ -117,7 +128,8 @@ export class MongoAdapter extends BaseAdapter {
         typeMap.get(k)!.add(t)
       }
     }
-    const columns: ColumnMeta[] = [...typeMap.entries()].map(([name, types], i) => ({
+    const entries = [...typeMap.entries()].sort(([a], [b]) => (a === '_id' ? -1 : b === '_id' ? 1 : 0))
+    const columns: ColumnMeta[] = entries.map(([name, types], i) => ({
       name,
       type: [...types].join(' | '),
       nullable: types.has('null'),
@@ -149,7 +161,7 @@ export class MongoAdapter extends BaseAdapter {
     return base
   }
 
-  async queryFresh(sql: string, database?: string): Promise<QueryResult> {
+  async queryFresh(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
     const db = this.db(database)
     let text = sql.trim()
@@ -184,25 +196,39 @@ export class MongoAdapter extends BaseAdapter {
     let info = ''
     switch (method) {
       case 'find': {
-        docs = await col.find(this.normalizeFilter(arg)).limit(this.maxRowsLimit).toArray()
+        const cap = this.maxRowsLimit >= Number.MAX_SAFE_INTEGER - 1 ? 0 : this.maxRowsLimit + 1
+        let cursor: any = col.find(this.normalizeFilter(arg))
+        if (cap) cursor = cursor.limit(cap)
+        const timeoutMs = this.timeoutOf(opts)
+        if (timeoutMs) cursor = cursor.maxTimeMS(timeoutMs)
+        docs = await this.drainCursor(cursor)
         info = bi(`find: ${docs.length} 个文档`, `find: ${docs.length} document(s)`)
         break
       }
       case 'aggregate': {
         if (!Array.isArray(arg)) throw new Error(bi('aggregate 需要数组管道', 'aggregate requires an array pipeline'))
-        docs = await col.aggregate(arg, { maxTimeMS: 60000 }).toArray()
+        const hasWriteStage = arg.some((st: any) => st && typeof st === 'object' && ('$out' in st || '$merge' in st))
+        const cap = this.maxRowsLimit >= Number.MAX_SAFE_INTEGER - 1 ? 0 : this.maxRowsLimit + 1
+        const pipeline = !hasWriteStage && cap ? [...arg, { $limit: cap }] : arg
+        docs = await this.drainCursor(col.aggregate(pipeline, { maxTimeMS: this.timeoutOf(opts) || 60000 }))
         info = bi(`aggregate: ${docs.length} 个文档`, `aggregate: ${docs.length} document(s)`)
         break
       }
       case 'count': case 'countDocuments': {
-        const n = await col.countDocuments(this.normalizeFilter(arg))
+        const n = await col.countDocuments(this.normalizeFilter(arg), this.timeoutOf(opts) ? { maxTimeMS: this.timeoutOf(opts) } : undefined)
         docs = [{ count: n }]; info = `count: ${n}`
         break
       }
       case 'distinct': {
         const a = Array.isArray(arg) ? arg : []
         const key = String(a[0] || '')
-        const vals = await col.distinct(key, this.normalizeFilter(a[1] || {}))
+        const cap = this.maxRowsLimit >= Number.MAX_SAFE_INTEGER - 1 ? 1000000 : this.maxRowsLimit + 1
+        const vals = (await this.drainCursor(col.aggregate([
+          { $match: this.normalizeFilter(a[1] || {}) },
+          { $group: { _id: `$${key}` } },
+          { $sort: { _id: 1 } },
+          { $limit: cap }
+        ], { maxTimeMS: this.timeoutOf(opts) || 60000 }))).map((r: any) => r._id)
         docs = vals.map(v => ({ value: v })); info = bi(`distinct ${key}: ${vals.length} 个值`, `distinct ${key}: ${vals.length} value(s)`)
         break
       }
@@ -252,7 +278,7 @@ export class MongoAdapter extends BaseAdapter {
     return makeResult(docs, t0, { maxRows: this.maxRowsLimit, info })
   }
 
-  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+  async pageFresh(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
     const col = this.db(opts.database).collection(opts.table)
     let filter: Filter<Document> = {}
@@ -271,33 +297,36 @@ export class MongoAdapter extends BaseAdapter {
         switch (c.op) {
           case 'isNull': return { [c.field]: null }
           case 'isNotNull': return { [c.field]: { $ne: null } }
+          // L10：contains 未锚定 $regex 大集合全扫不可避免（语义即子串）；已转义防 ReDoS 注入，取页/计数均带 maxTimeMS 上限
           case 'contains': return { [c.field]: { $regex: escapeRegex(v), $options: 'i' } }
           case 'notContains': return { [c.field]: { $not: { $regex: escapeRegex(v), $options: 'i' } } }
           case 'startsWith': return { [c.field]: { $regex: '^' + escapeRegex(v), $options: 'i' } }
           case 'endsWith': return { [c.field]: { $regex: escapeRegex(v) + '$', $options: 'i' } }
-          case '=': return { [c.field]: v }
-          case '<>': return { [c.field]: { $ne: v } }
+          // M9：数值/布尔字段用变体 $in 匹配，字符串字段仍命中自身
+          case '=': { const vs = mongoFilterValues(String(v)); return vs.length > 1 ? { [c.field]: { $in: vs } } : { [c.field]: v } }
+          case '<>': { const vs = mongoFilterValues(String(v)); return vs.length > 1 ? { [c.field]: { $nin: vs } } : { [c.field]: { $ne: v } } }
           // 多值：逗号/换行分隔，兼容 'a', 'b' 带引号格式（来自建议值多选 / 粘贴），生成 $in 条件
-          case 'in': return { [c.field]: { $in: splitFilterList(v) } }
-          case 'notIn': return { [c.field]: { $nin: splitFilterList(v) } }
+          case 'in': return { [c.field]: { $in: splitFilterList(v).flatMap(x => mongoFilterValues(x)) } }
+          case 'notIn': return { [c.field]: { $nin: splitFilterList(v).flatMap(x => mongoFilterValues(x)) } }
           default: return { [c.field]: { [`$${c.op}`]: v } }
         }
       })
       if (built) filter = built
     }
     const plain = isPlainBrowse(opts)
-    const keys = sortKeys(opts)
-    const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
+    // L11：无显式排序默认 _id 序（走 _id 索引、翻页稳定）；显式排序补 _id tiebreaker
+    const keys = stableSortKeys(sortKeys(opts), ['_id'])
+    const { page: pageNo, pageSize, offset } = safePageWindow(opts.page, opts.pageSize)
     // _id 单键排序顺序翻页走键集续页：filter 追加 _id > 上页末尾，skip=0，
     // 深页成本恒为单页（_id 索引定位）；跳页/其它排序保守走 skip（语义不变）。
     const keysetKey = `${opts.database}\0${opts.table}\0${JSON.stringify(filter)}\0${keys.map(k => k.field + k.order).join(',')}`
     const cached = this.keysetCache.get(keysetKey)
     const useKeyset = keys.length === 1 && keys[0].field === '_id' && offset > 0
-      && cached && cached.page === opts.page - 1 && cached.pageSize === opts.pageSize
+      && cached && cached.page === pageNo - 1 && cached.pageSize === pageSize
     const findFilter: Filter<Document> = useKeyset
       ? { $and: [filter, { _id: keys[0].order === 'desc' ? { $lt: cached!.lastId } : { $gt: cached!.lastId } }] } as Filter<Document>
       : filter
-    let cursor = col.find(findFilter).skip(useKeyset ? 0 : offset).limit(opts.pageSize).maxTimeMS(30000)
+    let cursor = col.find(findFilter).skip(useKeyset ? 0 : offset).limit(pageSize).maxTimeMS(30000)
     if (keys.length) {
       cursor = cursor.sort(Object.fromEntries(keys.map(k => [k.field, k.order === 'desc' ? -1 : 1]))).allowDiskUse(true)
     }
@@ -311,9 +340,9 @@ export class MongoAdapter extends BaseAdapter {
       cursor.toArray()
     ])
     if (keys.length === 1 && keys[0].field === '_id' && docs.length) {
-      this.keysetCache.set(keysetKey, { page: opts.page, pageSize: opts.pageSize, lastId: docs[docs.length - 1]._id })
+      this.keysetCache.set(keysetKey, { page: pageNo, pageSize, lastId: docs[docs.length - 1]._id })
     }
-    const res = makeResult(docs, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
+    const res = makeResult(docs, t0, { maxRows: Math.max(this.maxRowsLimit, pageSize) })
     return { ...res, total, totalEstimated: plain }
   }
 
@@ -382,7 +411,9 @@ export class MongoAdapter extends BaseAdapter {
   }
 
   async cancel(): Promise<void> {
-    try { await this.client?.db('admin').command({ killOp: 1 }) } catch (e) { log.warn('mongodb', e); /* ignore */ }
+    const cursors = [...this.activeCursors]
+    this.activeCursors.clear()
+    await Promise.all(cursors.map(async c => { try { await c.close() } catch (e) { log.warn('mongodb', e) } }))
   }
 
   /** 批量写入：insertMany（真实批量，非逐条） */
@@ -446,8 +477,13 @@ export class MongoAdapter extends BaseAdapter {
     const tgt = this.db(targetDb || database)
     await tgt.createCollection(newName)
     if (withData) {
-      const docs = await src.collection(table).find({}).toArray()
-      if (docs.length) await tgt.collection(newName).insertMany(docs as any[])
+      const cursor = src.collection(table).find({}).batchSize(500)
+      let batch: any[] = []
+      for await (const doc of cursor) {
+        batch.push(doc)
+        if (batch.length >= 500) { await tgt.collection(newName).insertMany(batch as any[]); batch = [] }
+      }
+      if (batch.length) await tgt.collection(newName).insertMany(batch as any[])
     }
     return [`db.${table}.copyTo("${newName}")`]
   }
@@ -506,7 +542,7 @@ export class MongoAdapter extends BaseAdapter {
     }
     return out
   }
-  async explain(sqlText: string, database?: string): Promise<QueryResult> {
+  async explain(sqlText: string, database?: string, timeoutMs = 0): Promise<QueryResult> {
     const t0 = Date.now()
     const text = sqlText.trim()
     const m = text.match(/^db\.([A-Za-z0-9_$-]+)\.(find|findOne|aggregate)\(([\s\S]*)\)\s*;?$/)
@@ -520,7 +556,7 @@ export class MongoAdapter extends BaseAdapter {
       const cmd: any = op === 'aggregate'
         ? { aggregate: coll, pipeline: Array.isArray(parsed) ? parsed : [], cursor: {}, explain: true }
         : { explain: { find: coll, filter: parsed || {} }, verbosity: 'executionStats' }
-      const res: any = await db.command(cmd)
+      const res: any = await db.command(cmd, timeoutMs ? { maxTimeMS: timeoutMs } as any : undefined)
       return makeResult([{ plan: JSON.stringify(res, null, 2) }], t0, { maxRows: 10 })
     } catch (e: any) {
       throw new Error(bi(`执行计划失败：${e?.message || e}`, `Explain failed: ${e?.message || e}`))
@@ -553,9 +589,10 @@ export class MongoAdapter extends BaseAdapter {
       if (v === undefined) continue
       if (k === '_id') {
         out._id = typeof v === 'string' && /^[0-9a-fA-F]{24}$/.test(v) ? new ObjectId(v) : v
-      } else if (v && typeof v === 'object' && (v as any).__binary) {
-        out[k] = null
-      } else out[k] = v
+      } else {
+        const bin = decodeBinaryValue(v)
+        out[k] = bin ? new Binary(bin) : v
+      }
     }
     return out
   }

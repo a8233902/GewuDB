@@ -8,6 +8,7 @@
  * 解析在渲染进程完成：DOMParser 与 WebCrypto 都可用，主进程只负责读写文件。
  */
 import type { ConnectionConfig, DbType } from '@shared/types'
+import { redactConnectionForExport, encryptExportText, decryptExportText } from '@shared/security'
 
 /** GewuDB 导出文件标识 */
 export const EXPORT_FORMAT = 'gewudb-connections'
@@ -162,8 +163,15 @@ export async function parseNavicatNcx(content: string): Promise<ImportResult> {
 }
 
 /** 解析 GewuDB 导出文件 */
-export function parseGewudbExport(content: string): ImportResult {
-  const data = JSON.parse(content)
+export const NEED_EXPORT_PASSWORD = 'NEED_EXPORT_PASSWORD'
+export async function parseGewudbExport(content: string, exportPassword?: string): Promise<ImportResult> {
+  let data = JSON.parse(content)
+  if (data?.encrypted) {
+    if (!exportPassword) throw new Error(NEED_EXPORT_PASSWORD)
+    let plain: string
+    try { plain = await decryptExportText(data, exportPassword) } catch { throw new Error('导出密码不正确或文件已损坏') }
+    data = JSON.parse(plain)
+  }
   const list: any[] = Array.isArray(data) ? data : Array.isArray(data?.connections) ? data.connections : []
   if (!list.length) throw new Error('文件里没有连接')
   const out: ConnectionConfig[] = []
@@ -195,16 +203,37 @@ export async function parseConnectionFile(content: string): Promise<ImportResult
   return parseGewudbExport(text)
 }
 
-/** 生成 GewuDB 导出内容（含明文密码，导出前已有提示） */
+/** H8：默认导出脱敏，不含任何口令。 */
 export function serializeConnections(list: ConnectionConfig[]): string {
   return JSON.stringify({
     format: EXPORT_FORMAT,
     version: EXPORT_VERSION,
     exportedAt: new Date().toISOString(),
     app: 'GewuDB',
+    connections: list.map(c => {
+      const r = redactConnectionForExport(c)
+      return {
+        name: r.name, type: r.type, host: r.host, port: r.port, user: r.user, password: '',
+        database: r.database, color: r.color, group: r.group, ssh: r.ssh, ssl: r.ssl, http: r.http
+      }
+    })
+  }, null, 2)
+}
+
+/** H8：用户设置导出密码时才包含凭证，且整包 AES-GCM 加密。 */
+export async function serializeConnectionsEncrypted(list: ConnectionConfig[], exportPassword: string): Promise<string> {
+  const inner = JSON.stringify({
     connections: list.map(c => ({
       name: c.name, type: c.type, host: c.host, port: c.port, user: c.user, password: c.password,
-      database: c.database, color: c.color, group: c.group, ssh: c.ssh, ssl: c.ssl
+      database: c.database, color: c.color, group: c.group, ssh: c.ssh, ssl: c.ssl, http: c.http
     }))
+  })
+  const payload = await encryptExportText(inner, exportPassword)
+  return JSON.stringify({
+    format: EXPORT_FORMAT,
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    app: 'GewuDB',
+    ...payload
   }, null, 2)
 }

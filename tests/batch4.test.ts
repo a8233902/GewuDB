@@ -76,7 +76,8 @@ test('UX-24 导出四路副标题区分（结果集/整表向导/转储/备份�
   const sidebar = comp('Sidebar.tsx')
   assert.match(sidebar, /label: t\('转储 SQL 文件'\), hint: t\('结构与数据导出为 SQL 脚本'\)/)
   assert.match(sidebar, /hint: t\('整表或多表导出到文件'\)/)
-  assert.match(comp('DataGrid.tsx'), /label: t\('导出为'\), hint: t\('当前结果集导出到文件'\)/)
+  assert.match(comp('DataGrid.tsx'), /id: 'export', label: t\('导出为'\), icon: 'download'/)
+  assert.ok(!comp('DataGrid.tsx').includes("hint: t('当前结果集导出到文件')"))
   // 菜单组件真的渲染 hint（主菜单 + 右键菜单）
   assert.match(comp('MenuBar.tsx'), /mi-hint/)
   assert.match(comp('ContextMenu.tsx'), /ci-hint/)

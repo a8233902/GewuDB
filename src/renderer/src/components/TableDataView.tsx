@@ -126,11 +126,15 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const activeGroupIdRef = useRef('')
   if (activeGroup) activeGroupIdRef.current = activeGroup.id
   /** 写当前筛选组的准则：保留原 setConds(数组 | updater) 的调用方式 */
+  const condUidRef = useRef(1)
   const setConds = useCallback((updater: FilterCondition[] | ((prev: FilterCondition[]) => FilterCondition[])) => {
     const id = activeGroupIdRef.current
-    setGroups(gs => gs.map(g => g.id === id
-      ? { ...g, conditions: typeof updater === 'function' ? (updater as (prev: FilterCondition[]) => FilterCondition[])(g.conditions) : updater }
-      : g))
+    setGroups(gs => gs.map(g => {
+      if (g.id !== id) return g
+      const next = typeof updater === 'function' ? (updater as (prev: FilterCondition[]) => FilterCondition[])(g.conditions) : updater
+      // M5：每行补稳定 _uid（已有保留），删除中间行不串输入状态
+      return { ...g, conditions: next.map(c => c._uid ? c : { ...c, _uid: condUidRef.current++ }) }
+    }))
   }, [])
   /** 已点「应用」生效的准则（决定实际查询与列头漏斗） */
   const [applied, setApplied] = useState<FilterCondition[]>([])
@@ -193,10 +197,15 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   /** 请求序号：丢弃快速翻页/连改筛选时后到的旧响应 */
   const loadSeq = useRef(0)
 
-  const load = async (override?: FilterCondition[]) => {
+  /**
+   * 取当前页数据。seamless=true 是提交新增后的无缝刷新：旧数据与网格保持
+   * 挂载、不亮 spinner/浮层，新数据就绪整份替换，整个数据框不闪一下；
+   * 失败也保留旧数据，只走状态栏提示，不顶出错误条把网格挤下去。
+   */
+  const load = async (override?: FilterCondition[], seamless = false) => {
     const seq = ++loadSeq.current
     const useConds = override ?? applied
-    setLoading(true); setError(null)
+    if (!seamless) { setLoading(true); setError(null) }
     try {
       const r = adoptResult<DataPageResult>(await window.api.data.page(connId, {
         database, table, page, pageSize, filters: {},
@@ -224,7 +233,12 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         rowCount: r.rowCount,
         recordPos: tPlain('第 {i} 条记录（共 {n} 条）', { i: (((page - 1) * pageSize) + 1).toLocaleString(), n: r.totalEstimated ? tPlain('约 {n}', { n: Number(r.total || 0).toLocaleString() }) : Number(r.total || 0).toLocaleString() })
       })
-    } catch (e: any) { if (seq === loadSeq.current) setError(friendly(e?.message || String(e)).summary) }
+    } catch (e: any) {
+      if (seq !== loadSeq.current) return
+      const summary = friendly(e?.message || String(e)).summary
+      if (seamless && data) toast(summary, 'err')
+      else setError(summary)
+    }
     finally { if (seq === loadSeq.current) setLoading(false) }
   }
 
@@ -937,7 +951,12 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     }
     const res = await window.api.data.update(connId, database, table, key, patch)
     toast(m(res.message), res.ok ? 'ok' : 'err')
-    if (res.ok) void load()
+    // 成功原地更新当前行（草稿与新值一致，暂存标记自动消失），不整页重拉闪一下；
+    // 失败保留草稿与原数据，只走状态栏提示
+    if (res.ok && data) {
+      data.rows[safeIndex] = { ...current, ...patch }
+      setData({ ...data })
+    }
   }
   /** 取消表单暂存，恢复原值 */
   const cancelForm = () => {
@@ -954,7 +973,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     for (const c of columns) row[c] = null
     const r = await window.api.data.insert(connId, database, table, row)
     toast(m(r.message), r.ok ? 'ok' : 'err')
-    if (r.ok) { await load() }
+    // 新增要补数据库生成值：无缝刷新，旧数据顶着、新数据就绪再替换，不闪
+    if (r.ok) { await load(undefined, true) }
   }
 
   const deleteRecord = async () => {
@@ -967,7 +987,12 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     if (!(await confirmOk({ tone: 'warning', message: (t('确定删除这一行吗？')) }))) return
     const r = await window.api.data.remove(connId, database, table, key)
     toast(m(r.message), r.ok ? 'ok' : 'err')
-    if (r.ok) { setFormRow(0); await load() }
+    // 成功原地移除当前行并停在相邻记录，不整页重拉、不跳回第一条
+    if (r.ok && data) {
+      data.rows.splice(safeIndex, 1)
+      setData({ ...data, rowCount: data.rows.length, total: Math.max(0, data.total - 1) })
+      setFormRow(Math.max(0, Math.min(safeIndex, data.rows.length - 1)))
+    }
   }
 
   /* —— 单元格查看器内容 —— */
@@ -1085,15 +1110,14 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const total = Number(data?.total || 0)
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
   const firstOfPage = total ? (page - 1) * pageSize + 1 : 0
-  const lastOfPage = Math.min(page * pageSize, total)
 
   const viewToggle = (
     <div className="view-toggle">
       <button className={`vt-btn ${view === 'grid' ? 'on' : ''}`} title={t('网格视图')} onClick={() => void switchViewGuarded('grid')}>
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M3 15h18M9 9v11M15 9v11" /></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M3 15h18M9 9v11M15 9v11" /></svg>
       </button>
       <button className={`vt-btn ${view === 'form' ? 'on' : ''}`} title={t('表单视图')} onClick={() => void switchViewGuarded('form')}>
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>
       </button>
     </div>
   )
@@ -1180,7 +1204,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         {conds.map((c, i) => {
           const k = rowKind(c)
           const depth = depths[i] || 0
-          return <div key={i} data-i={i} className={`flt-row ${activeCond === i ? 'on' : ''} ${showPlus(i) ? 'last' : ''}`}
+          return <div key={c._uid ?? i} data-i={i} className={`flt-row ${activeCond === i ? 'on' : ''} ${showPlus(i) ? 'last' : ''}`}
             style={{ paddingLeft: 8 + depth * 18 }}
             onMouseDown={() => setActiveCond(i)}>
             <input type="checkbox" className="flt-chk" checked={c.enabled !== false}
@@ -1352,10 +1376,19 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           filterFields={filteredFields}
           view="grid" onView={v => setView(v)} bottomSlot={cellViewer}
           onActiveCell={c => setActive(c)}
-          onViewCell={() => setCellPanel(true)}
           onExport={fmt => void exportTable(fmt)}
           onPendingCount={setGridPending} onEditingDirty={setGridEditingDirty}
-          onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => void load()} />}
+          onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => void load()}
+          onRowsCommitted={(rows, totalDelta) => setData(prev => prev
+            ? { ...prev, rows, rowCount: rows.length, total: Math.max(0, prev.total + totalDelta) }
+            : prev)}
+          onSeamlessRefresh={() => void load(undefined, true)}
+          onCellPatched={(ri, col, v) => {
+            // 同一 rows 数组原地换行对象：引用不变，网格不重置选中/滚动
+            if (!data?.rows[ri]) return
+            data.rows[ri] = { ...data.rows[ri], [col]: v }
+            setData({ ...data })
+          }} />}
 
         {data && view === 'tree' && <DocTreeView rows={data.rows} />}
 
@@ -1392,13 +1425,13 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           </div>
           {/* 表单视图底部栏：记录操作 + 导航 + 视图切换 */}
           <div className="rec-nav">
-            <button className="btn ghost icon" title={t('添加记录 ＋')} onClick={() => void addRecord()}>＋</button>
-            <button className="btn ghost icon" title={t('删除记录 −')} disabled={!current} onClick={() => void deleteRecord()}>−</button>
-            <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={async () => { if (await confirmDiscardStaged(t('刷新'))) void load() }}>⟳</button>
+            <button className="btn ghost icon" title={t('添加记录 ＋')} onClick={() => void addRecord()}><Icon name="plus" size={17} /></button>
+            <button className="btn ghost icon" title={t('删除记录 −')} disabled={!current} onClick={() => void deleteRecord()}><Icon name="minusCircle" size={17} /></button>
+            <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={async () => { if (await confirmDiscardStaged(t('刷新'))) void load() }}><Icon name="refresh" size={17} /></button>
             <span className="mtb-sep" />
             {formDirtyCols.length > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: formDirtyCols.length })}</span>}
-            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('应用 ✓')} onClick={() => void applyForm()}><Icon name="check" size={13} color="var(--green)" /></button>
-            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('取消 ✕')} onClick={cancelForm}><Icon name="close" size={12} /></button>
+            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('应用 ✓')} onClick={() => void applyForm()}><Icon name="check" size={17} color="var(--green)" /></button>
+            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('取消 ✕')} onClick={cancelForm}><Icon name="close" size={16} /></button>
             <span className="form-stage-hint">{formDirtyCols.length ? t('失焦只暂存，点 ✓ 应用才写库') : t('修改字段后先暂存，点 ✓ 应用才写库')}</span>
             <span className="mtb-sep" />
             <button className="btn ghost icon" disabled={page <= 1 && safeIndex === 0} onClick={async () => { if (safeIndex === 0 && page > 1) { if (await confirmDiscardStaged(t('切换记录'))) { setPage(p => p - 1); setFormRow(pageSize - 1) } } else void formNav(-1) }} title={t('上一条记录')}>◀</button>

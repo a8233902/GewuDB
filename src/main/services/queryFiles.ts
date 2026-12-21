@@ -7,6 +7,7 @@ import { bi } from '../../shared/i18n'
 import type { QueryGroup, SavedQuery } from '../../shared/types'
 import { configDir, queriesDir } from './paths'
 import { log } from './log'
+import { safePathSegment } from '../../shared/security'
 
 /**
  * 已保存的查询：**一条查询就是一个真实的 .sql 文件**，
@@ -42,15 +43,7 @@ function connections(): ConnLite[] {
 
 /** 目录名安全化：去掉文件系统不允许的字符，长度截断，去掉首尾的点与空格 */
 export function safeName(name: string): string {
-  const s = String(name || '')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
-    .replace(/^[.\s]+/, '')
-    .replace(/[.\s]+$/, '')
-    .trim()
-    .slice(0, NAME_MAX)
-  // 兜底必须是纯字符串：双语标记（\u0001DBI18N...）里带引号和括号，拿去做目录名会直接建不出来
-  return s || 'Query'
+  return safePathSegment(name, { max: NAME_MAX, fallback: 'Query', stripEdgeDots: true })
 }
 
 /** 连接 id → 目录名（用连接名，直观；同名连接加 id 尾巴区分） */

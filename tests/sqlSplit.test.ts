@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  smartSplit, splitStatements, hasExecutableSql, quoteIdent, buildWhere, sanitize, makeResult, likePattern
+  smartSplit, splitStatements, hasExecutableSql, quoteIdent, buildWhere, sanitize, makeResult
 } from '../src/main/db/base'
+import { likePatternFor } from '../src/shared/batchM'
 
 test('smartSplit: 引号/注释/美元引号内的分号不切', () => {
   assert.deepEqual(smartSplit("SELECT ';'; SELECT 2"), ["SELECT ';'", 'SELECT 2'])
@@ -48,7 +49,7 @@ test('buildWhere: 参数化占位符与 legacy contains', () => {
   assert.equal(r.sql, '`id` = ?')
   assert.deepEqual(r.params, ['7'])
   const legacy = buildWhere(undefined, d, { name: 'x' })
-  assert.equal(legacy.sql, '`name` LIKE ?')
+  assert.equal(legacy.sql, "`name` LIKE ? ESCAPE '\\'")
   assert.deepEqual(legacy.params, ['%x%'])
   const pg = buildWhere(
     [{ field: 'a', op: '=', value: '1' }, { field: 'b', op: '=', value: '2' }],
@@ -60,7 +61,7 @@ test('buildWhere: 参数化占位符与 legacy contains', () => {
 test('sanitize: bigint/Date/Buffer/嵌套转 JSON 安全值', () => {
   assert.equal(sanitize(10n), '10')
   assert.equal(sanitize(null), null)
-  assert.equal(sanitize(new Date('2026-01-01T00:00:00Z')), '2026-01-01T00:00:00.000Z')
+  assert.match(sanitize(new Date('2026-01-01T00:00:00Z')), /^2026-01-01T\d{2}:00:00[+-]\d{2}:\d{2}$/) // M12 本地墙钟+偏移，瞬时时刻不变
   assert.deepEqual(sanitize({ a: 1n, b: [2n] }), { a: '1', b: ['2'] })
 })
 
@@ -72,8 +73,8 @@ test('makeResult: maxRows 截断与列名', () => {
   assert.deepEqual(r.columns, ['id'])
 })
 
-test('likePattern', () => {
-  assert.equal(likePattern('abc'), '%abc%')
-  assert.equal(likePattern('%a%'), '%a%')
-  assert.equal(likePattern(''), '%')
+test('likePatternFor contains（L2：原 base.likePattern 死代码已删，统一走 batchM）', () => {
+  assert.equal(likePatternFor('contains', 'abc'), '%abc%')
+  assert.equal(likePatternFor('contains', '%a%'), '%\\%a\\%%') // M9 通配符按字面转义
+  assert.equal(likePatternFor('contains', ''), '%%')
 })

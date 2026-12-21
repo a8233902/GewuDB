@@ -3,7 +3,8 @@ import type {
   ColumnDiff, ColumnMeta, DbType, FkDiff, ForeignKeyMeta, IndexDiff, StructureDiffResult,
   StructureSyncOptions, TableDiff, TableMeta
 } from '../../shared/types'
-import { quoteIdent } from '../db/base'
+import { quoteIdent, bracketIdent } from '../db/base'
+import { normalizeFkAction, mapLimit } from '../../shared/batchM'
 
 /**
  * 结构同步 —— 比对两端对象的列 / 索引 / 主键差异，并生成目标端的同步语句。
@@ -14,7 +15,7 @@ import { quoteIdent } from '../db/base'
 const SQL_QUOTES: Record<DbType, (s: string) => string> = {
   mysql: s => quoteIdent(s, '`'),
   mariadb: s => quoteIdent(s, '`'),
-  mssql: s => quoteIdent(s, '"'),
+  mssql: s => bracketIdent(s),
   mongodb: s => s,
   postgres: s => quoteIdent(s, '"'),
   sqlite: s => quoteIdent(s, '"'),
@@ -46,39 +47,37 @@ export async function compareStructures(
 ): Promise<StructureDiffResult> {
   const presenceOnly = srcType === 'mongodb' || dstType === 'mongodb'
 
-  const srcObjects = (await src.listObjects(input.sourceDatabase)).filter(o => o.kind === 'table' || o.kind === 'collection' || o.kind === 'view')
-  const dstObjects = (await dst.listObjects(input.targetDatabase)).filter(o => o.kind === 'table' || o.kind === 'collection' || o.kind === 'view')
+  const [srcAll, dstAll] = await Promise.all([src.listObjects(input.sourceDatabase), dst.listObjects(input.targetDatabase)])
+  const srcObjects = srcAll.filter(o => o.kind === 'table' || o.kind === 'collection' || o.kind === 'view')
+  const dstObjects = dstAll.filter(o => o.kind === 'table' || o.kind === 'collection' || o.kind === 'view')
   const dstNames = new Set(dstObjects.map(o => o.name))
   const srcNames = new Set(srcObjects.map(o => o.name))
 
   const wanted = input.tables?.length ? new Set(input.tables) : null
   const tables: TableDiff[] = []
 
-  for (const obj of srcObjects) {
-    if (wanted && !wanted.has(obj.name)) {
-      // 只同步用户挑的表：未选中的跳过（不计入 same）
-      continue
-    }
+  // M3：逐表 tableMeta 限并发 6（百表不再上千次串行往返），保序
+  const compared = await mapLimit(srcObjects, 6, async (obj): Promise<TableDiff | null> => {
+    if (wanted && !wanted.has(obj.name)) return null
     if (!dstNames.has(obj.name)) {
-      tables.push({
+      return {
         name: obj.name, status: 'missing', kind: obj.kind as any, columns: [], indexes: [], foreignKeys: [],
         primaryKeyChanged: false, sourcePrimaryKeys: [], targetPrimaryKeys: [], targetColumnNames: []
-      })
-      continue
+      }
     }
     if (presenceOnly) {
-      tables.push({
+      return {
         name: obj.name, status: 'same', kind: obj.kind as any, columns: [], indexes: [], foreignKeys: [],
         primaryKeyChanged: false, sourcePrimaryKeys: [], targetPrimaryKeys: [], targetColumnNames: []
-      })
-      continue
+      }
     }
     const [sm, tm] = await Promise.all([
       src.tableMeta(input.sourceDatabase, obj.name),
       dst.tableMeta(input.targetDatabase, obj.name)
     ])
-    tables.push(diffOne(obj.name, sm, tm))
-  }
+    return diffOne(obj.name, sm, tm)
+  })
+  for (const d of compared) if (d) tables.push(d)
 
   for (const obj of dstObjects) {
     if (wanted && !wanted.has(obj.name)) continue
@@ -232,7 +231,7 @@ export function foreignKeyStatements(diff: TableDiff, targetDb: string, type: Db
       if (!fk.source.columns.every(c => cols.has(c))) continue
       out.push(`ALTER TABLE ${full} ADD CONSTRAINT ${q(fk.source.name)} FOREIGN KEY (${fk.source.columns.map(q).join(', ')}) `
         + `REFERENCES ${refTable(fk.source.refTable)} (${fk.source.refColumns.map(q).join(', ')})`
-        + (fk.source.onDelete && fk.source.onDelete !== 'NO ACTION' ? ` ON DELETE ${fk.source.onDelete}` : ''))
+        + (normalizeFkAction(fk.source.onDelete, type) && normalizeFkAction(fk.source.onDelete, type) !== 'NO ACTION' ? ` ON DELETE ${normalizeFkAction(fk.source.onDelete, type)}` : ''))
     } else if (fk.change === 'removed' && opts.dropExtraForeignKeys) {
       out.push(dropFkSql(type, full, fk.name))
     } else if (fk.change === 'modified' && fk.source) {
@@ -240,7 +239,7 @@ export function foreignKeyStatements(diff: TableDiff, targetDb: string, type: Db
       if (fk.source.columns.every(c => cols.has(c))) {
         out.push(`ALTER TABLE ${full} ADD CONSTRAINT ${q(fk.source.name)} FOREIGN KEY (${fk.source.columns.map(q).join(', ')}) `
           + `REFERENCES ${refTable(fk.source.refTable)} (${fk.source.refColumns.map(q).join(', ')})`
-          + (fk.source.onDelete && fk.source.onDelete !== 'NO ACTION' ? ` ON DELETE ${fk.source.onDelete}` : ''))
+          + (normalizeFkAction(fk.source.onDelete, type) && normalizeFkAction(fk.source.onDelete, type) !== 'NO ACTION' ? ` ON DELETE ${normalizeFkAction(fk.source.onDelete, type)}` : ''))
       }
     }
   }

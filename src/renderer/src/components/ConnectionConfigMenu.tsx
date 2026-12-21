@@ -1,11 +1,12 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
 import { Icon } from './Icon'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
 import { ConnectionExportDialog } from './ConnectionExportDialog'
-import { parseNavicatNcx, parseGewudbExport, serializeConnections } from '../connectionTransfer'
+import { parseNavicatNcx, parseGewudbExport, serializeConnections, serializeConnectionsEncrypted, NEED_EXPORT_PASSWORD } from '../connectionTransfer'
+import { InputDialog } from './InputDialog'
 import type { ConnectionConfig } from '@shared/types'
 
 /**
@@ -19,20 +20,9 @@ export function ConnectionConfigMenu({ onNewConnection }: { onNewConnection: () 
   useEscClose(() => setMenu(null), !!menu)
   /** 导出连接：先弹连接勾选 */
   const [exportPick, setExportPick] = useState<ConnectionConfig[] | null>(null)
+  const [pendingImport, setPendingImport] = useState<string | null>(null)
 
-  /** 导入连接 */
-  const importConnections = async (source: 'navicat' | 'gewudb' = 'gewudb') => {
-    setMenu(null)
-    try {
-      const path = await window.api.file.openPath(
-        source === 'navicat'
-          ? [{ name: t('Navicat 连接导出（.ncx）'), extensions: ['ncx'] }]
-          : [{ name: 'GewuDB 连接（.json）', extensions: ['json'] }]
-      )
-      if (!path) return
-      const text = await window.api.file.readText(path)
-      if (!text) { toast(t('读取文件失败'), 'err'); return }
-      const r = source === 'navicat' ? await parseNavicatNcx(text) : parseGewudbExport(text)
+  const finishImport = async (r: Awaited<ReturnType<typeof parseGewudbExport>>) => {
       if (!r.connections.length) { toast(t('文件里没有可导入的连接'), 'err'); return }
       const exist = await window.api.connections.list()
       const key = (c: { name: string; host: string; port: number }) => `${c.name} ${c.host} ${c.port}`
@@ -49,6 +39,28 @@ export function ConnectionConfigMenu({ onNewConnection }: { onNewConnection: () 
       if (dup) parts.push(t('跳过 {n} 个重复', { n: dup }))
       if (r.skipped) parts.push(t('跳过 {n} 个不支持的类型', { n: r.skipped }))
       toast(parts.join(t('，')), added ? 'ok' : 'info', (dup || r.skipped) ? { important: true } : undefined)
+  }
+
+  /** 导入连接 */
+  const importConnections = async (source: 'navicat' | 'gewudb' = 'gewudb') => {
+    setMenu(null)
+    try {
+      const path = await window.api.file.openPath(
+        source === 'navicat'
+          ? [{ name: t('Navicat 连接导出（.ncx）'), extensions: ['ncx'] }]
+          : [{ name: 'GewuDB 连接（.json）', extensions: ['json'] }]
+      )
+      if (!path) return
+      const text = await window.api.file.readText(path)
+      if (!text) { toast(t('读取文件失败'), 'err'); return }
+      let r
+      try {
+        r = source === 'navicat' ? await parseNavicatNcx(text) : await parseGewudbExport(text)
+      } catch (e: any) {
+        if (e?.message === NEED_EXPORT_PASSWORD) { setPendingImport(text); return }
+        throw e
+      }
+      await finishImport(r)
     } catch (e: any) {
       toast(m(e?.message) || t('导入失败'), 'err')
     }
@@ -67,7 +79,7 @@ export function ConnectionConfigMenu({ onNewConnection }: { onNewConnection: () 
   }
 
   /** 导出连接（第二步）：按勾选结果写文件（GewuDB 自有 JSON 格式，含密码） */
-  const doExportConnections = async (ids: string[]) => {
+  const doExportConnections = async (ids: string[], exportPassword = '') => {
     const all = exportPick || []
     const picked = all.filter(c => ids.includes(c.id))
     setExportPick(null)
@@ -77,11 +89,15 @@ export function ConnectionConfigMenu({ onNewConnection }: { onNewConnection: () 
       const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
       const path = await window.api.file.savePath(`gewudb-connections-${stamp}.json`, [{ name: t('GewuDB 连接'), extensions: ['json'] }])
       if (!path) return
-      // 列表里只有掩码，导出瞬间向主进程取真实凭证
-      const full = await window.api.connections.secrets(picked.map(c => c.id))
-      const r = await window.api.file.writeText(path, serializeConnections(full.length ? full : picked))
+      // H8：留空导出密码=脱敏导出且不取真实凭证；设置后才取凭证并加密整包
+      const content = exportPassword
+        ? await serializeConnectionsEncrypted(await window.api.connections.secrets(picked.map(c => c.id)), exportPassword)
+        : serializeConnections(picked)
+      const r = await window.api.file.writeText(path, content)
       if (!r.ok) { toast(r.message, 'err'); return }
-      toast(t('已导出 {n} 个连接（含密码，请妥善保管）', { n: picked.length }), 'ok', { important: true })
+      toast(exportPassword
+        ? t('已导出 {n} 个连接（已加密，请牢记导出密码）', { n: picked.length })
+        : t('已导出 {n} 个连接（不含密码）', { n: picked.length }), 'ok', { important: true })
     } catch (e: any) {
       toast(m(e?.message) || t('导出失败'), 'err')
     }
@@ -116,8 +132,18 @@ export function ConnectionConfigMenu({ onNewConnection }: { onNewConnection: () 
         </button>
       </div>
     </>}
+    {pendingImport && <InputDialog title={t('输入导出密码')} password
+      onClose={() => setPendingImport(null)}
+      onConfirm={pw => {
+        const text = pendingImport
+        setPendingImport(null)
+        void (async () => {
+          try { await finishImport(await parseGewudbExport(text, pw)) }
+          catch (e: any) { toast(m(e?.message) || t('导入失败'), 'err') }
+        })()
+      }} />}
     {exportPick && <ConnectionExportDialog connections={exportPick}
       onClose={() => setExportPick(null)}
-      onConfirm={ids => void doExportConnections(ids)} />}
+      onConfirm={(ids, pw) => void doExportConnections(ids, pw)} />}
   </>
 }

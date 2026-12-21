@@ -135,6 +135,8 @@ type State = {
   setTree: (k: string, v: DbObject[]) => void
   clearTree: (connId: string) => void
   setTableMeta: (k: string, v: TableMeta) => void
+  /** DDL 后清掉全部表元数据缓存（M3：不再用旧结构编辑） */
+  clearTableMeta: () => void
   toggleDbOpen: (key: string) => void
   clearOpenedDbs: (connId?: string) => void
   addTab: (t: Tab) => void
@@ -228,14 +230,26 @@ export const useStore = create<State>((set) => ({
     return { expanded: next }
   }),
   collapseAllNodes: () => set({ expanded: new Set<string>() }),
-  setTree: (k, v) => set(s => ({ tree: { ...s.tree, [k]: v } })),
+  setTree: (k, v) => set(s => {
+    const tree = { ...s.tree, [k]: v }
+    const keys = Object.keys(tree)
+    if (keys.length > 500) for (const old of keys.slice(0, keys.length - 500)) delete tree[old]
+    return { tree }
+  }),
   clearTree: connId => set(s => {
     const prefix = `${connId}::`
     const tree: Record<string, DbObject[]> = {}
     for (const [k, v] of Object.entries(s.tree)) if (!k.startsWith(prefix)) tree[k] = v
     return { tree }
   }),
-  setTableMeta: (k, v) => set(s => ({ tableMeta: { ...s.tableMeta, [k]: v } })),
+  setTableMeta: (k, v) => set(s => {
+    const tableMeta = { ...s.tableMeta, [k]: v }
+    // M6：缓存上限 200 张表，淘汰最旧
+    const keys = Object.keys(tableMeta)
+    if (keys.length > 200) for (const old of keys.slice(0, keys.length - 200)) delete tableMeta[old]
+    return { tableMeta }
+  }),
+  clearTableMeta: () => set({ tableMeta: {} }),
   toggleDbOpen: key => set(s => ({
     openedDbs: s.openedDbs.includes(key) ? s.openedDbs.filter(x => x !== key) : [...s.openedDbs, key]
   })),

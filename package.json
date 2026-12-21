@@ -13,7 +13,11 @@
     "test": "tsc -p tsconfig.test.json && node --test \".tmp-test/tests/*.test.js\"",
     "preview": "electron-vite preview",
     "dist:win": "electron-builder --win nsis --x64",
-    "dist:dir": "electron-builder --win --dir"
+    "dist:dir": "electron-builder --win --dir",
+    "lint": "node scripts/lint.mjs"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.3",
@@ -35,7 +39,7 @@
     "redis": "^4.7.1",
     "sql.js": "^1.16.0",
     "ssh2": "^1.17.0",
-    "xlsx": "^0.18.5",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "zustand": "^5.0.2"
   },
   "devDependencies": {

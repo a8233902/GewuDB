@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Icon, dbGlyph, dbLabel } from './Icon'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
@@ -45,7 +45,6 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
   const srcType = connections.find(c => c.id === sourceConn)?.type
   const dstType = connections.find(c => c.id === targetConn)?.type
   const presenceOnly = srcType === 'mongodb' || dstType === 'mongodb'
-  const stat = (s: TableDiff['status']) => (diff?.tables || []).filter(t => t.status === s)
 
   const doCompare = async () => {
     if (!sourceConn || !sourceDb || !targetConn || !targetDb) { toast(t('请选择源和目标连接、数据库'), 'err'); return }
@@ -175,7 +174,6 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
             {presenceOnly && <div className="msg warn">{t('任一端为 MongoDB：仅比对对象是否存在，不比对字段与索引。')}</div>}
             <div className="sync-list">
               {diff.tables.map(tb => {
-                const meta = STATUS_META[tb.status]
                 const changes = tb.columns.length + tb.indexes.length + (tb.primaryKeyChanged ? 1 : 0)
                 return <div className="sync-row" key={tb.name}>
                   <div className="sync-row-head">

@@ -4,8 +4,7 @@ import { Icon } from './components/Icon'
 import { MenuBar, type MenuDef } from './components/MenuBar'
 import { Sidebar } from './components/Sidebar'
 import { ConnectionConfigMenu } from './components/ConnectionConfigMenu'
-import { TableDataView } from './components/TableDataView'
-import { UtilityPanel, InfoPane, type PanelKind } from './components/UtilityPanel'
+import type { PanelKind } from './components/UtilityPanel'
 import { shouldAutoCollapseInfo } from '@shared/uxLayout'
 import type { WizardKind } from './components/JobWizard'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -19,16 +18,20 @@ const RestoreDialog = React.lazy(() => import('./components/RestoreDialog').then
 const MonitorDialog = React.lazy(() => import('./components/MonitorDialog').then(m => ({ default: m.MonitorDialog })))
 const TableDesigner = React.lazy(() => import('./components/TableDesigner').then(m => ({ default: m.TableDesigner })))
 const BackupDialog = React.lazy(() => import('./components/BackupDialog').then(m => ({ default: m.BackupDialog })))
+// M18：大面板按标签类型拆包，首屏不加载表数据/备份/对象列表/历史/工具面板
+const TableDataView = React.lazy(() => import('./components/TableDataView').then(m => ({ default: m.TableDataView })))
+const BackupPanel = React.lazy(() => import('./components/BackupPanel').then(m => ({ default: m.BackupPanel })))
+const ObjectListPanel = React.lazy(() => import('./components/ObjectListPanel').then(m => ({ default: m.ObjectListPanel })))
+const HistoryPanel = React.lazy(() => import('./components/HistoryPanel').then(m => ({ default: m.HistoryPanel })))
+const UtilityPanel = React.lazy(() => import('./components/UtilityPanel').then(m => ({ default: m.UtilityPanel })))
+const InfoPane = React.lazy(() => import('./components/UtilityPanel').then(m => ({ default: m.InfoPane })))
 /** 对话框加载中的轻量占位（只在首次打开该对话框的一瞬出现） */
 const ModalLazy = ({ children }: { children: React.ReactNode }) => <React.Suspense fallback={<div className="modal-lazy-loading" />}>{children}</React.Suspense>
 import { ContextMenu } from './components/ContextMenu'
 import { InputDialog } from './components/InputDialog'
 import { SaveQueryDialog } from './components/SaveQueryDialog'
 import { ConfirmHost, confirmAction, confirmOk } from './components/ConfirmDialog'
-import { BackupPanel } from './components/BackupPanel'
-import { ObjectListPanel } from './components/ObjectListPanel'
 import { WelcomeScreen } from './components/WelcomeScreen'
-import { HistoryPanel } from './components/HistoryPanel'
 import { UpdateDialog } from './components/UpdateDialog'
 import { isDirty } from './utils/dirty'
 import { getFocusArea } from './utils/uiFocus'
@@ -104,10 +107,10 @@ function JobCapsules({ floating }: { floating?: boolean }) {
 const EMPTY_STATUS: Record<string, never> = {}
 
 export default function App() {
-  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, tree, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, toolbarOpen, setToolbar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore(useShallow(s => ({ tabs: s.tabs, activeTab: s.activeTab, setActiveTab: s.setActiveTab, closeTab: s.closeTab, closeAllTabs: s.closeAllTabs, addTab: s.addTab, updateTab: s.updateTab, tree: s.tree, connections: s.connections, connectedIds: s.connectedIds,
+  const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore(useShallow(s => ({ tabs: s.tabs, activeTab: s.activeTab, setActiveTab: s.setActiveTab, closeTab: s.closeTab, closeAllTabs: s.closeAllTabs, addTab: s.addTab, updateTab: s.updateTab, connections: s.connections, connectedIds: s.connectedIds,
     // 状态栏隔离（组D 10）：只订阅当前标签那份状态，后台标签计时/跑完
     // 更新自己的切片不会连带整界面重渲染，也不会覆盖当前标签的显示
-    statusInfo: (() => { const at = s.tabs.find(x => x.id === s.activeTab); return at && (at.kind === 'query' || at.kind === 'table') ? (s.statusByTab[at.id] || EMPTY_STATUS) : s.statusInfo })(), favorites: s.favorites, settings: s.settings, setSettings: s.setSettings, sidebarOpen: s.sidebarOpen, setSidebar: s.setSidebar, toolbarOpen: s.toolbarOpen, setToolbar: s.setToolbar, statusBarOpen: s.statusBarOpen, setStatusBar: s.setStatusBar, findBarOpen: s.findBarOpen, setFindBar: s.setFindBar, alwaysOnTop: s.alwaysOnTop, setAlwaysOnTop: s.setAlwaysOnTop, refreshTree: s.refreshTree, setConnectionDialog: s.setConnectionDialog, toast: s.toast, notice: s.notice, setTabs: s.setTabs, find: s.find, setFindQuery: s.setFindQuery, findNext: s.findNext, closeFind: s.closeFind })))
+    statusInfo: (() => { const at = s.tabs.find(x => x.id === s.activeTab); return at && (at.kind === 'query' || at.kind === 'table') ? (s.statusByTab[at.id] || EMPTY_STATUS) : s.statusInfo })(), favorites: s.favorites, settings: s.settings, setSettings: s.setSettings, sidebarOpen: s.sidebarOpen, setSidebar: s.setSidebar, statusBarOpen: s.statusBarOpen, setStatusBar: s.setStatusBar, findBarOpen: s.findBarOpen, setFindBar: s.setFindBar, alwaysOnTop: s.alwaysOnTop, setAlwaysOnTop: s.setAlwaysOnTop, refreshTree: s.refreshTree, setConnectionDialog: s.setConnectionDialog, toast: s.toast, notice: s.notice, setTabs: s.setTabs, find: s.find, setFindQuery: s.setFindQuery, findNext: s.findNext, closeFind: s.closeFind })))
   /** 检查更新：标题栏按钮在发现新版本时变蓝色「更新」 */
   const [updateAvailable, setUpdateAvailable] = useState(false)
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
@@ -115,7 +118,11 @@ export default function App() {
   /** 本次运行已自动提醒过的版本：避免同一版本反复弹窗 */
   const updateNotifiedRef = useRef<Set<string>>(new Set())
   /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新 */
-  useEffect(() => window.api.onTreeInvalidated(() => useStore.getState().refreshTree()), [])
+  useEffect(() => window.api.onTreeInvalidated(() => {
+    // M3：DDL 成功后同时失效表元数据缓存，网格/设计器不再拿旧结构
+    useStore.getState().clearTableMeta()
+    useStore.getState().refreshTree()
+  }), [])
   // 后台任务进度统一进 store，状态栏胶囊实时更新（UX-19）
   useEffect(() => window.api.onJobProgress(p => useStore.getState().updateBackgroundJobProgress(p)), [])
   const jobReopen = useStore(s => s.jobReopen)
@@ -335,6 +342,11 @@ export default function App() {
     void (async () => {
       const s = await window.api.app.settings()
       setSettings(s)
+      // M15/M16：配置恢复/凭据降级一次性状态栏提示（不弹窗）
+      try {
+        const notices = await window.api.app.storeNotice()
+        for (const n of notices || []) useStore.getState().toast(n, 'err', { important: true })
+      } catch { /* 提示通道失败不挡启动 */ }
       useStore.getState().markSettingsLoaded()
       applyAppearance(s)
     })()
@@ -478,18 +490,6 @@ export default function App() {
     findNext()
   }
 
-  /** 编辑命令：CodeMirror 用合成按键（它只响应 keymap），普通输入框用 execCommand */
-  const editCommand = (cmd: 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll') => {
-    const el = lastFocus.current
-    if (!el || !document.contains(el)) { toast(t('请先选中编辑器或输入框'), 'info'); return }
-    el.focus()
-    if (el.classList.contains('cm-content')) {
-      const key = { undo: 'z', redo: 'y', cut: 'x', copy: 'c', paste: 'v', selectAll: 'a' }[cmd]
-      el.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true }))
-    } else {
-      try { document.execCommand(cmd) } catch { /* 浏览器不支持时静默 */ }
-    }
-  }
 
   /** 标签栏容器（用于溢出渐隐提示） */
   const tabsRef = useRef<HTMLDivElement>(null)
@@ -1288,14 +1288,14 @@ export default function App() {
                   ? <React.Suspense fallback={<div className="modal-lazy-loading" />}><MemoQueryEditor tabId={t.id} connId={t.connId} database={t.database || ''} /></React.Suspense>
                   : <TabDormant title={t.title} onActivate={() => setActiveTab(t.id)} />)}
                 {t.kind === 'table' && (tabMounted(t.id)
-                  ? <MemoTableDataView tabId={t.id} connId={t.connId} database={t.database || ''} table={t.table || ''} />
+                  ? <React.Suspense fallback={<div className="modal-lazy-loading" />}><MemoTableDataView tabId={t.id} connId={t.connId} database={t.database || ''} table={t.table || ''} /></React.Suspense>
                   : <TabDormant title={t.title} onActivate={() => setActiveTab(t.id)} />)}
-                {t.kind === 'objects' && <ObjectListPanel connId={t.connId} database={t.database || ''} category={t.category || 'table'} />}
-                {t.kind === 'history' && <HistoryPanel active={t.id === activeTab} onClose={() => closeTabSafe(t.id)} onRestore={openFromHistory} />}
-                {t.kind === 'backup' && <BackupPanel connId={t.connId} db={t.database || ''} refreshToken={backupDoneToken} initialFile={t.file} fileToken={t.fileToken}
+                {t.kind === 'objects' && <React.Suspense fallback={<div className="modal-lazy-loading" />}><ObjectListPanel connId={t.connId} database={t.database || ''} category={t.category || 'table'} /></React.Suspense>}
+                {t.kind === 'history' && <React.Suspense fallback={<div className="modal-lazy-loading" />}><HistoryPanel active={t.id === activeTab} onClose={() => closeTabSafe(t.id)} onRestore={openFromHistory} /></React.Suspense>}
+                {t.kind === 'backup' && <React.Suspense fallback={<div className="modal-lazy-loading" />}><BackupPanel connId={t.connId} db={t.database || ''} refreshToken={backupDoneToken} initialFile={t.file} fileToken={t.fileToken}
                   onNewBackup={() => setBackupNew({ conn: t.connId, db: t.database || '' })}
                   onRestore={filePath => setRestore({ conn: t.connId, db: t.database, file: filePath })}
-                  onRestoreDialog={() => setRestore({ conn: t.connId, db: t.database })} />}
+                  onRestoreDialog={() => setRestore({ conn: t.connId, db: t.database })} /></React.Suspense>}
               </ErrorBoundary>
             </div>)}
           </div>
@@ -1344,7 +1344,7 @@ export default function App() {
           </div>}
         </div>
         {/* UX-31：右侧「对象信息」默认收起保通栏，点「属性」展开；窄窗自动收起 */}
-        {infoShown && <InfoPane />}
+        {infoShown && <React.Suspense fallback={null}><InfoPane /></React.Suspense>}
       </div>
 
       {designerNew && <ErrorBoundary label={t('表设计器')} onReset={() => setDesignerNew(null)}>
@@ -1397,7 +1397,7 @@ export default function App() {
       {wizard && <ErrorBoundary label={t('数据传输')} onReset={() => setWizard(null)}>
         <ModalLazy><JobWizard kind={wizard.kind} initialConn={wizard.init?.conn} initialDb={wizard.init?.db} initialTable={wizard.init?.table} initialJobId={wizard.jobId} onClose={() => setWizard(null)} /></ModalLazy>
       </ErrorBoundary>}
-      <UtilityPanel kind={panel} onClose={() => setPanel(null)} />
+      {panel && <React.Suspense fallback={null}><UtilityPanel kind={panel} onClose={() => setPanel(null)} /></React.Suspense>}
       {updateDialogOpen && <UpdateDialog initial={updateInitial} onClose={() => { setUpdateDialogOpen(false); setUpdateInitial(null) }} />}
       {/* 全局确认框宿主（替代 window.confirm，样式跟随主题） */}
       <ConfirmHost />

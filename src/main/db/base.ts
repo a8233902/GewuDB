@@ -12,9 +12,11 @@ import {
 } from '../../shared/queryPaging'
 import { buildFilterTree, treeToSql } from '../../shared/filters'
 import { TtlCache, isMutatingText, withTimeout, DISTINCT_TIMEOUT_MS, stableKey } from './perf'
+import { dedupeColumnNames, unionColumns, isoWithLocalOffset, ringPush } from '../../shared/batchM'
+import { AsyncLocalStorage } from 'node:async_hooks'
 
 /** 查询执行选项：paged = 查询窗口离散分页取一页（offset + limit=每页行数） */
-export interface QueryExecOptions { paged?: boolean; offset?: number; limit?: number }
+export interface QueryExecOptions { paged?: boolean; offset?: number; limit?: number; timeoutMs?: number; capRows?: boolean }
 export type { QueryPagePlan }
 
 /** 表维护结果：执行的语句 + 数据库回显的结果行（界面直接展示，不再只闪一行提示） */
@@ -55,6 +57,8 @@ export abstract class BaseAdapter {
    * 翻页范围不受此上限卡（offset 超过上限照常取页）。
    */
   protected maxRowsLimit = DEFAULT_MAX_ROWS
+  /** 查询窗口统一超时（毫秒）；0=不限制。只由主进程对用户查询显式传入，作业/元数据不继承。 */
+  protected queryTimeoutMs = 0
   /** 服务端离散分页方言；null = 不支持分页（MongoDB / Redis），单页回落总上限截断 */
   protected pagingDialect: PagingDialect | null = null
   /** 最近一次执行的 SQL（供错误定位与 DDL 预览） */
@@ -68,11 +72,50 @@ export abstract class BaseAdapter {
     if (Number.isFinite(n) && n > 0) this.maxRowsLimit = Math.floor(n)
   }
 
-  /** 取出并清空最近执行的 SQL 记录 */
-  drainSql(): string[] {
-    const s = this.lastSql
-    this.lastSql = []
-    return s
+  setQueryTimeoutMs(n: number): void {
+    const v = Math.floor(Number(n))
+    this.queryTimeoutMs = Number.isFinite(v) && v > 0 ? Math.min(v, 86400000) : 0
+  }
+  protected timeoutOf(opts?: QueryExecOptions): number {
+    const v = Math.floor(Number(opts?.timeoutMs))
+    return Number.isFinite(v) && v > 0 ? Math.min(v, 86400000) : 0
+  }
+
+  /** 记录最近执行的 SQL（M6 环形缓冲，只留 50 条，长会话不无界增长） */
+  protected noteSql(sql: string): void { ringPush(this.lastSql, sql, 50) }
+
+  // ——— M14 draining：在途计数 + 断连等待 ———
+  private inFlight = 0
+  private draining = false
+  private drainWaiters: Array<() => void> = []
+  get busyCount(): number { return this.inFlight }
+  get isDraining(): boolean { return this.draining }
+
+  private trackAls = new AsyncLocalStorage<boolean>()
+  protected async track<T>(fn: () => Promise<T>): Promise<T> {
+    // draining 后拒绝新工作，但放行在途工作的嵌套调用（page 内取 tableMeta 等）
+    if (this.draining && !this.trackAls.getStore()) throw new Error(bi('连接正在断开，请稍后重试', 'Connection is closing; please retry'))
+    this.inFlight++
+    try { return await this.trackAls.run(true, fn) } finally {
+      this.inFlight--
+      if (this.inFlight === 0) { const w = this.drainWaiters; this.drainWaiters = []; w.forEach(f => f()) }
+    }
+  }
+
+  /** 标记 draining：拒绝新工作，等在途完成（上限 timeoutMs）后关闭，不再半路掐断 */
+  async drainAndClose(timeoutMs = 15000): Promise<void> {
+    this.draining = true
+    if (this.inFlight > 0) {
+      await Promise.race([
+        new Promise<void>(res => this.drainWaiters.push(res)),
+        new Promise<void>(res => setTimeout(res, timeoutMs))
+      ])
+    }
+    await this.close()
+  }
+
+  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+    return this.track(() => this.pageFresh(opts))
   }
 
   abstract connect(): Promise<void>
@@ -86,7 +129,7 @@ export abstract class BaseAdapter {
    * 内部调用（元数据/作业/导出）不传 opts，行为与原来一致（按总上限一次取回）。
    */
   abstract queryFresh(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult>
-  abstract page(opts: DataQueryOptions): Promise<DataPageResult>
+  abstract pageFresh(opts: DataQueryOptions): Promise<DataPageResult>
   abstract insertFresh(database: string, table: string, row: Record<string, any>): Promise<{ ok: boolean; message: string }>
   abstract updateFresh(database: string, table: string, key: RowKey, row: Record<string, any>): Promise<{ ok: boolean; message: string }>
   abstract removeFresh(database: string, table: string, key: RowKey): Promise<{ ok: boolean; message: string }>
@@ -136,13 +179,17 @@ export abstract class BaseAdapter {
   }
 
   async listObjects(database: string): Promise<DbObject[]> {
-    const v = await this.objectsCache.get(database, this.metaTtlMs('objects'), () => this.listObjectsFresh(database))
-    return structuredClone(v)
+    return this.track(async () => {
+      const v = await this.objectsCache.get(database, this.metaTtlMs('objects'), () => this.listObjectsFresh(database))
+      return structuredClone(v)
+    })
   }
 
   async tableMeta(database: string, table: string): Promise<TableMeta> {
-    const v = await this.metaCache.get(`${database}\0${table}`, this.metaTtlMs('meta'), () => this.tableMetaFresh(database, table))
-    return structuredClone(v)
+    return this.track(async () => {
+      const v = await this.metaCache.get(`${database}\0${table}`, this.metaTtlMs('meta'), () => this.tableMetaFresh(database, table))
+      return structuredClone(v)
+    })
   }
 
   async tableProperties(database: string, table: string): Promise<TableProperties> {
@@ -167,15 +214,36 @@ export abstract class BaseAdapter {
     return this.countCache.get(`${database}\0${table}\0${stableKey([filterKey])}`, this.metaTtlMs('count'), loader)
   }
 
+  /** 列类型映射（走 tableMeta 缓存；失败回空，筛选退回字符串比较） */
+  protected async columnTypesOf(database: string, table: string): Promise<Record<string, string>> {
+    try {
+      const meta = await this.tableMeta(database, table)
+      return Object.fromEntries((meta.columns || []).map(c => [c.name, c.type]))
+    } catch { return {} }
+  }
+
   /** 深分页取主键（走 tableMeta 缓存，零额外往返）；失败回落直查 */
   protected async pkForPage(database: string, table: string): Promise<string[]> {
     try { return (await this.tableMeta(database, table)).primaryKeys || [] } catch { return [] }
   }
 
   async query(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
+    const timeoutMs = this.timeoutOf(opts)
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      return await this.queryFresh(sql, database, opts)
+      const work = this.track(() => this.queryFresh(sql, database, opts))
+      if (!timeoutMs) return await work
+      return await Promise.race([
+        work,
+        new Promise<QueryResult>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            void this.cancel().catch(() => {})
+            reject(new Error(bi(`查询超时（${Math.ceil(timeoutMs / 1000)} 秒），已请求取消`, `Query timed out (${Math.ceil(timeoutMs / 1000)}s); cancellation requested`)))
+          }, timeoutMs)
+        })
+      ])
     } finally {
+      if (timer) clearTimeout(timer)
       if (isMutatingText(sql)) this.invalidateMeta()
     }
   }
@@ -214,6 +282,20 @@ export abstract class BaseAdapter {
     }
   }
 
+  /**
+   * H4 非分页限行计划：可安全分析的 SELECT 在服务端只取 maxRows+1 行。
+   * maxRows=不限制时返回 null（用户显式选择）；不可分析语句回落原路径并由 makeResult 截断。
+   */
+  protected planCap(sql: string): QueryPagePlan | null {
+    if (!this.pagingDialect || this.maxRowsLimit >= Number.MAX_SAFE_INTEGER - 1) return null
+    return planQueryPage(sql, this.pagingDialect, 0, this.maxRowsLimit)
+  }
+  protected finalizeCapped(result: QueryResult, plan: QueryPagePlan): QueryResult {
+    const out = finalizePagedResult(result, plan, 0)
+    // 非分页语义：撞上限是 truncated，不是可继续翻页的 hasMore
+    return { ...out, pageable: false, hasMore: false, truncated: !!out.hasMore || !!out.truncated, totalRowsExact: undefined }
+  }
+
   /** 分页批次收尾：丢探针行、判 hasMore / truncated / 真实总数 */
   protected finalizePaged(result: QueryResult, plan: QueryPagePlan, offset: number): QueryResult {
     return finalizePagedResult(result, plan, offset)
@@ -224,12 +306,12 @@ export abstract class BaseAdapter {
    * 不可分页语句直接报错，绝不重跑原语句冒充翻页（写语句重跑会重复执行）。
    * offset 超过 maxRows 总上限不报错：分页取页不受总上限卡，任意页可翻。
    */
-  async queryPage(sql: string, database: string | undefined, offset: number, limit: number = QUERY_PAGE_SIZE): Promise<QueryResult> {
+  async queryPage(sql: string, database: string | undefined, offset: number, limit: number = QUERY_PAGE_SIZE, timeoutMs = 0): Promise<QueryResult> {
     if (!(await this.planPageAsync(sql, database, offset, limit))) {
       throw new Error(bi('该语句不支持分页取页（多语句/锁读/INTO 等只能单页取回）',
         'This statement does not support paged fetching (multi-statement/locking/INTO results are fetched as a single page)'))
     }
-    return this.query(sql, database, { paged: true, offset, limit })
+    return this.query(sql, database, { paged: true, offset, limit, timeoutMs, capRows: true })
   }
 
   /**
@@ -247,12 +329,12 @@ export abstract class BaseAdapter {
    * 经 this.query 执行且不传 paged opts：COUNT 只回 1 行，不会递归分页；
    * database 与原查询一致，保证 USE/search_path 上下文相同。
    */
-  async countQueryRows(sql: string, database?: string): Promise<number | null> {
-    return (await this.countQueryRowsDetailed(sql, database)).total
+  async countQueryRows(sql: string, database?: string, timeoutMs = 0): Promise<number | null> {
+    return (await this.countQueryRowsDetailed(sql, database, timeoutMs)).total
   }
 
   /** 同上，但把失败原因带出来：末页/「计算总数」失败必须明示，不能静默当未知 */
-  async countQueryRowsDetailed(sql: string, database?: string): Promise<{ total: number | null; error?: string }> {
+  async countQueryRowsDetailed(sql: string, database?: string, timeoutMs = 0): Promise<{ total: number | null; error?: string }> {
     if (!this.pagingDialect) {
       return { total: null, error: bi('该数据库类型不支持对查询结果计算总数', 'Counting rows is not supported for this database type') }
     }
@@ -261,7 +343,7 @@ export abstract class BaseAdapter {
       return { total: null, error: bi('该语句不可安全计算总数（锁读/INTO/副作用/多语句等），总页数未知', 'This statement cannot be counted safely (locking/INTO/side effects/multi-statement); total pages unknown') }
     }
     try {
-      const r = await this.query(plan.sql, database)
+      const r = await this.query(plan.sql, database, { timeoutMs })
       const row = (r.rows || [])[0] as Record<string, any> | undefined
       if (!row || typeof row !== 'object') {
         return { total: null, error: bi('计算总数失败：COUNT 未返回结果', 'Failed to count rows: COUNT returned no result') }
@@ -279,25 +361,25 @@ export abstract class BaseAdapter {
   }
 
   async insert(database: string, table: string, row: Record<string, any>) {
-    const r = await this.insertFresh(database, table, row)
+    const r = await this.track(() => this.insertFresh(database, table, row))
     if (r.ok) this.invalidateData(database, table)
     return r
   }
 
   async update(database: string, table: string, key: RowKey, row: Record<string, any>) {
-    const r = await this.updateFresh(database, table, key, row)
+    const r = await this.track(() => this.updateFresh(database, table, key, row))
     if (r.ok) this.invalidateData(database, table)
     return r
   }
 
   async remove(database: string, table: string, key: RowKey) {
-    const r = await this.removeFresh(database, table, key)
+    const r = await this.track(() => this.removeFresh(database, table, key))
     if (r.ok) this.invalidateData(database, table)
     return r
   }
 
   async insertMany(database: string, table: string, rows: Record<string, any>[]) {
-    const r = await this.insertManyFresh(database, table, rows)
+    const r = await this.track(() => this.insertManyFresh(database, table, rows))
     if (r.ok) this.invalidateData(database, table)
     return r
   }
@@ -499,8 +581,8 @@ export abstract class BaseAdapter {
   async serverStatus(): Promise<ServerStatusItem[]> { return [] }
 
   /** 执行计划：默认按标准 EXPLAIN 前缀实现，方言差异由子类覆盖 */
-  async explain(sqlText: string, database?: string): Promise<QueryResult> {
-    return this.query(`EXPLAIN ${sqlText}`, database)
+  async explain(sqlText: string, database?: string, timeoutMs = 0): Promise<QueryResult> {
+    return this.query(`EXPLAIN ${sqlText}`, database, { timeoutMs, capRows: true })
   }
 
   /** 判断连接是否仍然存活（子类可覆盖） */
@@ -552,12 +634,39 @@ export function columnDdl(c: ColumnDef, opts: { quote: (s: string) => string; id
   return s
 }
 
-/** 二进制值 → IPC 安全形状（小数据带 base64，大数据只报大小，避免 IPC 崩溃） */
-function binaryValue(buf: Uint8Array): any {
-  const n = buf.length
-  return n <= 64 * 1024
-    ? { __binary: true, encoding: 'base64', size: n, data: Buffer.from(buf).toString('base64') }
-    : { __binary: true, encoding: 'none', size: n, data: null }
+/**
+ * 二进制值 → IPC 形状（H11）：始终带完整 base64。
+ * 旧版 >64KB 只报大小，导出/备份/传输/编辑都会静默丢数据；行数已由分页/maxRows 约束。
+ */
+/** 二进制单元格的线格式（IPC/导出往返） */
+export interface BinaryCellValue { __binary: true; encoding: 'base64'; size: number; data: string }
+export function binaryValue(buf: Uint8Array): BinaryCellValue {
+  return { __binary: true, encoding: 'base64', size: buf.length, data: Buffer.from(buf).toString('base64') }
+}
+
+/** __binary → Buffer；无数据时抛错，绝不静默写 NULL 清掉 BLOB。非二进制返回 null。 */
+export function decodeBinaryValue(v: unknown): Buffer | null {
+  if (!v || typeof v !== 'object' || !(v as { __binary?: unknown }).__binary) return null
+  const b = v as { data?: unknown; size?: unknown }
+  if (typeof b.data !== 'string' || (!b.data && Number(b.size) > 0)) {
+    throw new Error(bi('二进制数据不完整，已拒绝写入以免清空原值；请刷新后重试', 'Binary data is incomplete; write refused to avoid clearing the original value. Refresh and retry'))
+  }
+  const buf = Buffer.from(b.data as string, 'base64')
+  if (Number(b.size) > 0 && buf.length !== Number(b.size)) {
+    throw new Error(bi('二进制数据长度不一致，已拒绝写入', 'Binary data length mismatch; write refused'))
+  }
+  return buf
+}
+
+/** 二进制 SQL 字面量（备份/导出）；无数据抛错，不写 NULL。 */
+export function binarySqlLiteral(v: unknown, dialect?: string): string | null {
+  const buf = decodeBinaryValue(v)
+  if (!buf) return null
+  const hex = buf.toString('hex')
+  const d = String(dialect || '').toLowerCase()
+  if (d === 'postgres' || d === 'postgresql') return `'\\x${hex}'`
+  if (d === 'mssql' || d === 'sqlserver') return `0x${hex || '00'}`
+  return `X'${hex}'`
 }
 
 /**
@@ -594,7 +703,8 @@ export function sanitize(value: any): any {
   if (value === null || value === undefined) return null
   if (typeof value === 'bigint') return value.toString()
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') return value
-  if (value instanceof Date) return value.toISOString()
+  // M12：本地墙钟 + 偏移，保留瞬时时刻且显示不差时区（旧 toISOString 显示 UTC）
+  if (value instanceof Date) return isoWithLocalOffset(value)
   if (Buffer.isBuffer(value)) return binaryValue(value)
   if (Array.isArray(value)) return value.map(sanitize)
   if (typeof value === 'object') {
@@ -663,6 +773,8 @@ export function sanitizeRows(rows: any[], homogeneous = false): Record<string, a
  * 对象模式一致）、类型/NULL/日期字符串原样保留。
  */
 export function arrayRowsToObjects(columns: string[], arrayRows: any[][]): Record<string, any>[] {
+  // M11：重名列加后缀（a, a_2），后列不再覆盖前列
+  columns = dedupeColumnNames(columns)
   const out: Record<string, any>[] = new Array(arrayRows.length)
   const ncols = columns.length
   for (let i = 0; i < arrayRows.length; i++) {
@@ -687,19 +799,8 @@ export function arrayRowsToObjects(columns: string[], arrayRows: any[][]): Recor
  * 抽样发现异构时才回退到全量并集（Mongo 无模式集合等场景）。
  */
 export function columnsOf(rows: Record<string, any>[]): string[] {
-  if (!rows.length) return []
-  const first = rows[0] || {}
-  const keys = Object.keys(first)
-  const probe = Math.min(rows.length, 64)
-  let same = true
-  for (let i = 1; i < probe; i++) {
-    const r = rows[i]
-    if (!r || Object.keys(r).length !== keys.length) { same = false; break }
-  }
-  if (same) return keys
-  const set = new Set(keys)
-  for (const r of rows) for (const k of Object.keys(r)) set.add(k)
-  return [...set]
+  // M11：键名并集（旧版抽样只比键数量，同数量不同键名判同构而丢列）
+  return unionColumns(rows)
 }
 
 /** 构建结果对象 */
@@ -724,12 +825,6 @@ export function makeResult(rows: any[], startedAt: number, opts: { maxRows?: num
   }
 }
 
-/** 把用户输入的筛选值转成 SQL LIKE 模式 */
-export function likePattern(value: string): string {
-  if (!value) return '%'
-  return value.includes('%') || value.includes('_') ? value : `%${value}%`
-}
-
 /** 筛选条件拼 WHERE 时各数据库的差异点 */
 export interface WhereDialect {
   /** 标识符引用 */
@@ -740,6 +835,8 @@ export interface WhereDialect {
   like?: 'LIKE' | 'ILIKE'
   /** 文本类运算符参与比较前先转文本*/
   text?: (col: string) => string
+  /** 列名 → 类型（M9 筛选值按类型强转） */
+  columnTypes?: Record<string, string>
 }
 
 export interface WhereBuild { sql: string; params: any[] }
@@ -761,6 +858,7 @@ export function buildWhere(
     quote: d.quote,
     text: d.text,
     like: d.like || 'LIKE',
+    columnType: d.columnTypes ? (field: string) => d.columnTypes![field] : undefined,
     value: (v: any) => { params.push(v); return d.ph(params.length - 1) }
   })
   return { sql, params }
@@ -769,6 +867,11 @@ export function buildWhere(
 /** 安全的标识符引用（白名单字符） */
 export function quoteIdent(name: string, quote = '"'): string {
   return `${quote}${String(name).replaceAll(quote, quote + quote)}${quote}`
+}
+
+/** SQL Server 方括号标识符（M8：不依赖 QUOTED_IDENTIFIER 开关） */
+export function bracketIdent(name: string): string {
+  return `[${String(name).replaceAll(']', ']]')}]`
 }
 
 export interface SplitOptions {
@@ -944,12 +1047,43 @@ const MYSQL_COMPOUND_OBJECT = /^\s*CREATE\s+(?:DEFINER\s*=\s*\S+\s+)?(?:PROCEDUR
  * SQL Server：`GO` 是批分隔符，批内仍用分号分隔语句。
  * `GO` 必须独占一行（允许前后空白与次数），字符串里的 "GO" 不受影响。
  */
-function splitByGo(sql: string, opts: SplitOptions = {}): string[] {
-  const batches = sql.split(/^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:\r?\n|$)/im)
-  const out: string[] = []
-  for (const batch of batches) {
-    out.push(...smartSplit(batch, ';', opts))
+export function splitGoBatchesText(sql: string): string[] {
+  // M10：引号/注释感知扫描，字符串内独占一行的 GO 不再误切
+  const batches: string[] = []
+  let cur = ''
+  let quote: string | null = null
+  let lineComment = false
+  let blockComment = false
+  let lineStart = true
+  for (let i = 0; i < sql.length; i++) {
+    if (lineStart && !quote && !lineComment && !blockComment) {
+      const m = /^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:\r?\n|$)/i.exec(sql.slice(i))
+      if (m) { batches.push(cur); cur = ''; i += m[0].length - 1; lineStart = true; continue }
+    }
+    const ch = sql[i]
+    const next = sql[i + 1]
+    cur += ch
+    lineStart = ch === '\n'
+    if (lineComment) { if (ch === '\n') lineComment = false; continue }
+    if (blockComment) { if (ch === '*' && next === '/') { cur += next; i++; blockComment = false } continue }
+    if (quote) {
+      if (ch === quote) {
+        if (next === quote) { cur += next; i++ } else quote = null
+      }
+      continue
+    }
+    if (ch === '-' && next === '-') lineComment = true
+    else if (ch === '/' && next === '*') blockComment = true
+    else if (ch === "'" || ch === '"' || ch === '`') quote = ch
+    else if (ch === '[') quote = ']'
   }
+  batches.push(cur)
+  return batches
+}
+
+function splitByGo(sql: string, opts: SplitOptions = {}): string[] {
+  const out: string[] = []
+  for (const batch of splitGoBatchesText(sql)) out.push(...smartSplit(batch, ';', opts))
   return out.map(s => s.trim()).filter(s => s && hasExecutableSql(s, opts))
 }
 

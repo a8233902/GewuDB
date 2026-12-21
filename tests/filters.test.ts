@@ -48,7 +48,7 @@ test('condToSql: 非法运算符整行丢弃（防注入白名单）', () => {
 
 test('condToSql: contains/isNull/in', () => {
   const params: any[] = []
-  assert.equal(condToSql(cond('name', 'contains', 'x'), opts(params)), '"name" LIKE ?')
+  assert.equal(condToSql(cond('name', 'contains', 'x'), opts(params)), "\"name\" LIKE ? ESCAPE '\\'")
   assert.deepEqual(params, ['%x%'])
   assert.equal(condToSql(cond('name', 'isNull'), opts([])), '"name" IS NULL')
   const p2: any[] = []

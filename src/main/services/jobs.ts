@@ -1,71 +1,58 @@
-﻿import { existsSync, createReadStream } from 'node:fs'
+﻿import { existsSync } from 'node:fs'
 import { log } from './log'
-import { writeBackupFileAsync } from './backupWrite'
+import { BackupBodyWriter, moveBackupBody } from './backupWrite'
 import type {
   JobConfig, JobProgress, ConnectionConfig, DbType, StructureSyncItem, StructureSyncOptions, TableDiff, RestoreOptions,
   SyncOptions, SyncPreview, FieldMapping, BackupTypes, DbObject
 } from '../../shared/types'
 import type { BaseAdapter } from '../db/base'
-import { quoteIdent, smartSplit } from '../db/base'
+import { quoteIdent, bracketIdent, smartSplit } from '../db/base'
 import { store } from './store'
 import { bi } from '../../shared/i18n'
 import { applySequenceStarts, createContext, generateRows, loadForeignRefs, recommendAll } from './generators'
 import { compareStructures, foreignKeyStatements, indexStatements, tablePlan } from './structure'
 import { stripSqlComments } from './restore'
-import { readTableFile, tsvChunks, xmlChunks } from './tabular'
-import { streamTextChunks, writeRowsToFileAsync } from './exporters'
-import { isNb3Name, packNb3, readBackupBody, readNb3Meta, type Nb3Entry, type Nb3Meta } from './nb3'
+import { readTableFile, tsvChunks, xmlChunks, assertImportFileSize } from './tabular'
+import { streamTextChunks, writeRowBatchesToFile } from './exporters'
+import { isNb3Name, readNb3Meta, writeNb3FromBodyFile, streamBackupLines, readBackupBodyStreaming, type Nb3Entry, type Nb3Meta } from './nb3'
+import { sqlLiteral as sqlLiteralShared, cellText } from './valueLiteral'
+import { binaryText } from '../../shared/security'
 import { formatMySqlDdl, mysqlViewCreate, numericVersion, routineCreate, triggerCreate } from './ddlFormat'
 
 type ProgressCb = (p: JobProgress) => void
 
 
 /** 分批读取整表（每批 5000 行），避免一次性 pageSize=1000万 造成 OOM */
-async function readAllPages(a: BaseAdapter, opts: { database: string; table: string; filters?: any; conditions?: any[]; sort?: any; whereSql?: string }, onBatch?: (n: number) => void): Promise<{ rows: any[]; total: number; columns: string[] }> {
+type PageOpts = { database: string; table: string; filters?: any; conditions?: any[]; sort?: any; whereSql?: string }
+/** H5：逐页产出，调用方逐批处理，不攒整表。 */
+async function* iteratePages(a: BaseAdapter, opts: PageOpts): AsyncGenerator<{ rows: any[]; total: number; columns: string[] }> {
   const PAGE = 5000
-  const rows: any[] = []
   let columns: string[] = []
   let page = 1
-  let total = 0
+  let seen = 0
   for (;;) {
     const r = await a.page({ ...opts, page, pageSize: PAGE } as any)
     columns = r.columns?.length ? r.columns : columns
-    total = Number(r.total || 0)
-    rows.push(...r.rows)
-    onBatch?.(rows.length)
-    if (r.rows.length < PAGE || rows.length >= total) break
+    const total = Number(r.total || 0)
+    seen += r.rows.length
+    yield { rows: r.rows, total, columns }
+    if (r.rows.length < PAGE || (total > 0 && seen >= total)) break
     page++
   }
-  return { rows, total, columns }
 }
 
 const SQL_TYPES: Record<DbType, (s: string) => string> = {
   mysql: s => quoteIdent(s, '`'),
   mariadb: s => quoteIdent(s, '`'),
-  mssql: s => quoteIdent(s, '"'),
+  mssql: s => bracketIdent(s),
   mongodb: s => s,
   postgres: s => quoteIdent(s, '"'),
   sqlite: s => quoteIdent(s, '"'),
   redis: s => s
 }
 
-/** 把 JS 值序列化为各数据库可执行的 SQL 字面量 */
-function sqlLiteral(v: any, type: DbType): string {
-  if (v === null || v === undefined) return 'NULL'
-  if (typeof v === 'number') return String(v)
-  if (typeof v === 'boolean') return type === 'mssql' ? (v ? '1' : '0') : (v ? 'TRUE' : 'FALSE')
-  if (v instanceof Date) return `'${v.toISOString()}'`
-  if (typeof v === 'object') return `'${JSON.stringify(v).replaceAll("'", "''")}'`
-  return `'${String(v).replaceAll("'", "''")}'`
-}
-
-/** CSV/XLSX 字段值归一化 */
-function cellText(v: any): string {
-  if (v === null || v === undefined) return ''
-  if (v instanceof Date) return v.toISOString()
-  if (typeof v === 'object') return JSON.stringify(v)
-  return String(v)
-}
+/** L3：sqlLiteral/cellText 共享实现见 valueLiteral.ts；jobs 版对象值写 JSON 字面量 */
+const sqlLiteral = (v: unknown, type: DbType): string => sqlLiteralShared(v, type, { jsonObject: true })
 
 /**
  * 类型感知的值相等判定。
@@ -78,6 +65,8 @@ function cellText(v: any): string {
  */
 function valuesEqual(a: any, b: any, columnType?: string): boolean {
   if (a === b) return true
+  const ba = binaryText(a), bb = binaryText(b)
+  if (ba || bb) return !!ba && ba === bb
   // NULL / undefined / 空串：数据同步语义里都视为「无值」
   const empty = (v: any) => v === null || v === undefined || v === ''
   if (empty(a) || empty(b)) return empty(a) && empty(b)
@@ -117,6 +106,7 @@ export class JobEngine {
   private jobs = new Map<string, { config: JobConfig; cancelled: boolean; paused: boolean; startedAt: number }>()
   private listeners = new Set<ProgressCb>()
   private logsById = new Map<string, string[]>()
+  private backupWriters = new Map<string, BackupBodyWriter>()
 
   onProgress(cb: ProgressCb): () => void {
     this.listeners.add(cb)
@@ -243,6 +233,12 @@ export class JobEngine {
   }
 
   start(cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): string {
+    // M6：已完成作业记录上限 50，淘汰最旧（运行中的不淘汰）
+    const finished = [...this.jobs.keys()].filter(k => this.last.get(k)?.done)
+    while (finished.length > 50) {
+      const old = finished.shift()!
+      this.jobs.delete(old); this.logsById.delete(old); this.last.delete(old); this.backupWriters.delete(old)
+    }
     const id = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     this.jobs.set(id, { config: cfg, cancelled: false, paused: false, startedAt: Date.now() })
     this.logsById.set(id, [])
@@ -324,6 +320,12 @@ export class JobEngine {
       // 用户取消后底层查询报错不算失败：统一收尾为「已停止」（UX-19）
       if (this.isCancelled(id)) this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true, undefined)
       else this.p(id, bi('失败', 'Failed'), 0, 1, '', true, e?.message || String(e))
+    } finally {
+      // M6：完成 10 分钟后清理记录/日志，长时间运行不无界增长
+      const timer = setTimeout(() => {
+        this.jobs.delete(id); this.logsById.delete(id); this.last.delete(id); this.backupWriters.delete(id)
+      }, 10 * 60 * 1000)
+      timer.unref?.()
     }
   }
 
@@ -342,7 +344,7 @@ export class JobEngine {
     const type = (conn?.type || 'mysql') as DbType
     const q = SQL_TYPES[type]
     this.p(id, bi('读取文件', 'Reading file'), 0, 1, cfg.filePath || '')
-    // 统一走 tabular 读写：xlsx / xls / csv / json / tsv / xml
+    assertImportFileSize(cfg.filePath!)
     const rows: Record<string, any>[] = readTableFile(cfg.filePath!)
     if (!rows.length) throw new Error(bi('文件中没有数据行', 'No data rows in file'))
     const fileColumns = Object.keys(rows[0])
@@ -414,64 +416,97 @@ export class JobEngine {
     const a = getAdapter(cfg.sourceConnId)
     if (!a) throw new Error(bi('连接未建立', 'Not connected'))
     this.p(id, bi('读取数据', 'Reading data'), 0, 2, `${cfg.sourceDatabase}.${cfg.sourceTable}`)
-    const all = await readAllPages(a, { database: cfg.sourceDatabase, table: cfg.sourceTable!, filters: {} }, n => this.p(id, bi('读取数据', 'Reading data'), 0, 2, bi(`已读取 ${n} 行`, `${n} rows read`)))
-    const r = { rows: all.rows, rowCount: all.total, columns: all.columns }
-    // 列类型：Excel 导出据此把日期/时间列写成真正的日期单元格（对齐 DBX）
     const colTypes: Record<string, string> = {}
+    let metaColumns: string[] = []
     try {
       const tm = await a.tableMeta(cfg.sourceDatabase, cfg.sourceTable!)
       tm?.columns.forEach(c => { if (c.type) colTypes[c.name] = c.type })
+      metaColumns = tm?.columns.map(c => c.name) || []
     } catch { /* 取不到元数据时按文本导出 */ }
-    // 列选择 / 重命名（导出映射）
     const picked: string[] | undefined = Array.isArray(cfg.options?.columns) && cfg.options!.columns.length ? cfg.options!.columns : undefined
     const renameMap: Record<string, string> = (cfg.options?.rename as Record<string, string>) || {}
-    const rows = r.rows.map(x => sanitizeForExport(x)).map((x: any) => {
-      if (!picked) return x
-      const out: Record<string, any> = {}
-      for (const c of picked) out[renameMap[c] || c] = x[c]
-      return out
-    })
-    this.p(id, bi('写入文件', 'Writing file'), 1, 2, bi(`${r.rowCount} 行${picked ? `（${picked.length} 列）` : ''}`, `${r.rowCount} rows${picked ? ` (${picked.length} columns)` : ''}`))
-    // 以用户选的格式为准，扩展名只作兜底：用户在保存对话框把文件命名成 .sql / .dat 时，
-    // 未知格式一律按 xlsx 处理前先落到「格式」上。
     const fmt = String(cfg.format || '').toLowerCase()
     const ext = (cfg.filePath || '').toLowerCase().split('.').pop() || ''
     const kind = ['xlsx', 'csv', 'tsv', 'json', 'xml', 'sql', 'markdown'].includes(fmt) ? fmt : ext === 'md' ? 'markdown' : ext
-    // 异步流式写出（Top12 #8）：分片序列化 + 流式落盘 / xlsx worker，
-    // 不再同步阻塞主进程事件循环冻结整个应用
-    if (kind === 'xml') {
-      await streamTextChunks(cfg.filePath!, xmlChunks(rows))
-    } else if (kind === 'tsv' || kind === 'txt') {
-      await streamTextChunks(cfg.filePath!, tsvChunks(rows))
-    } else if (kind === 'csv') {
-      await writeRowsToFileAsync(cfg.filePath!, rows, 'csv', cfg.sourceTable || 'Sheet1')
-    } else if (kind === 'json') {
-      await writeRowsToFileAsync(cfg.filePath!, rows, 'json', cfg.sourceTable || 'result')
-    } else if (kind === 'markdown') {
-      await writeRowsToFileAsync(cfg.filePath!, rows, 'markdown', cfg.sourceTable || 'result')
-    } else if (kind === 'sql') {
-      // 导出为 INSERT 脚本（用户在保存对话框里显式给了 .sql 时不再产出二进制）
-      const src = store.listConnections().find(c => c.id === cfg.sourceConnId)
-      const type = src?.type || 'mysql'
-      const q = SQL_TYPES[type] || ((s: string) => s)
-      const cols = (r.columns?.length ? r.columns : Object.keys(rows[0] || {})) as string[]
-      const table = q(cfg.sourceTable || 'export')
-      const sqlChunks = async function* (): AsyncGenerator<string> {
-        yield `INSERT INTO ${table} (${cols.map(q).join(', ')}) VALUES\n`
-        for (let i = 0; i < rows.length; i += 2000) {
-          yield (i ? ',\n' : '') + rows.slice(i, i + 2000)
-            .map(x => `(${cols.map(cl => sqlLiteral(x[cl], type)).join(', ')})`).join(',\n')
-        }
-        yield ';\n'
+    const src = store.listConnections().find(c => c.id === cfg.sourceConnId)
+    const type = src?.type || 'mysql'
+    let exported = 0
+    let total = 0
+    const self = this
+    const adapter = a
+    async function* batches(): AsyncGenerator<Array<Record<string, any>>> {
+      for await (const batch of iteratePages(adapter, { database: cfg.sourceDatabase, table: cfg.sourceTable!, filters: {} })) {
+        if (self.isCancelled(id)) throw new Error(bi('已取消', 'Cancelled'))
+        total = batch.total || total
+        if (!metaColumns.length) metaColumns = batch.columns
+        const rows = batch.rows.map((x: any) => {
+          const clean = sanitizeForExport(x)
+          if (!picked) return clean
+          const out: Record<string, any> = {}
+          for (const c of picked) out[renameMap[c] || c] = clean[c]
+          return out
+        })
+        exported += rows.length
+        self.p(id, bi('写入文件', 'Writing file'), 1, 2, bi(`已处理 ${exported} 行`, `${exported} row(s) processed`))
+        yield rows
       }
-      await streamTextChunks(cfg.filePath!, sqlChunks())
-    } else {
-      await writeRowsToFileAsync(cfg.filePath!, rows, 'xlsx', cfg.sourceTable || 'Sheet1', undefined, colTypes)
     }
-    this.p(id, bi('完成', 'Completed'), 2, 2, bi(`已导出 ${r.rowCount} 行到 ${cfg.filePath}`, `Exported ${r.rowCount} rows to ${cfg.filePath}`), true)
+    const knownColumns = picked ? picked.map(c => renameMap[c] || c) : metaColumns
+    if (kind === 'xml' || kind === 'tsv' || kind === 'txt') {
+      // XML/TSV 逐批写：首批带头，后续批次只写行（复用 tabular 分片生成器并剥头）
+      let first = true
+      const chunks = async function* (): AsyncGenerator<string> {
+        for await (const rows of batches()) {
+          const gen = kind === 'xml' ? xmlChunks(rows) : tsvChunks(rows)
+          let head = true
+          for await (const chunk of gen) {
+            if (head && !first) {
+              // xmlChunks 首片是声明+<rows>，tsvChunks 首片是表头；后续批次跳过
+              head = false
+              continue
+            }
+            head = false
+            if (kind === 'xml' && chunk === '\n</rows>') continue
+            yield chunk
+          }
+          first = false
+        }
+        if (kind === 'xml') yield first ? '<?xml version="1.0" encoding="UTF-8"?>\n<rows>\n</rows>' : '\n</rows>'
+      }
+      await streamTextChunks(cfg.filePath!, chunks())
+    } else if (kind === 'sql') {
+      // 多行 VALUES 逐批写，保持原导出形态；二进制走方言字面量
+      const q = SQL_TYPES[type] || ((x: string) => x)
+      const table = q(cfg.sourceTable || 'export')
+      const chunks = async function* (): AsyncGenerator<string> {
+        let cols = knownColumns
+        let started = false
+        for await (const rows of batches()) {
+          if (!rows.length) continue
+          if (!cols.length) cols = Object.keys(rows[0] || {})
+          yield (started ? ',\n' : `INSERT INTO ${table} (${cols.map(q).join(', ')}) VALUES\n`)
+            + rows.map(x => `(${cols.map(cl => sqlLiteral(x[cl], type)).join(', ')})`).join(',\n')
+          started = true
+        }
+        yield started ? ';\n' : ''
+      }
+      await streamTextChunks(cfg.filePath!, chunks())
+    } else {
+      await writeRowBatchesToFile(cfg.filePath!, batches(), kind, cfg.sourceTable || 'Sheet1', type, colTypes, knownColumns)
+    }
+    this.p(id, bi('完成', 'Completed'), 2, 2, bi(`已导出 ${exported || total} 行到 ${cfg.filePath}`, `Exported ${exported || total} rows to ${cfg.filePath}`), true)
   }
 
   private async runBackup(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): Promise<void> {
+    try {
+      await this.runBackupInner(id, cfg, getAdapter)
+    } finally {
+      const w = this.backupWriters.get(id)
+      if (w) { this.backupWriters.delete(id); await w.discard() }
+    }
+  }
+
+  private async runBackupInner(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): Promise<void> {
     const a = getAdapter(cfg.sourceConnId)
     if (!a) throw new Error(bi('连接未建立', 'Not connected'))
     const conn = store.listConnections().find(c => c.id === cfg.sourceConnId)!
@@ -539,25 +574,34 @@ export class JobEngine {
     if (isMongo) {
       let target = cfg.filePath!
       if (!/\.(json|nb3)$/i.test(target)) target = target.replace(/\.[^.\\/]+$/, '') + '.nb3'
-      const out: string[] = []
+      const out = new BackupBodyWriter(target, '\n')
+      this.backupWriters.set(id, out)
       for (const coll of tables) {
         await this.gate(id)
         if (stopIfNeeded()) return
         this.lg(id, bi(`[备份] 开始备份集合 \`${coll}\``, `[BAK] Start to back up collection \`${coll}\``))
         this.lg(id, bi(`[备份] 正在读取集合 \`${coll}\` 的数据`, `[BAK] Get collection data for \`${coll}\``))
-        const all = await readAllPages(a, { database: db, table: coll, filters: {} })
-        out.push(JSON.stringify({ _collection: coll, _count: all.total }))
-        for (const row of all.rows) out.push(JSON.stringify(row))
-        entries.push({ name: coll, kind: 'collection', rows: all.total, ddl: false })
+        let collTotal = 0
+        let markerDone = false
+        for await (const batch of iteratePages(a, { database: db, table: coll, filters: {} })) {
+          if (stopIfNeeded()) return
+          collTotal = batch.total || collTotal
+          if (!markerDone) { out.push(JSON.stringify({ _collection: coll, _count: collTotal })); markerDone = true }
+          for (const row of batch.rows) out.push(JSON.stringify(row))
+          await out.flush()
+        }
+        if (!markerDone) out.push(JSON.stringify({ _collection: coll, _count: 0 }))
+        entries.push({ name: coll, kind: 'collection', rows: collTotal, ddl: false })
         processedObj++
-        rowsDone += all.total
+        rowsDone += collTotal
         this.p(id, bi('备份中', 'Backing up'), processedObj, objTotal, coll)
         this.setRows(id, rowsDone)
       }
-      const body = out.join('\n')
+      const mongoBodyPath = await out.close()
+      this.backupWriters.delete(id)
       const wroteMongo = isNb3Name(target)
-        ? await writeBackupFileAsync(target, packNb3(this.buildNb3Meta(conn, cfg, 'json', entries, 0, body, rowsDone, backupStartedAt), body), stopIfNeeded)
-        : await writeBackupFileAsync(target, body, stopIfNeeded)
+        ? await writeNb3FromBodyFile(target, this.buildNb3Meta(conn, cfg, 'json', entries, 0, out.bodySize, rowsDone, backupStartedAt), mongoBodyPath, stopIfNeeded)
+        : await moveBackupBody(mongoBodyPath, target, stopIfNeeded)
       if (!wroteMongo) return
       this.lg(id, bi('[备份] 备份完成', '[BAK] Finished successfully'))
       this.lg(id, '..................................................')
@@ -602,7 +646,10 @@ export class JobEngine {
     const stamp = `${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`
 
     // ——— 文件头：沿用同一套注释块版式，但品牌是 GewuDB（不再出现第三方产品名） ———
-    const lines: string[] = [
+    const eol = process.platform === 'win32' ? '\r\n' : '\n'
+    const lines = new BackupBodyWriter(cfg.filePath!, eol, true)
+    this.backupWriters.set(id, lines)
+    lines.push(
       '/*',
       ' GewuDB Data Transfer',
       '',
@@ -619,7 +666,7 @@ export class JobEngine {
       ` Date: ${stamp}`,
       '*/',
       ''
-    ]
+    )
     if (comment.trim()) lines.push(`-- 注释 / Comment: ${comment.trim().replace(/\*\//g, '* /')}`, '')
     if (mysqlLike) {
       lines.push('SET NAMES utf8mb4;', 'SET FOREIGN_KEY_CHECKS = 0;', '')
@@ -715,6 +762,7 @@ export class JobEngine {
           stmtCount++
         }
         tableRows += page.rows.length
+        await lines.flush()
         this.setRows(id, rowsDone + tableRows)
         if (page.rows.length < CHUNK) break
         pageNo++
@@ -837,16 +885,12 @@ export class JobEngine {
     if (mysqlLike) lines.push('SET FOREIGN_KEY_CHECKS = 1;')
     else if (conn.type === 'sqlite') lines.push('', 'PRAGMA foreign_keys=ON;')
 
-    // 段间空行最多只有一个，这里顺手压掉连续空行
-    const plain: string[] = []
-    for (const l of lines) if (!(l === '' && plain[plain.length - 1] === '')) plain.push(l)
-    // 在 Windows 上用 CRLF 写文件
-    const eol = process.platform === 'win32' ? '\r\n' : '\n'
-    const body = `${plain.join(eol)}${eol}`
+    const bodyPath = await lines.close()
+    this.backupWriters.delete(id)
     if (isNb3Name(cfg.filePath!)) {
-      if (!await writeBackupFileAsync(cfg.filePath!, packNb3(this.buildNb3Meta(conn, cfg, 'sql', entries, stmtCount, body, rowsDone, backupStartedAt), body), stopIfNeeded)) return
+      if (!await writeNb3FromBodyFile(cfg.filePath!, this.buildNb3Meta(conn, cfg, 'sql', entries, stmtCount, lines.bodySize, rowsDone, backupStartedAt), bodyPath, stopIfNeeded)) return
     } else {
-      if (!await writeBackupFileAsync(cfg.filePath!, body, stopIfNeeded)) return
+      if (!await moveBackupBody(bodyPath, cfg.filePath!, stopIfNeeded)) return
     }
     this.lg(id, bi('[备份] 备份完成', '[BAK] Finished successfully'))
     this.lg(id, '..................................................')
@@ -856,7 +900,7 @@ export class JobEngine {
   /** 组装 .nb3 容器的 manifest（列表里不解析正文即可显示注释/对象数/行数） */
   private buildNb3Meta(
     conn: ConnectionConfig, cfg: JobConfig, bodyFormat: 'sql' | 'json',
-    entries: Nb3Entry[], statements: number, body: string, rows = 0, startedAt = new Date().toISOString()
+    entries: Nb3Entry[], statements: number, bodySize: number, rows = 0, startedAt = new Date().toISOString()
   ): Nb3Meta {
     const opts = (cfg.options || {}) as Record<string, any>
     const comment = typeof opts.comment === 'string' ? opts.comment.split('\n__CUSTOM__:')[0].trim() : ''
@@ -881,7 +925,7 @@ export class JobEngine {
       entries,
       statements,
       rows,
-      bodySize: Buffer.byteLength(body, 'utf8')
+      bodySize
     }
   }
 
@@ -896,8 +940,6 @@ export class JobEngine {
     const whereSql = syncOptions.where?.trim() || undefined
     const pageOpts = { database: cfg.sourceDatabase, table: cfg.sourceTable!, filters: {}, whereSql }
     this.p(id, bi('读取源数据', 'Reading source data'), 0, 3, `${cfg.sourceDatabase}.${cfg.sourceTable}`)
-    const allSrc = await readAllPages(src, pageOpts)
-    const page = { ...allSrc, rowCount: allSrc.total }
     const sm = await src.tableMeta(cfg.sourceDatabase, cfg.sourceTable!)
     let tm = await dst.tableMeta(cfg.targetDatabase!, targetTable).catch(() => null)
     this.p(id, bi('准备目标', 'Preparing target'), 1, 3, tm ? bi('目标表已存在', 'Target table already exists') : bi('创建目标表', 'Creating target table'))
@@ -916,81 +958,75 @@ export class JobEngine {
       tm = await dst.tableMeta(cfg.targetDatabase!, targetTable)
     }
 
-    let toInsert = page.rows
-    let toUpdate: Array<{ key: Record<string, any>; row: Record<string, any>; changes: Array<{ column: string; from: any; to: any }> }> = []
-    if (isSync) {
+    let done = 0
+    let updated = 0
+    const insertBatch = async (rows: any[]): Promise<void> => {
+      for (let i = 0; i < rows.length; i += 200) {
+        if (this.isCancelled(id)) throw new Error(bi('已取消', 'Cancelled'))
+        const chunk = rows.slice(i, i + 200)
+        const res = await dst.insertMany(cfg.targetDatabase!, targetTable, chunk)
+        if (!res.ok) throw new Error(res.message)
+        done += chunk.length
+        this.p(id, bi(isSync ? '同步数据' : '传输数据', isSync ? 'Syncing data' : 'Transferring data'), done, Math.max(done, 1), bi(`${done} 行`, `${done} rows`))
+      }
+    }
+
+    if (!isSync) {
+      // H5/H11：逐页传输，二进制原形交给目标适配器解码
+      for await (const batch of iteratePages(src, pageOpts)) {
+        await insertBatch(batch.rows)
+      }
+    } else {
       this.p(id, bi('比对差异', 'Comparing differences'), 2, 4, bi('读取目标数据', 'Reading target data'))
-      const targetPage = await readAllPages(dst, { database: cfg.targetDatabase!, table: targetTable, filters: {}, whereSql })
       const keys = syncOptions.keys?.length ? syncOptions.keys : (sm.primaryKeys.length ? sm.primaryKeys : sm.columns.slice(0, 1).map(c => c.name))
       const keyOf = (r: any) => keys.map(k => String(r[k])).join('|')
-      const targetMap = new Map(targetPage.rows.map(r => [keyOf(r), r]))
-      toInsert = page.rows.filter(r => !targetMap.has(keyOf(r)))
-      // 字段级合并：目标已存在且非键列有差异的行 → UPDATE
-      if (syncOptions.updateExisting) {
-        const cmpCols = (syncOptions.columns?.length ? syncOptions.columns : sm.columns.map(c => c.name)).filter(c => !keys.includes(c))
-        // 按列类型比较：DECIMAL 尾零、数字/字符串差异不再误判为待更新
-        const srcTypes = columnTypeMap(sm), dstTypes = columnTypeMap(tm)
-        for (const r of page.rows) {
-          const t = targetMap.get(keyOf(r))
-          if (!t) continue
-          const changes: Array<{ column: string; from: any; to: any }> = []
-          for (const c of cmpCols) {
-            if (!valuesEqual(t[c], r[c], srcTypes.get(c) || dstTypes.get(c))) changes.push({ column: c, from: t[c], to: r[c] })
-          }
-          if (changes.length) {
-            const key: any = {}
-            for (const k of keys) key[k] = r[k]
-            toUpdate.push({ key, row: Object.fromEntries(changes.map(c => [c.column, c.to])), changes })
+      const targetMap = new Map<string, any>()
+      for await (const batch of iteratePages(dst, { database: cfg.targetDatabase!, table: targetTable, filters: {}, whereSql })) {
+        for (const r of batch.rows) targetMap.set(keyOf(r), r)
+      }
+      const cmpCols = (syncOptions.columns?.length ? syncOptions.columns : sm.columns.map(c => c.name)).filter(c => !keys.includes(c))
+      const srcTypes = columnTypeMap(sm), dstTypes = columnTypeMap(tm)
+      const srcKeys = new Set<string>()
+      let pendingInsert: any[] = []
+      for await (const batch of iteratePages(src, pageOpts)) {
+        for (const r of batch.rows) {
+          const k = keyOf(r)
+          srcKeys.add(k)
+          const t = targetMap.get(k)
+          if (!t) { pendingInsert.push(r); continue }
+          if (syncOptions.updateExisting) {
+            const changes: Record<string, any> = {}
+            for (const c of cmpCols) {
+              if (!valuesEqual(t[c], r[c], srcTypes.get(c) || dstTypes.get(c))) changes[c] = r[c]
+            }
+            if (Object.keys(changes).length) {
+              if (this.isCancelled(id)) { this.p(id, bi('已取消', 'Cancelled'), updated, updated, '', true); return }
+              const key: any = {}
+              for (const kk of keys) key[kk] = r[kk]
+              const res = await dst.update(cfg.targetDatabase!, targetTable, key, changes)
+              if (!res.ok) throw new Error(res.message)
+              updated++
+            }
           }
         }
-        this.p(id, bi('比对差异', 'Comparing differences'), 2, 4, bi(`待插入 ${toInsert.length} · 待更新 ${toUpdate.length}`, `${toInsert.length} to insert · ${toUpdate.length} to update`))
+        if (pendingInsert.length >= 1000) { await insertBatch(pendingInsert); pendingInsert = [] }
       }
+      if (pendingInsert.length) await insertBatch(pendingInsert)
       if (cfg.options?.deleteExtra !== false) {
-        // 目标中存在但源中不存在的行 -> 删除
-        const srcKeys = new Set(page.rows.map(keyOf))
-        const toDelete = targetPage.rows.filter(r => !srcKeys.has(keyOf(r)))
-        for (const r of toDelete) {
+        for (const [k, r] of targetMap) {
+          if (srcKeys.has(k)) continue
           if (this.isCancelled(id)) { this.p(id, bi('已取消', 'Cancelled'), 0, 1, '', true); return }
           const key: any = {}
-          for (const k of keys) key[k] = r[k]
+          for (const kk of keys) key[kk] = r[kk]
           const res = await dst.remove(cfg.targetDatabase!, targetTable, key)
           if (!res.ok) throw new Error(res.message)
         }
       }
-      // 字段级合并
-      let updated = 0
-      for (const u of toUpdate) {
-        if (this.isCancelled(id)) { this.p(id, bi('已取消', 'Cancelled'), updated, toUpdate.length, '', true); return }
-        const res = await dst.update(cfg.targetDatabase!, targetTable, u.key, u.row)
-        if (!res.ok) throw new Error(res.message)
-        updated++
-        if (updated % 20 === 0) this.p(id, bi('合并数据', 'Merging data'), updated, toUpdate.length, bi(`${updated} / ${toUpdate.length} 行`, `${updated} / ${toUpdate.length} rows`))
-      }
-    }
-
-    this.p(id, bi(isSync ? '同步数据' : '传输数据', isSync ? 'Syncing data' : 'Transferring data'), 3, 4, bi(`${toInsert.length} 行`, `${toInsert.length} rows`))
-    let done = 0
-    const batch = 200
-    for (let i = 0; i < toInsert.length; i += batch) {
-      if (this.isCancelled(id)) { this.p(id, bi('已取消', 'Cancelled'), done, toInsert.length, '', true); return }
-      const chunk = toInsert.slice(i, i + batch).map(r => {
-        const clean: any = {}
-        for (const [k, v] of Object.entries(r)) {
-          if (v && typeof v === 'object' && (v as any).__binary) clean[k] = null
-          else clean[k] = v
-        }
-        return clean
-      })
-      const res = await dst.insertMany(cfg.targetDatabase!, targetTable, chunk)
-      if (!res.ok) throw new Error(res.message)
-      done += chunk.length
-      this.p(id, bi(isSync ? '同步数据' : '传输数据', isSync ? 'Syncing data' : 'Transferring data'), done, toInsert.length, bi(`${done} / ${toInsert.length} 行`, `${done} / ${toInsert.length} rows`))
     }
     this.p(id, bi('完成', 'Completed'), 4, 4, bi(`${isSync ? '同步' : '传输'}完成: ${done} 行 (${srcConn.type} → ${dstConn.type})`, `${isSync ? 'Sync' : 'Transfer'} complete: ${done} rows (${srcConn.type} → ${dstConn.type})`), true)
   }
 
   /** 记录历史 (由主进程在任务完成时调用) */
-  recordHistory(entry: any): void { store.addHistory(entry) }
 
   // ——————————————— 数据生成 ———————————————
 
@@ -1197,7 +1233,37 @@ export class JobEngine {
    *   [Msg] Finished successfully
    * 数据写入按「同表多行 INSERT」合并批量提交。
    */
+  /** H3：还原无论成功/停止/抛错，都回滚未完成事务并恢复外键检查，不污染共享连接。 */
   private async runRestore(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): Promise<void> {
+    const state = { fkOff: false, tx: false }
+    let primary: any = null
+    try {
+      await this.runRestoreInner(id, cfg, getAdapter, state)
+    } catch (e) {
+      primary = e
+    }
+    if (state.tx || state.fkOff) {
+      const a = getAdapter(cfg.sourceConnId)
+      const conn = store.listConnections().find(c => c.id === cfg.sourceConnId)
+      const mysqlLike = conn?.type === 'mysql' || conn?.type === 'mariadb'
+      let cleanupError: any = null
+      if (a && state.tx) {
+        try { await a.query('ROLLBACK', cfg.sourceDatabase) } catch (e) { cleanupError = e }
+        state.tx = false
+      }
+      if (a && state.fkOff) {
+        try {
+          if (mysqlLike) await a.query('SET FOREIGN_KEY_CHECKS=1', cfg.sourceDatabase)
+          if (conn?.type === 'sqlite') await a.query('PRAGMA foreign_keys=ON', cfg.sourceDatabase)
+        } catch (e) { cleanupError = cleanupError || e }
+        state.fkOff = false
+      }
+      if (!primary && cleanupError) primary = cleanupError
+    }
+    if (primary) throw primary
+  }
+
+  private async runRestoreInner(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null, state: { fkOff: boolean; tx: boolean }): Promise<void> {
     const a = getAdapter(cfg.sourceConnId)
     if (!a) throw new Error(bi('连接未建立', 'Not connected'))
     const db = cfg.sourceDatabase
@@ -1213,7 +1279,6 @@ export class JobEngine {
     this.p(id, bi('还原中', 'Restoring'), 0, 1, '')
     this.lg(id, bi('[还原] 正在解压备份文件…', '[Msg] Decompressing backup file...'))
     // .nb3 容器在这里解包；旧的 .sql / .json 与外部 gzip 脚本同样能读
-    const text = readBackupBody(file)
 
     /** 停止：立刻收尾，不留半截数据（已提交的批次保留） */
     const stopIfNeeded = (): boolean => {
@@ -1224,37 +1289,35 @@ export class JobEngine {
       return true
     }
 
-    // ——— MongoDB：JSON Lines（首行 _collection 标记，随后是文档） ———
+    // ——— MongoDB：JSON Lines 两遍流式（先收集集合名，再逐批插入，不攒全部文档） ———
     if (ext === 'json' || conn.type === 'mongodb') {
-      const groups = new Map<string, any[]>()
-      let current = ''
-      let total = 0
-      for (const line of text.split(/\r?\n/)) {
-        const s = line.trim()
-        if (!s) continue
-        let doc: any
-        try { doc = JSON.parse(s) } catch (e) { log.warn('jobs', e); continue }
-        if (doc && typeof doc === 'object' && '_collection' in doc && '_count' in doc) {
-          current = String(doc._collection)
-          if (!groups.has(current)) groups.set(current, [])
-          continue
+      const namesSet = new Set<string>()
+      {
+        let current = ''
+        for await (const line of streamBackupLines(file)) {
+          const t = line.trim()
+          if (!t) continue
+          let doc: any
+          try { doc = JSON.parse(t) } catch (e) { log.warn('jobs', e); continue }
+          if (doc && typeof doc === 'object' && '_collection' in doc && '_count' in doc) {
+            current = String(doc._collection)
+            namesSet.add(current)
+            continue
+          }
+          if (!current) current = db
+          namesSet.add(current)
         }
-        if (!current) { current = db; if (!groups.has(current)) groups.set(current, []) }
-        groups.get(current)!.push(doc)
-        total++
       }
-      if (!groups.size) throw new Error(bi('文件中没有可还原的数据', 'No restorable data in file'))
-
-      const picked = new Set(opts.objects?.length ? opts.objects : [...groups.keys()])
-      const names = [...groups.keys()].filter(n => picked.has(n)).sort((x, y) => x.localeCompare(y))
+      if (!namesSet.size) throw new Error(bi('文件中没有可还原的数据', 'No restorable data in file'))
+      const picked = new Set(opts.objects?.length ? opts.objects : [...namesSet])
+      const names = [...namesSet].filter(n => picked.has(n)).sort((x, y) => x.localeCompare(y))
       const objTotal = names.length || 1
       let done = 0
       let objDone = 0
-
       if (opts.clearFirst || opts.overwriteTables) {
         this.lg(id, bi('[还原] 正在删除已有对象以覆盖…', '[Msg] Dropping existing objects for overwrite...'))
         for (const coll of names) {
-          try { await a.dropObject(db, 'collection', coll); this.lg(id, bi(`[还原] 已删除对象：${coll}`, `[Msg] Collection dropped: ${coll}`)) } catch (e) { log.warn('jobs', e); /* 不存在则忽略 */ }
+          try { await a.dropObject(db, 'collection', coll); this.lg(id, bi(`[还原] 已删除对象：${coll}`, `[Msg] Collection dropped: ${coll}`)) } catch (e) { log.warn('jobs', e) }
         }
       }
       this.lg(id, bi('[还原] 正在创建对象…', '[Msg] Creating objects...'))
@@ -1263,25 +1326,50 @@ export class JobEngine {
         this.lg(id, bi(`[还原] 已创建对象：${coll}`, `[Msg] Collection created: ${coll}`))
       }
       this.lg(id, bi('[还原] 正在还原数据…', '[Msg] Restoring data...'))
-      for (const coll of names) {
-        await this.gate(id)
-        if (stopIfNeeded()) return
-        const docs = groups.get(coll) || []
-        if (createRecords) {
-          for (let i = 0; i < docs.length; i += 500) {
-            const chunk = docs.slice(i, i + 500)
-            const r = await a.insertMany(db, coll, chunk)
-            if (!r.ok) throw new Error(`${coll}: ${r.message}`)
-            done += chunk.length
-            this.setRows(id, done)
-            this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, coll)
-            await this.gate(id)
-            if (stopIfNeeded()) return
-          }
+      if (createRecords) {
+        let current = ''
+        let batch: any[] = []
+        const flush = async (): Promise<boolean> => {
+          if (!batch.length || !picked.has(current)) { batch = []; return true }
+          await this.gate(id)
+          if (stopIfNeeded()) return false
+          const r = await a.insertMany(db, current, batch)
+          if (!r.ok) throw new Error(`${current}: ${r.message}`)
+          done += batch.length
+          batch = []
+          this.setRows(id, done)
+          this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, current)
+          return true
         }
-        objDone++
-        this.lg(id, bi(`[还原] 数据已还原：${coll}`, `[Msg] Data restored: ${coll}`))
-        this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, coll)
+        const finished = new Set<string>()
+        for await (const line of streamBackupLines(file)) {
+          const t = line.trim()
+          if (!t) continue
+          let doc: any
+          try { doc = JSON.parse(t) } catch (e) { log.warn('jobs', e); continue }
+          if (doc && typeof doc === 'object' && '_collection' in doc && '_count' in doc) {
+            if (!await flush()) return
+            if (current && picked.has(current) && !finished.has(current)) {
+              finished.add(current); objDone++
+              this.lg(id, bi(`[还原] 数据已还原：${current}`, `[Msg] Data restored: ${current}`))
+            }
+            current = String(doc._collection)
+            continue
+          }
+          if (!current) current = db
+          if (!picked.has(current)) continue
+          batch.push(doc)
+          if (batch.length >= 500 && !await flush()) return
+        }
+        if (!await flush()) return
+        if (current && picked.has(current) && !finished.has(current)) {
+          objDone++
+          this.lg(id, bi(`[还原] 数据已还原：${current}`, `[Msg] Data restored: ${current}`))
+        }
+        // 空集合（只有标记、无文档）也计完成
+        for (const coll of names) if (!finished.has(coll) && coll !== current) objDone++
+      } else {
+        objDone = names.length
       }
       this.lg(id, bi('[还原] 还原完成', '[Msg] Finished successfully'))
       this.lg(id, '..................................................')
@@ -1290,12 +1378,12 @@ export class JobEngine {
     }
 
     // ——— 关系型数据库：SQL 脚本 ———
+    const text = await readBackupBodyStreaming(file)
     const statements = smartSplit(stripSqlComments(text))
     if (!statements.length) throw new Error(bi('文件中没有可执行的 SQL 语句', 'No executable SQL statements in file'))
 
     /** 把脚本按对象归位：建表/建视图/建例程/INSERT/其它会话语句 */
     const plan = planStatements(statements)
-    const entryRows = new Map((meta?.entries || []).map(e => [e.name, e.rows]))
     const kindOf = new Map((meta?.entries || []).map(e => [e.name, e.kind]))
     const allTables = plan.tables.map(t => t.name)
     const pick = (names: string[], kind: 'table' | 'view' | 'function' | 'event'): string[] => {
@@ -1336,9 +1424,8 @@ export class JobEngine {
      * 直接建会报 Cannot add foreign key constraint。先关检查、最后统一打开。
      * 放在覆盖阶段之前开启，覆盖阶段不再重复。
      */
-    let fkChecksOff = false
-    if (mysqlLike) { await execMisc('SET FOREIGN_KEY_CHECKS=0'); fkChecksOff = true }
-    if (conn.type === 'sqlite') { await execMisc('PRAGMA foreign_keys=OFF'); fkChecksOff = true }
+    if (mysqlLike) { await execMisc('SET FOREIGN_KEY_CHECKS=0'); state.fkOff = true }
+    if (conn.type === 'sqlite') { await execMisc('PRAGMA foreign_keys=OFF'); state.fkOff = true }
 
     // ——— 1) 覆盖阶段：先删掉同名对象 ———
     if (opts.clearFirst || opts.overwriteTables) {
@@ -1370,7 +1457,7 @@ export class JobEngine {
     /** 实际建成（或已存在）的表：数据阶段只往这些表导入，跳过建表失败的表 */
     const builtTables = new Set<string>()
     if (createTables) {
-      if (mysqlLike && opts.useTransaction) await execMisc('START TRANSACTION')
+      if (mysqlLike && opts.useTransaction) { await execMisc('START TRANSACTION'); state.tx = true }
       for (const t of plan.tables) {
         if (!tableSet.has(t.name)) continue
         await this.gate(id)
@@ -1437,7 +1524,7 @@ export class JobEngine {
     this.lg(id, bi('[还原] 正在还原数据…', '[Msg] Restoring data...'))
     if (createRecords) {
       try { await a.query(`USE ${q(db)}`) } catch (e) { log.warn('jobs', e); /* 部分驱动不支持 USE，退回逐批带库名 */ }
-      if (mysqlLike && opts.useTransaction) await execMisc('START TRANSACTION')
+      if (mysqlLike && opts.useTransaction) { await execMisc('START TRANSACTION'); state.tx = true }
       for (const t of tables) {
         // createTables 开启时，只往真正建成的表导数据（skipErrors 跳过的表会被忽略）
         if (createTables && !builtTables.has(t)) continue
@@ -1466,7 +1553,7 @@ export class JobEngine {
         this.lg(id, bi(`[还原] 数据已还原：${t}`, `[Msg] Data restored: ${t}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, t)
       }
-      if (mysqlLike && opts.useTransaction) await execMisc('COMMIT')
+      if (mysqlLike && opts.useTransaction) { await execMisc('COMMIT'); state.tx = false }
     }
 
     // 其它会话/收尾语句（SET FOREIGN_KEY_CHECKS、LOCK TABLES、COMMIT 等）在数据之后补执行，失败不致命。
@@ -1479,11 +1566,11 @@ export class JobEngine {
 
     // 所有表和的数据都就位后，统一恢复外键检查；这一步失败要让用户看见，
     // 因为静默失败会让后续写入绕过约束，比还原本身失败更危险。
-    if (fkChecksOff) {
+    if (state.fkOff) {
       try {
         if (mysqlLike) await a.query('SET FOREIGN_KEY_CHECKS=1', db)
         if (conn.type === 'sqlite') await a.query('PRAGMA foreign_keys=ON', db)
-        fkChecksOff = false
+        state.fkOff = false
       } catch (e: any) {
         throw new Error(bi(`恢复外键检查失败：${e?.message || e}`, `Failed to re-enable foreign key checks: ${e?.message || e}`))
       }
@@ -1635,12 +1722,8 @@ export function chunkInsertStatements(
 }
 
 function sanitizeForExport(row: Record<string, any>): Record<string, any> {
-  const out: any = {}
-  for (const [k, v] of Object.entries(row)) {
-    if (v && typeof v === 'object' && (v as any).__binary) out[k] = `[二进制 ${(v as any).size} 字节 / Binary ${(v as any).size} bytes]`
-    else out[k] = v
-  }
-  return out
+  // H11：保留 __binary 原形，导出层按格式写 base64/SQL 二进制字面量，不再只写大小
+  return { ...row }
 }
 
 /**
@@ -1709,52 +1792,56 @@ export async function previewSync(
   const tm = await dst.tableMeta(p.targetDatabase, targetTable).catch(() => null)
   const keys = opts.keys?.length ? opts.keys : (sm.primaryKeys.length ? sm.primaryKeys : sm.columns.slice(0, 1).map(c => c.name))
   const cmpCols = (opts.columns?.length ? opts.columns : sm.columns.map(c => c.name)).filter(c => !keys.includes(c))
-
-  const srcAll = await readAllPages(src, { database: p.sourceDatabase, table: p.sourceTable, filters: {}, whereSql })
-  const srcPage = { rows: srcAll.rows }
-  const empty: SyncPreview = {
-    keys, columns: cmpCols, total: srcPage.rows.length, toInsert: 0, toUpdate: 0, toDelete: 0, unchanged: 0,
-    samples: { inserts: [], updates: [], deletes: [] }
-  }
-  if (!tm || !tm.columns.length) {
-    // 目标表不存在：全部视为待插入
-    return { ...empty, toInsert: srcPage.rows.length, samples: { inserts: srcPage.rows.slice(0, 20), updates: [], deletes: [] } }
-  }
-  const dstAll = await readAllPages(dst, { database: p.targetDatabase, table: targetTable, filters: {}, whereSql })
-  const dstPage = { rows: dstAll.rows }
   const keyOf = (r: any) => keys.map(k => String(r[k])).join('|')
-  const dstMap = new Map(dstPage.rows.map(r => [keyOf(r), r]))
-  const srcKeys = new Set(srcPage.rows.map(keyOf))
 
-  const inserts: Array<Record<string, any>> = []
-  const updates: SyncPreview['samples']['updates'] = []
-  let unchanged = 0
-  // 按列类型比较：源 DECIMAL 564.84 与目标 564.8400、number 9 与字符串 '9' 视为相等
-  const srcTypes = columnTypeMap(sm), dstTypes = columnTypeMap(tm)
-  for (const r of srcPage.rows) {
-    const t = dstMap.get(keyOf(r))
-    if (!t) { inserts.push(r); continue }
-    const changes: Array<{ column: string; from: any; to: any }> = []
-    for (const c of cmpCols) {
-      if (!valuesEqual(t[c], r[c], srcTypes.get(c) || dstTypes.get(c))) changes.push({ column: c, from: t[c], to: r[c] })
+  if (!tm || !tm.columns.length) {
+    let total = 0
+    const samples: any[] = []
+    for await (const batch of iteratePages(src, { database: p.sourceDatabase, table: p.sourceTable, filters: {}, whereSql })) {
+      total += batch.rows.length
+      if (samples.length < 20) samples.push(...batch.rows.slice(0, 20 - samples.length))
     }
-    if (changes.length) {
-      const key: any = {}
-      for (const k of keys) key[k] = r[k]
-      updates.push({ key, changes })
-    } else unchanged++
+    return { keys, columns: cmpCols, total, toInsert: total, toUpdate: 0, toDelete: 0, unchanged: 0, samples: { inserts: samples, updates: [], deletes: [] } }
   }
-  const deletes = dstPage.rows.filter(r => !srcKeys.has(keyOf(r)))
-  return {
-    keys, columns: cmpCols, total: srcPage.rows.length,
-    toInsert: inserts.length,
-    toUpdate: updates.length,
-    toDelete: deletes.length,
-    unchanged,
-    samples: {
-      inserts: inserts.slice(0, 20),
-      updates: updates.slice(0, 20),
-      deletes: deletes.slice(0, 20)
+  const dstMap = new Map<string, any>()
+  for await (const batch of iteratePages(dst, { database: p.targetDatabase, table: targetTable, filters: {}, whereSql })) {
+    for (const r of batch.rows) dstMap.set(keyOf(r), r)
+  }
+  const srcKeys = new Set<string>()
+  const insertSamples: any[] = []
+  const updateSamples: SyncPreview['samples']['updates'] = []
+  let total = 0, toInsert = 0, toUpdate = 0, unchanged = 0
+  const srcTypes = columnTypeMap(sm), dstTypes = columnTypeMap(tm)
+  for await (const batch of iteratePages(src, { database: p.sourceDatabase, table: p.sourceTable, filters: {}, whereSql })) {
+    for (const r of batch.rows) {
+      total++
+      const k = keyOf(r)
+      srcKeys.add(k)
+      const t = dstMap.get(k)
+      if (!t) { toInsert++; if (insertSamples.length < 20) insertSamples.push(r); continue }
+      const changes: Array<{ column: string; from: any; to: any }> = []
+      for (const c of cmpCols) {
+        if (!valuesEqual(t[c], r[c], srcTypes.get(c) || dstTypes.get(c))) changes.push({ column: c, from: t[c], to: r[c] })
+      }
+      if (changes.length) {
+        toUpdate++
+        if (updateSamples.length < 20) {
+          const key: any = {}
+          for (const kk of keys) key[kk] = r[kk]
+          updateSamples.push({ key, changes })
+        }
+      } else unchanged++
     }
+  }
+  let toDelete = 0
+  const deleteSamples: any[] = []
+  for (const [k, r] of dstMap) {
+    if (srcKeys.has(k)) continue
+    toDelete++
+    if (deleteSamples.length < 20) deleteSamples.push(r)
+  }
+  return {
+    keys, columns: cmpCols, total, toInsert, toUpdate, toDelete, unchanged,
+    samples: { inserts: insertSamples, updates: updateSamples, deletes: deleteSamples }
   }
 }

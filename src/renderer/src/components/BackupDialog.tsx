@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
@@ -78,7 +78,6 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
   useEscClose(onClose, !running, true)
   const [paused, setPaused] = useState(false)
   const [stopped, setStopped] = useState(false)
-  const [targetName, setTargetName] = useState('')
   /** 物理备份（原生工具 mysqldump/pg_dump/mongodump/BACKUP）：默认跟随设置 backupPhysical */
   const [physical, setPhysical] = useState(!!settings.backupPhysical)
   const [tools, setTools] = useState<{ mysqldump: boolean; mongodump: boolean; sqlcmd: boolean; pgdump: boolean; paths: Record<string, string> } | null>(null)
@@ -298,7 +297,6 @@ export function BackupDialog({ connId, db, onClose, onDone }: {
     try {
       const r = await window.api.backup.start(opts)
       setJobId(r.jobId)
-      setTargetName(r.name)
     } catch (e: any) {
       setRunning(false)
       setProgress(p => p ? { ...p, done: true, error: String(e?.message || e) } : p)

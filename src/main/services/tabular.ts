@@ -1,5 +1,7 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
+import { IMPORT_LIMITS, assertImportShape, neutralizeSpreadsheetFormula, binaryText } from '../../shared/security'
 import { XMLParser } from 'fast-xml-parser'
+import { dedupeColumnNames, unionColumns } from '../../shared/batchM'
 
 /**
  * 表格类文件的统一读写：xlsx / xls / csv / json / tsv / xml。
@@ -14,26 +16,34 @@ import { XMLParser } from 'fast-xml-parser'
 const toArray = <T,>(v: any): T[] => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v])
 
 /** 读取表格文件为行对象数组（首行为列名） */
+export function assertImportFileSize(filePath: string): void {
+  const size = statSync(filePath).size
+  if (size > IMPORT_LIMITS.fileBytes) throw new Error(`导入文件超过上限 ${Math.round(IMPORT_LIMITS.fileBytes / 1024 / 1024)} MB`)
+}
 export function readTableFile(filePath: string): Array<Record<string, any>> {
+  assertImportFileSize(filePath)
   const XLSX = require('xlsx')
   const ext = (filePath.toLowerCase().split('.').pop() || '') as string
   if (ext === 'json') {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
-    return Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rows) ? parsed.rows : [])
+    const rows = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rows) ? parsed.rows : []); assertImportShape(rows); return rows
   }
   if (ext === 'tsv' || ext === 'txt') {
-    return parseDelimited(readFileSync(filePath, 'utf8'), '\t')
+    const rows = parseDelimited(readFileSync(filePath, 'utf8'), '\t'); assertImportShape(rows); return rows
   }
   if (ext === 'xml') {
-    return readXml(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''))
+    const rows = readXml(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')); assertImportShape(rows); return rows
   }
   if (ext === 'csv') {
     // 自写 RFC 4180 解析：xlsx 库会把带引号的空串 "" 与 NULL 的空字段都读成 null，
     // 且把日期串读成 Excel 序列号、'00123' 读成 123。自写解析保留引号信息与原文。
-    return parseDelimited(readFileSync(filePath, 'utf8'), ',', true)
+    const rows = parseDelimited(readFileSync(filePath, 'utf8'), ',', true); assertImportShape(rows); return rows
   }
-  const wb = XLSX.readFile(filePath)
-  return XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: null })
+  const wb = XLSX.readFile(filePath, { cellFormula: false, cellHTML: false })
+  const sheet = wb.Sheets[wb.SheetNames[0]]
+  const rows = XLSX.utils.sheet_to_json(sheet, { defval: null, raw: true })
+  assertImportShape(rows)
+  return rows
 }
 
 /** 纯数字文本（无前导零多位数，避免把 '00123' 这类编码误转数字） */
@@ -85,7 +95,9 @@ export function parseDelimited(text: string, sep: string, coerceNumbers = false)
   // 末行无换行符也要收；文件以换行结尾时 record 为空且 field 未开始，不补空行
   if (fieldStarted || record.length) pushRecord()
   if (!records.length) return []
-  const headers = records[0].map(c => c.value)
+  if (records.length - 1 > IMPORT_LIMITS.rows) throw new Error(`导入行数超过上限 ${IMPORT_LIMITS.rows}`)
+  const headers = dedupeColumnNames(records[0].map(c => c.value)) // M11 重名表头不覆盖
+  if (headers.length > IMPORT_LIMITS.columns) throw new Error(`导入列数超过上限 ${IMPORT_LIMITS.columns}`)
   return records.slice(1).map(cells => {
     const row: Record<string, any> = {}
     headers.forEach((h, i) => {
@@ -104,8 +116,9 @@ export function parseDelimited(text: string, sep: string, coerceNumbers = false)
  * NULL 写成 <col name="x" nil="true"></col>，空串写成 <col name="x"></col>，两者可区分。
  */
 export function readXml(text: string): Array<Record<string, any>> {
-  // trimValues 关闭：值首尾空格是数据的一部分，不能被解析器吞掉
-  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', parseTagValue: false, trimValues: false })
+  if (Buffer.byteLength(text, 'utf8') > IMPORT_LIMITS.fileBytes) throw new Error('XML 文件超过导入上限')
+  if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error('XML 不允许 DOCTYPE/ENTITY 声明')
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', parseTagValue: false, trimValues: false, processEntities: false })
   const doc = parser.parse(text) as any
   const rowNodes = toArray<any>(doc?.rows?.row ?? doc?.row ?? doc?.data?.row)
   if (!rowNodes.length) return []
@@ -132,7 +145,7 @@ export function readXml(text: string): Array<Record<string, any>> {
   })
 }
 
-const escXml = (v: any): string => String(v ?? '')
+const escXml = (v: any): string => String(binaryText(v) ?? v ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
 const xmlCol = (name: string, v: any): string =>
@@ -142,7 +155,7 @@ const xmlCol = (name: string, v: any): string =>
 
 /** 生成 XML 行集文本 */
 export function toXmlText(rows: Array<Record<string, any>>): string {
-  const cols = rows.length ? Object.keys(rows[0]) : []
+  const cols = unionColumns(rows)
   const out: string[] = ['<?xml version="1.0" encoding="UTF-8"?>', '<rows>']
   for (const r of rows) {
     out.push('  <row>')
@@ -159,21 +172,22 @@ export function toXmlText(rows: Array<Record<string, any>>): string {
  */
 export function tsvCell(v: any): string {
   if (v === null || v === undefined) return ''
-  const s = String(v)
+  const bin = binaryText(v)
+  const s = bin ?? (typeof v === 'string' ? neutralizeSpreadsheetFormula(v) : String(v))
   if (s === '') return '""'
   return /[\t\r\n"]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
 }
 
 /** 生成 TSV 文本（制表符分隔） */
 export function toTsvText(rows: Array<Record<string, any>>): string {
-  const cols = rows.length ? Object.keys(rows[0]) : []
+  const cols = unionColumns(rows)
   const lines = [cols.map(tsvCell).join('\t')]
   for (const r of rows) lines.push(cols.map(c => tsvCell(r[c])).join('\t'))
   return lines.join('\n')
 }
 /** XML 分片生成（与 toXmlText 输出逐字一致，供流式导出让出事件循环） */
 export async function* xmlChunks(rows: Array<Record<string, any>>, chunk = 2000): AsyncGenerator<string> {
-  const cols = rows.length ? Object.keys(rows[0]) : []
+  const cols = unionColumns(rows)
   yield '<?xml version="1.0" encoding="UTF-8"?>\n<rows>'
   for (let i = 0; i < rows.length; i += chunk) {
     const out: string[] = []
@@ -189,7 +203,7 @@ export async function* xmlChunks(rows: Array<Record<string, any>>, chunk = 2000)
 
 /** TSV 分片生成（与 toTsvText 输出逐字一致） */
 export async function* tsvChunks(rows: Array<Record<string, any>>, chunk = 2000): AsyncGenerator<string> {
-  const cols = rows.length ? Object.keys(rows[0]) : []
+  const cols = unionColumns(rows)
   yield cols.map(tsvCell).join('\t')
   for (let i = 0; i < rows.length; i += chunk) {
     yield '\n' + rows.slice(i, i + chunk).map(r => cols.map(c => tsvCell(r[c])).join('\t')).join('\n')

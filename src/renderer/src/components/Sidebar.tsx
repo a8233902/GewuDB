@@ -86,15 +86,14 @@ const catsForType = (type?: string) =>
 const kindsOfCat = (kind: string): string[] => (kind === 'function' ? ['function', 'procedure'] : [kind])
 /** 这些分类只在树里选中 / 展开，不在主区域打开列表窗格 */
 const NO_PANE_CATS = new Set(['view', 'function', 'event', 'query', 'backup'])
-const catLabel = (kind: string): string => CAT_LIB[kind]?.label || kind
 /** 树层级缩进（整行高亮，所以缩进放在行内 padding，背景才能铺满整行） */
 // 每下一级 = 18px（与 15px 品牌图标 / 16px 小三角的视觉节奏对齐）
 const IND = { conn: 8, db: 24, cat: 43, leaf: 69 }
 /** 备份文件名去掉扩展名 */
 const bkBase = (n: string) => n.replace(/\.(nb3|sql|json)$/i, '')
 
-export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRestoreFile, onBeforeDisconnect }: { onWizard?: (kind: WizardKind, init?: { conn?: string; db?: string; table?: string }) => void; onMonitor?: (conn: string, tab?: 'status' | 'users') => void; onOpenBackup?: (connId: string, db: string, file?: string) => void; onNewBackup?: (connId: string, db: string) => void; onRestoreFile?: (connId: string, db: string, file: string) => void; /** 断开前处理该连接下的标签页（有未保存查询时先问），返回 false 表示用户取消 */ onBeforeDisconnect?: (connId: string) => Promise<boolean> }) {
-  const { connections, connectedIds, expanded, tree, toggleExpanded, setTree, clearTree, addTab, setInfo, toast, connectionDialog, setConnectionDialog, treeRefreshToken, setConnectedIds, setConnections, openedDbs, toggleDbOpen: toggleDbOpenStore, clearOpenedDbs, setActiveTab, setSidebar, collapseAllNodes, setTreeSel, setObjectSel } = useStore(useShallow(s => ({ connections: s.connections, connectedIds: s.connectedIds, expanded: s.expanded, tree: s.tree, toggleExpanded: s.toggleExpanded, setTree: s.setTree, clearTree: s.clearTree, addTab: s.addTab, setInfo: s.setInfo, toast: s.toast, connectionDialog: s.connectionDialog, setConnectionDialog: s.setConnectionDialog, treeRefreshToken: s.treeRefreshToken, setConnectedIds: s.setConnectedIds, setConnections: s.setConnections, openedDbs: s.openedDbs, toggleDbOpen: s.toggleDbOpen, clearOpenedDbs: s.clearOpenedDbs, setActiveTab: s.setActiveTab, setSidebar: s.setSidebar, collapseAllNodes: s.collapseAllNodes, setTreeSel: s.setTreeSel, setObjectSel: s.setObjectSel })))
+export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBackup, onRestoreFile, onBeforeDisconnect }: { onWizard?: (kind: WizardKind, init?: { conn?: string; db?: string; table?: string }) => void; onMonitor?: (conn: string, tab?: 'status' | 'users') => void; onOpenBackup?: (connId: string, db: string, file?: string) => void; onNewBackup?: (connId: string, db: string) => void; onRestoreFile?: (connId: string, db: string, file: string) => void; /** 断开前处理该连接下的标签页（有未保存查询时先问），返回 false 表示用户取消 */ onBeforeDisconnect?: (connId: string) => Promise<boolean> }) {
+  const { connections, connectedIds, expanded, tree, toggleExpanded, setTree, clearTree, addTab, setInfo, toast, connectionDialog, setConnectionDialog, treeRefreshToken, setConnectedIds, setConnections, openedDbs, toggleDbOpen: toggleDbOpenStore, clearOpenedDbs, setSidebar, collapseAllNodes, setTreeSel, setObjectSel } = useStore(useShallow(s => ({ connections: s.connections, connectedIds: s.connectedIds, expanded: s.expanded, tree: s.tree, toggleExpanded: s.toggleExpanded, setTree: s.setTree, clearTree: s.clearTree, addTab: s.addTab, setInfo: s.setInfo, toast: s.toast, connectionDialog: s.connectionDialog, setConnectionDialog: s.setConnectionDialog, treeRefreshToken: s.treeRefreshToken, setConnectedIds: s.setConnectedIds, setConnections: s.setConnections, openedDbs: s.openedDbs, toggleDbOpen: s.toggleDbOpen, clearOpenedDbs: s.clearOpenedDbs, setSidebar: s.setSidebar, collapseAllNodes: s.collapseAllNodes, setTreeSel: s.setTreeSel, setObjectSel: s.setObjectSel })))
   const { t, m, lang, friendly } = useI18n()
   /** 分类显示名：中文「表」，英文「Tables」 */
   const catName = (kind: string) =>
@@ -567,7 +566,7 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   }
 
   /** 点分类在主区域打开「表列表」（列表 + 动作按钮 + 计数），双击才开查询/建表 */
-  const openCategory = (connId: string, db: string, category: string, label: string) => {
+  const openCategory = (connId: string, db: string, category: string, _label: string) => {
     // 全局只有一个列表标签，切换分类/连接只换内容，避免点 表/视图/函数 各开一个标签把标签栏塞满。
     const id = 'obj'
     const title = t(CAT_LIST_TITLE[category] || '表列表')
@@ -600,15 +599,6 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     addTab({ id, kind: 'query', title: `${t('查询')} @ ${connCfg?.name || connId}${!isFile && database ? ' / ' + database : ''}`, connId, database, sql: '' })
   }
 
-  const showStructure = async (connId: string, db: string, table: string) => {
-    const id = `${connId}::${db}::${table}`
-    try {
-      if (!useStore.getState().tableMeta[id]) useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(connId, db, table))
-      setInfo(true, { connId, database: db, table })
-      useStore.getState().setInfoOpen(true)
-      if (window.innerWidth < 1200) toast(t('窗口较窄，对象信息已自动收起，拉宽窗口后显示'), 'info')
-    } catch (e: any) { toast(t('读取表结构失败：{msg}', { msg: m(e?.message) }), 'err') }
-  }
 
   const runDdl = async (p: Promise<{ ok: boolean; message: string }>, okText?: string, important?: boolean) => {
     const r = await p
@@ -1139,7 +1129,6 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
 
     // ——— 对象节点 ———
     const { connId, db, obj } = target
-    const isColl = obj.kind === 'collection'
     const isTable = obj.kind === 'table'
     const isView = obj.kind === 'view'
     const isRoutine = obj.kind === 'function' || obj.kind === 'procedure'
@@ -1280,10 +1269,6 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
     const name = await askInput(t('输入新名称'), obj.name)
     if (!name?.trim() || name.trim() === obj.name) return
     await runDdl(window.api.object.renameObject(connId, db, obj.kind, obj.name, name.trim()), t('已重命名'))
-  }
-  const truncateObject = async (connId: string, db: string, obj: DbObject) => {
-    if (!(await confirmOk({ tone: 'warning', message: (t('确定清空「{name}」的全部数据吗？此操作不可撤销。', { name: obj.name })) }))) return
-    await runDdl(window.api.object.truncateObject(connId, db, obj.kind, obj.name), t('已清空数据'), true)
   }
   const deleteConnection = async (id: string, name: string) => {
     if (!(await confirmOk({ tone: 'warning', message: (t('确定删除连接「{name}」吗？此操作不可撤销。', { name })) }))) return
@@ -1691,7 +1676,6 @@ export function Sidebar({ onWizard, onMonitor, onOpenBackup, onNewBackup, onRest
   // 只订阅派生的 conn::db::table 键串：编辑器改 SQL 时 tabs 数组换新引用，
   // 若整订阅 tabs，对象树会随每次同步整树重渲染（Top12 #4）
   const openKeys = useStore(useShallow(s => s.tabs.map(t => `${t.connId}::${t.database || ''}::${t.table || ''}`)))
-  const openDbs = new Set(openKeys.map(k => k.split('::').slice(0, 2).join('::')))
   const openTables = new Set(openKeys.filter(k => !k.endsWith('::')) )
 
   // 按分组归集连接

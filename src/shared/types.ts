@@ -115,6 +115,8 @@ export interface TableMeta {
   charset?: string
   /** 表默认排序规则（MySQL/MariaDB；转储时用于补出显式 COLLATE） */
   collation?: string
+  /** 元数据部分读取失败说明（M7：与「确实没有索引/外键」区分，不假装为空） */
+  warnings?: string[]
 }
 
 /** 触发器元数据（表属性面板） */
@@ -324,6 +326,8 @@ export interface FilterCondition {
   join?: 'and' | 'or'
   /** 行首勾选框：取消勾选即临时停用该准则（括号行会连带整组） */
   enabled?: boolean
+  /** 渲染层行稳定 id（M5，删/重排中间行时输入状态不串行；主进程校验时剥离） */
+  _uid?: number
 }
 
 /**
@@ -875,6 +879,8 @@ export interface AppSettings {
   /** maxRows 语义修订号：<2 的旧持久化 1000 迁移到 100000，手动改回后不再迁移 */
   maxRowsRev?: number
   pageSize: number
+  /** 查询超时秒数；0/缺省=不限制（兼容长查询），>0 时查询窗口统一超时并取消 */
+  queryTimeoutSec?: number
   autoComplete: boolean
   showRowNumbers: boolean
   /**
@@ -1251,6 +1257,8 @@ mapping: {
   // 设置与信息
   app: {
     settings(): Promise<AppSettings>
+    /** 配置恢复/凭据降级等一次性提示（状态栏展示，不弹窗） */
+    storeNotice(): Promise<string[]>
     saveSettings(s: AppSettings): Promise<void>
     version(): Promise<string>
     /** 请求内置更新清单并比对版本 */

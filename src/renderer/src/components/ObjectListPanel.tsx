@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n, pluralize } from '../i18n'
-import { useStore, tableKey } from '../store/useStore'
+import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import type { DbObject, MaintainOp } from '@shared/types'
 import { confirmOk } from './ConfirmDialog'
@@ -20,7 +20,6 @@ import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/
  * 列：名 / 表大小 / 注释 / 修改日期（大小与修改日期来自 listObjects 的元数据，取不到时显示 —）
  * 动作：打开 / 设计 / 新建 / 删除 / 刷新，双击行 = 打开
  */
-type Cat = 'table' | 'view' | 'collection' | 'function' | 'procedure' | 'trigger' | 'event'
 
 const CAT_META: Record<string, { label: string; icon: string; color: string; noun: string }> = {
   table: { label: '表', icon: 'table', color: 'var(--cyan)', noun: '表' },
@@ -322,7 +321,7 @@ export function ObjectListPanel({ connId, database, category }: {
         <span className="ol-name" title={o.name}><Icon name={meta.icon} size={13} color={meta.color} /> {o.name}</span>
         <span className="ol-size">{isRoutine || isKey ? '—' : fmtSize(o)}</span>
         {/* Redis 键没有注释，类型（string/hash/…）放在注释位，避免丢信息 */}
-        <span className="ol-comment" title={o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}>{o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}</span>
+        <span className="ol-comment" title={o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}>{o.kind === 'key' ? String(o.meta?.type || '') + (o.meta?.truncated ? t('（仅显示前 {n} 个键）', { n: Number(o.meta?.scanLimit) || 500 }) : '') : (o.meta?.comment || '')}</span>
         <span className="ol-mtime">{fmtMtime(o)}</span>
       </div>)}
       {shownCount < list.length && <div className="objlist-row" style={{ color: 'var(--accent-ink)', fontSize: 11, cursor: 'pointer' }}

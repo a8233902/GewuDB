@@ -1,7 +1,168 @@
 ﻿import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcApi } from '../shared/types'
 
-const invoke = (channel: string, ...args: any[]) => ipcRenderer.invoke(channel, ...args)
+// H1 preload 收敛：只允许本文件声明过的 IPC 通道/事件，渲染层被注入也无法借道任意 channel。
+const ALLOWED_CHANNELS = new Set([
+  'app:applyDataRoot',
+  'app:cancelQuit',
+  'app:checkUpdate',
+  'app:chooseDataRoot',
+  'app:dataDir',
+  'app:isAlwaysOnTop',
+  'app:openExternal',
+  'app:openLogDir',
+  'app:openStorageDir',
+  'app:quit',
+  'app:quitNow',
+  'app:relaunch',
+  'app:reload',
+  'app:saveSettings',
+  'app:setAlwaysOnTop',
+  'app:settings',
+  'app:storeNotice',
+  'app:storage',
+  'app:systemInfo',
+  'app:version',
+  'backup:cancel',
+  'backup:create',
+  'backup:delete',
+  'backup:duplicate',
+  'backup:extractAny',
+  'backup:list',
+  'backup:paste',
+  'backup:pause',
+  'backup:physical',
+  'backup:read',
+  'backup:rename',
+  'backup:resume',
+  'backup:reveal',
+  'backup:saveExtracted',
+  'backup:start',
+  'backup:tools',
+  'connections:connect',
+  'connections:connectedIds',
+  'connections:disconnect',
+  'connections:list',
+  'connections:remove',
+  'connections:save',
+  'connections:secrets',
+  'connections:test',
+  'connections:testCancel',
+  'data:distinct',
+  'data:insert',
+  'data:page',
+  'data:remove',
+  'data:update',
+  'file:openPath',
+  'file:readText',
+  'file:savePath',
+  'file:writeData',
+  'file:writeText',
+  'generator:deleteProfile',
+  'generator:preview',
+  'generator:profiles',
+  'generator:recommend',
+  'generator:saveProfile',
+  'job:cancel',
+  'job:list',
+  'job:preflight',
+  'job:progress',
+  'job:start',
+  'job:structureResult',
+  'mapping:inspect',
+  'meta:databases',
+  'meta:locateTable',
+  'meta:objects',
+  'meta:tableIndex',
+  'meta:tableMeta',
+  'meta:tableProperties',
+  'object:addCheck',
+  'object:addForeignKey',
+  'object:alterDatabase',
+  'object:alterTable',
+  'object:charsetOptions',
+  'object:checks',
+  'object:copyTable',
+  'object:createDatabase',
+  'object:createIndex',
+  'object:createObject',
+  'object:createTable',
+  'object:databaseInfo',
+  'object:definition',
+  'object:dependencies',
+  'object:dropCheck',
+  'object:dropDatabase',
+  'object:dropForeignKey',
+  'object:dropIndex',
+  'object:dropObject',
+  'object:maintainTable',
+  'object:partitions',
+  'object:renameObject',
+  'object:setPartition',
+  'object:truncateObject',
+  'prefs:get',
+  'prefs:set',
+  'queries:duplicate',
+  'queries:get',
+  'queries:groups',
+  'queries:list',
+  'queries:moveToGroup',
+  'queries:newGroup',
+  'queries:openFolder',
+  'queries:remove',
+  'queries:removeGroup',
+  'queries:rename',
+  'queries:renameGroup',
+  'queries:reveal',
+  'queries:save',
+  'query:cancel',
+  'query:clearHistory',
+  'query:closeSession',
+  'query:count',
+  'query:explain',
+  'query:history',
+  'query:page',
+  'query:run',
+  'query:warmSession',
+  'restore:cancel',
+  'restore:inspect',
+  'restore:pause',
+  'restore:resume',
+  'restore:start',
+  'server:status',
+  'server:users',
+  'structure:compare',
+  'sync:preview',
+  'transfer:deleteProfile',
+  'transfer:profiles',
+  'transfer:saveProfile',
+  'update:cancelDownload',
+  'update:download',
+  'update:downloadState',
+  'update:install',
+  'win:close',
+  'win:isMaximized',
+  'win:minimize',
+  'win:toggleMaximize',
+])
+const ALLOWED_EVENTS = new Set([
+  'app:about-to-quit',
+  'job:progress',
+  'query:progress',
+  'query:queued',
+  'query:stmt',
+  'tree:invalidated',
+  'update:download-progress',
+])
+const invoke = (channel: string, ...args: unknown[]) => {
+  if (!ALLOWED_CHANNELS.has(channel)) throw new Error(`IPC channel not allowed: ${channel}`)
+  return ipcRenderer.invoke(channel, ...args)
+}
+const on = (channel: string, listener: (...args: never[]) => void) => {
+  if (!ALLOWED_EVENTS.has(channel)) throw new Error(`IPC event not allowed: ${channel}`)
+  ipcRenderer.on(channel, listener as Parameters<typeof ipcRenderer.on>[1])
+  return () => ipcRenderer.removeListener(channel, listener as Parameters<typeof ipcRenderer.removeListener>[1])
+}
 
 const api: IpcApi = {
   connections: {
@@ -61,20 +222,17 @@ const api: IpcApi = {
     history: limit => invoke('query:history', limit),
     clearHistory: () => invoke('query:clearHistory'),
     onProgress(cb) {
-      const listener = (_e: any, p: any) => cb(p)
-      ipcRenderer.on('query:progress', listener)
-      return () => ipcRenderer.removeListener('query:progress', listener)
+      const listener = (_e: unknown, p: unknown) => cb(p as Parameters<typeof cb>[0])
+      return on('query:progress', listener)
     },
     onQueued(cb) {
-      const listener = (_e: any, p: any) => cb(p)
-      ipcRenderer.on('query:queued', listener)
-      return () => ipcRenderer.removeListener('query:queued', listener)
+      const listener = (_e: unknown, p: unknown) => cb(p as Parameters<typeof cb>[0])
+      return on('query:queued', listener)
     },
     /** 逐条语句的执行过程：{ begin, index, total, sql } 或 { index, total, batch } */
     onStmt(cb) {
-      const listener = (_e: any, p: any) => cb(p)
-      ipcRenderer.on('query:stmt', listener)
-      return () => ipcRenderer.removeListener('query:stmt', listener)
+      const listener = (_e: unknown, p: unknown) => cb(p as Parameters<typeof cb>[0])
+      return on('query:stmt', listener)
     }
   },
   queries: {
@@ -172,6 +330,7 @@ const api: IpcApi = {
   },
   app: {
     settings: () => invoke('app:settings'),
+    storeNotice: () => invoke('app:storeNotice'),
     saveSettings: s => invoke('app:saveSettings', s),
     version: () => invoke('app:version'),
     checkUpdate: () => invoke('app:checkUpdate'),
@@ -194,8 +353,7 @@ const api: IpcApi = {
     /** 主进程拦下退出后广播：渲染层在这里问「保存 / 不保存 / 取消」，再回调 quitNow / cancelQuit */
     onAboutToQuit: (cb: () => void) => {
       const listener = () => cb()
-      ipcRenderer.on('app:about-to-quit', listener)
-      return () => ipcRenderer.removeListener('app:about-to-quit', listener)
+      return on('app:about-to-quit', listener)
     },
     reload: () => invoke('app:reload'),
     isAlwaysOnTop: () => invoke('app:isAlwaysOnTop'),
@@ -208,19 +366,16 @@ const api: IpcApi = {
     close: () => invoke('win:close')
   },
   onJobProgress(cb) {
-    const listener = (_e: any, p: any) => cb(p)
-    ipcRenderer.on('job:progress', listener)
-    return () => ipcRenderer.removeListener('job:progress', listener)
+    const listener = (_e: unknown, p: unknown) => cb(p as Parameters<typeof cb>[0])
+    return on('job:progress', listener)
   },
   onUpdateDownloadProgress(cb) {
-    const listener = (_e: any, s: any) => cb(s)
-    ipcRenderer.on('update:download-progress', listener)
-    return () => ipcRenderer.removeListener('update:download-progress', listener)
+    const listener = (_e: unknown, s: unknown) => cb(s as Parameters<typeof cb>[0])
+    return on('update:download-progress', listener)
   },
   onTreeInvalidated(cb) {
     const listener = () => cb()
-    ipcRenderer.on('tree:invalidated', listener)
-    return () => ipcRenderer.removeListener('tree:invalidated', listener)
+    return on('tree:invalidated', listener)
   }
 }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Icon, DbTypeIcon } from './Icon'
 import { useI18n } from '../i18n'
 import { useStore } from '../store/useStore'

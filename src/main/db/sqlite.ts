@@ -2,9 +2,12 @@
 import { log } from '../services/log'
 import { existsSync, readFileSync, writeFileSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
-import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql, sortKeys, type QueryExecOptions } from './base'
+import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, sortKeys, type QueryExecOptions, binaryValue, decodeBinaryValue } from './base'
 import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
+import { assertSingleSqlFragment, affectedResult } from '../../shared/batchM'
+import { safePageWindow } from '../../shared/security'
+import { stableOrderBySql } from '../../shared/batchL'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
   ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, TableProperties
@@ -132,11 +135,11 @@ export class SqliteAdapter extends BaseAdapter {
   }
 
   /** 执行任意 SQL，返回列与行（DDL/DML 返回受影响行数） */
-  private exec(sqlText: string, params: any[] = [], persist = false): { columns: string[]; rows: any[]; affected: number } {
+  private exec(sqlText: string, params: any[] = [], persist = false, rowCap = 0): { columns: string[]; rows: any[]; affected: number } {
     if (!this.db) throw new Error(bi('连接未建立', 'Not connected'))
-    this.lastSql.push(sqlText)
+    this.noteSql(sqlText)
     const norm = (v: any): any => {
-      if (v instanceof Uint8Array) return { __binary: true, size: v.length }
+      if (v instanceof Uint8Array) return binaryValue(v)
       return v
     }
     // 落盘判定不能只靠调用方传的 persist：INSERT...RETURNING 有结果列、
@@ -148,12 +151,14 @@ export class SqliteAdapter extends BaseAdapter {
     if (columns.length) {
       const rows: any[] = []
       try {
-        if (params.length) stmt.bind(params.map(p => (p && typeof p === 'object' && !(p instanceof Date) ? JSON.stringify(p) : p)))
+        if (params.length) stmt.bind(params.map(p => (p && typeof p === 'object' && !(p instanceof Date) && !(p instanceof Uint8Array) ? JSON.stringify(p) : p)))
+        const cap = rowCap > 0 && !shouldPersist ? rowCap : 0
         while (stmt.step()) {
           const raw = stmt.getAsObject()
           const row: Record<string, any> = {}
           for (const k of Object.keys(raw)) row[k] = norm(raw[k])
           rows.push(row)
+          if (cap && rows.length >= cap) break
         }
       } finally { stmt.free() }
       const affected = this.db.getRowsModified()
@@ -169,7 +174,7 @@ export class SqliteAdapter extends BaseAdapter {
 
   private run0(sqlText: string, params: any[] = []): void {
     if (!this.db) throw new Error(bi('连接未建立', 'Not connected'))
-    this.db.run(sqlText, params.map(p => (p && typeof p === 'object' && !(p instanceof Date) ? JSON.stringify(p) : p)) as any)
+    this.db.run(sqlText, params.map(p => (p && typeof p === 'object' && !(p instanceof Date) && !(p instanceof Uint8Array) ? JSON.stringify(p) : p)) as any)
   }
 
   async listDatabases(): Promise<string[]> {
@@ -286,10 +291,16 @@ export class SqliteAdapter extends BaseAdapter {
     const t0 = Date.now()
     // 分页取数：可分页 SELECT 改写成 LIMIT 1001 OFFSET n 只取一批，不可分页回落总上限
     const plan = opts?.paged ? await this.planPageAsync(sqlText, _database, opts.offset || 0, opts.limit) : null
-    const r = this.exec(plan ? plan.sql : sqlText, [], plan ? false : isMutatingSqliteSql(sqlText))
+    const capPlan = !plan && opts?.capRows ? this.planCap(sqlText) : null
+    const effective = plan || capPlan
+    const rowCap = opts?.capRows && this.maxRowsLimit < Number.MAX_SAFE_INTEGER - 1 ? this.maxRowsLimit + 1 : 0
+    const r = this.exec(effective ? effective.sql : sqlText, [], effective ? false : isMutatingSqliteSql(sqlText), rowCap)
     if (r.columns.length) {
-      const res = { ...makeResult(r.rows, t0, { maxRows: plan ? plan.fetch : this.maxRowsLimit, homogeneous: true }), columns: r.columns }
-      return plan ? this.finalizePaged(res, plan, opts?.offset || 0) : res
+      const res = { ...makeResult(r.rows, t0, { maxRows: effective ? effective.fetch : this.maxRowsLimit, homogeneous: true }), columns: r.columns }
+      if (plan) return this.finalizePaged(res, plan, opts?.offset || 0)
+      if (capPlan) return this.finalizeCapped(res, capPlan)
+      if (rowCap && r.rows.length > this.maxRowsLimit) return { ...res, rows: res.rows.slice(0, this.maxRowsLimit), rowCount: this.maxRowsLimit, truncated: true }
+      return res
     }
     return makeResult([], t0, {
       affectedRows: r.affected,
@@ -297,44 +308,45 @@ export class SqliteAdapter extends BaseAdapter {
     })
   }
 
-  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+  async pageFresh(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
     const table = q(opts.table)
     const where: string[] = []
+    const columnTypes = opts.conditions?.length ? await this.columnTypesOf(opts.database, opts.table) : undefined
     const w = buildWhere(
       opts.conditions,
-      { quote: f => q(f), ph: () => '?', like: 'LIKE', text: col => `CAST(${col} AS TEXT)` },
+      { quote: f => q(f), ph: () => '?', like: 'LIKE', text: col => `CAST(${col} AS TEXT)`, columnTypes },
       opts.filters
     )
     if (w.sql) where.push(w.sql)
     const params = w.params
-    if (opts.whereSql && opts.whereSql.trim()) where.push('(' + opts.whereSql.trim() + ')')
+    if (opts.whereSql && opts.whereSql.trim()) where.push('(' + assertSingleSqlFragment(opts.whereSql, '自定义 WHERE') + ')')
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
-    const sortSql = orderBySql(opts, q)
-    const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
+    const { pageSize, offset } = safePageWindow(opts.page, opts.pageSize)
     // 计数 15s 缓存：翻页不再每页 COUNT 全扫（sql.js 同步执行，省的是主进程阻塞）
     const total = await this.cachedCount(opts.database, opts.table, whereSql + JSON.stringify(params),
       async () => Number(this.exec(`SELECT COUNT(*) AS c FROM ${table}${whereSql}`, params).rows[0]?.c || 0))
-    // 深分页延迟关联：主键优先，无主键的 rowid 表用 rowid，视图回落直查
-    let rowsSql = `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`
+    // L11：浅页主键定序（无主键 rowid 表用 rowid，视图无定序键）；深分页延迟关联同键集
+    const meta = await this.tableMeta(opts.database, opts.table).catch(() => null)
+    const pk = meta?.primaryKeys?.length ? meta.primaryKeys : meta?.kind === 'table' ? ['rowid'] : []
+    const sortSql = stableOrderBySql(sortKeys(opts), pk, q)
+    let rowsSql = `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${pageSize} OFFSET ${offset}`
     if (offset >= DEEP_OFFSET) {
-      const meta = await this.tableMeta(opts.database, opts.table).catch(() => null)
-      const pk = meta?.primaryKeys?.length ? meta.primaryKeys : meta?.kind === 'table' ? ['rowid'] : []
       const dj = deferredJoinSql({
         tableRef: table, pkCols: pk, whereSql, sorts: sortKeys(opts),
-        quote: q, offset, limit: opts.pageSize, dialect: 'limit'
+        quote: q, offset, limit: pageSize, dialect: 'limit'
       })
       if (dj) rowsSql = dj
     }
     const r = this.exec(rowsSql, params)
-    const res = { ...makeResult(r.rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) }), columns: r.columns }
+    const res = { ...makeResult(r.rows, t0, { maxRows: Math.max(this.maxRowsLimit, pageSize) }), columns: r.columns }
     return { ...res, total }
   }
 
   private norm(v: any): any {
     if (v === undefined || v === null) return null
     if (typeof v === 'boolean') return v ? 1 : 0
-    if (v && typeof v === 'object' && (v as any).__binary) return null
+    const bin = decodeBinaryValue(v); if (bin) return new Uint8Array(bin)
     if (v && typeof v === 'object') return JSON.stringify(v)
     return v
   }
@@ -373,10 +385,10 @@ export class SqliteAdapter extends BaseAdapter {
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
     const params: any[] = keys.map(k => this.norm(row[k]))
     const sets = keys.map(k => `${q(k)} = ?`).join(', ')
-    const cond = kk.map(k => { params.push(this.norm(key[k])); return `${q(k)} = ?` }).join(' AND ')
+    const cond = kk.map(k => { params.push(this.norm(key[k])); return `${q(k)} IS ?` }).join(' AND ')
     try {
       const r = this.exec(`UPDATE ${q(table)} SET ${sets} WHERE ${cond}`, params, true)
-      return { ok: true, message: bi(`已更新 ${r.affected} 行`, `Updated ${r.affected} row(s)`) }
+      return affectedResult(r.affected, 'update', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
@@ -387,7 +399,7 @@ export class SqliteAdapter extends BaseAdapter {
     const cond = kk.map(k => `${q(k)} = ?`).join(' AND ')
     try {
       const r = this.exec(`DELETE FROM ${q(table)} WHERE ${cond}`, params, true)
-      return { ok: true, message: bi(`已删除 ${r.affected} 行`, `Deleted ${r.affected} row(s)`) }
+      return affectedResult(r.affected, 'remove', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
@@ -538,7 +550,7 @@ export class SqliteAdapter extends BaseAdapter {
     return out
   }
 
-  async explain(sqlText: string): Promise<QueryResult> {
+  async explain(sqlText: string, _database?: string, _timeoutMs = 0): Promise<QueryResult> {
     const t0 = Date.now()
     const r = this.exec(`EXPLAIN QUERY PLAN ${sqlText}`)
     return { ...makeResult(r.rows, t0, { maxRows: 200 }), columns: r.columns }

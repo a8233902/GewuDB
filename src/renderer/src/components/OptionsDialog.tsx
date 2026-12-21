@@ -612,6 +612,14 @@ export function OptionsDialog({ onClose }: { onClose: () => void }) {
                 <option value={1000}>{t('{n} 行/页', { n: '1,000' })}</option><option value={5000}>{t('{n} 行/页', { n: '5,000' })}</option>
               </select><span className="hint">{t('新查询窗口的默认每页行数；已打开窗口可在底部单独调整，不影响此选项')}</span>
             </div>
+            <div className="field"><label>{t('查询超时')}</label>
+              <select className="select" value={settings.queryTimeoutSec || 0} onChange={e => update({ queryTimeoutSec: Number(e.target.value) })}>
+                <option value={0}>{t('不限制')}</option><option value={30}>30 {t('秒')}</option>
+                <option value={60}>60 {t('秒')}</option><option value={120}>120 {t('秒')}</option>
+                <option value={300}>300 {t('秒')}</option><option value={600}>600 {t('秒')}</option>
+                <option value={1800}>1800 {t('秒')}</option>
+              </select>
+            </div>
             <div className="form-section-title">{t('网格显示')}</div>
             <div className="opt-switch-row" style={{ padding: '2px 0 8px' }}>
               <div className="opt-row-text">

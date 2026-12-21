@@ -1,4 +1,5 @@
 import type { QueryResult } from './types'
+import { dedupeColumnNames, unionColumns } from './batchM'
 
 /**
  * 列式结果线上格式（主进程 → 渲染进程 IPC）。
@@ -33,10 +34,13 @@ export function packResult(r: QueryResult): any {
     }
     return r
   }
-  const columns: string[] = anyR.columns
+  const src: any[] = Array.isArray(anyR.rows) ? anyR.rows : []
+  // M11：异构行多出的键补进列集、重名列加后缀，拍平不再静默丢列
+  const extra = unionColumns(src).filter(c => !anyR.columns.includes(c))
+  const rawColumns: string[] = [...anyR.columns, ...extra]
+  const columns: string[] = dedupeColumnNames(rawColumns)
   const { rows, resultSets, ...rest } = anyR
-  const out: ColumnarResult = { ...rest, columnar: true }
-  const src: any[] = Array.isArray(rows) ? rows : []
+  const out: ColumnarResult = { ...rest, columns, columnar: true }
   const n = src.length
   if (n > 0 && columns.length > 0) {
     const cols: any[][] = new Array(columns.length)
@@ -47,7 +51,7 @@ export function packResult(r: QueryResult): any {
         for (let c = 0; c < columns.length; c++) cols[c][i] = null
         continue
       }
-      for (let c = 0; c < columns.length; c++) cols[c][i] = row[columns[c]]
+      for (let c = 0; c < columns.length; c++) cols[c][i] = row[rawColumns[c]]
     }
     out.cols = cols
   }

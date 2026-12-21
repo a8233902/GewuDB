@@ -1,9 +1,6 @@
-import React from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
-import { useStore } from '../store/useStore'
-import { useShallow } from 'zustand/react/shallow'
 import { copyToClipboard } from '../utils/clipboard'
 
 /**
@@ -15,7 +12,6 @@ export function TextViewDialog({ title, text, onClose, openLabel, onOpen }: {
 }) {
   const { t } = useI18n()
   useEscClose(onClose)
-  const { toast } = useStore(useShallow(s => ({ toast: s.toast })))
   return <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
     <div className="modal text-modal" style={{ width: 720, maxWidth: '92vw' }}>
       <div className="modal-head">

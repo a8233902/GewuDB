@@ -1,4 +1,4 @@
-﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { sql, PostgreSQL, MySQL, MSSQL } from '@codemirror/lang-sql'
 import { autocompletion, closeCompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
@@ -558,7 +558,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const viewRef = useRef<EditorView | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   /** 快捷键回调走 ref，避免编辑器扩展 memo 后闭包拿到旧的 run */
-  const runRef = useRef<(mode?: 'auto' | 'all', override?: string) => void>(() => {})
+  const runRef = useRef<(mode?: 'auto' | 'all', override?: string, opts?: { seamless?: boolean }) => void>(() => {})
+  /** 无缝重跑进行中（提交新增后补生成值）：旧结果网格保持挂载，信息表推送不顶掉它 */
+  const seamlessRunRef = useRef(false)
   const lastSqlRef = useRef('')
   /** 结果面板当前是否可见（run 里据此决定要不要把结果区拉高一次） */
   const hasPanelRef = useRef(false)
@@ -1102,7 +1104,6 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 选库名后会拼成 healthy-sheet1
       const seg = /[\w$`"\[\]-]*$/.exec(before)?.[0] || ''
       const typed = unquoteIdent(seg)
-      const from = ctx.pos - seg.length
 
       const qual = qualifierBefore(before, winStart)
       if (qual) return qualified(ctx, qual.parts, qual.typed, qual.from)
@@ -1473,7 +1474,10 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     setEditCtx({ connId, database: db, table: target.table })
   }
 
-  const run = async (mode: 'auto' | 'all' = 'auto', override?: string) => {
+  const run = async (mode: 'auto' | 'all' = 'auto', override?: string, opts?: { seamless?: boolean }) => {
+    // 无缝重跑（提交新增后补生成值）：不先清空结果卸载网格，
+    // 旧数据顶着、新数据就绪整份替换，整个数据框不闪一下
+    const seamless = !!opts?.seamless
     // 执行时收起补全弹窗
     if (viewRef.current) closeCompletion(viewRef.current)
     const picked = mode === 'all'
@@ -1568,13 +1572,18 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     // 用户自己拖过分隔条时（本地有记录）不覆盖
     if (!hasPanelRef.current && !localStorage.getItem('gewudb.queryEditorPct')) setEditorPct(40)
     runIdRef.current = runId
+    seamlessRunRef.current = seamless
     startedAtRef.current = Date.now()
-    setRunning(true); setStopping(false); setError(null); setCancelled(false); setResult(null); setResultSets([]); setBatches([]); setActiveRs(0); setLastMs(null)
+    setRunning(true); setStopping(false); setError(null); setCancelled(false)
+    if (!seamless) { setResult(null); setResultSets([]); setBatches([]); setActiveRs(0); setLastMs(null) }
     setFailedSql('')
     // 清掉上一次的实时清单：这次的「信息」表从空开始，一条条长出来
     setLiveBatches([]); setLiveStmt(null)
-    setEditCtx(null); setEditWhy(''); setPendingSql('')
-    setLiveRows(0); setElapsed(0); setMessage(''); setPage(1); setPendingCount(0); setEditDirty(false); setQueuePos(0)
+    // 无缝重跑保留可编辑上下文与页码：网格不卸载、不变只读、不跳页
+    if (!seamless) { setEditCtx(null); setEditWhy(''); setPendingSql('') }
+    setLiveRows(0); setElapsed(0); setMessage('')
+    if (!seamless) { setPage(1); setPendingCount(0); setEditDirty(false) }
+    setQueuePos(0)
     pageGenRef.current++; resultGenRef.current++; explainShownRef.current = false; navBusyRef.current = 0
     setFetchingMore(false); fetchingRef.current = false; setFetchingPage(null); setFetchError(''); setCountError(''); setPageNotice(''); lastNavRef.current = null
     try {
@@ -1659,12 +1668,14 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       setMessage(msg)
       setFailedSql(text)
       // 整条查询直接失败（建连失败、第一条就报错…）：清掉上一次的结果，
-      // 否则下面还挂着上一轮的数据，看着像是这次跑出来的
-      setResult(null); setResultSets([]); setBatches([]); setActiveRs(-1)
+      // 否则下面还挂着上一轮的数据，看着像是这次跑出来的。
+      // 无缝重跑失败则保留旧结果（提交已成功，只是补生成值的重跑没成），
+      // 错误条明示，网格不卸载闪一下
+      if (!seamless) { setResult(null); setResultSets([]); setBatches([]); setActiveRs(-1) }
       useStore.getState().setStatusInfo({ tabId, sql: text.replace(/\s+/g, ' ').slice(0, 120), message: msg.split('\n')[0].slice(0, 160), durationMs: undefined, rowCount: undefined })
     } finally {
       // 已被切换连接 / 新执行取代时不要动状态，否则会把新一次的「执行中」关掉
-      if (runIdRef.current === runId) { setRunning(false); setStopping(false); stoppingRef.current = false; setQueuePos(0); setLastMs(Date.now() - startedAtRef.current) }
+      if (runIdRef.current === runId) { setRunning(false); setStopping(false); stoppingRef.current = false; seamlessRunRef.current = false; setQueuePos(0); setLastMs(Date.now() - startedAtRef.current) }
     }
   }
   runRef.current = run
@@ -1724,6 +1735,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (p.connId !== connId) return
     // 只认本标签本次执行；切换标签 / 重跑后旧推送直接丢掉
     if (!runIdRef.current || (p.runId && p.runId !== runIdRef.current)) return
+    // 无缝重跑不切「信息」表：旧结果网格保持挂载，新数据就绪整份替换
+    if (seamlessRunRef.current) return
     if (p.begin) { setLiveStmt({ index: p.index, total: p.total, sql: p.sql || '' }); return }
     if (!p.batch) return
     setLiveStmt(null)
@@ -1741,6 +1754,13 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     const last = lastSqlRef.current.trim()
     if (!last) { void run(); return }
     void runRef.current('all', last)
+  }
+
+  /** 提交新增后的无缝刷新：保留旧结果网格重跑，新数据就绪整份替换，不闪 */
+  const refreshResultSeamless = () => {
+    const last = lastSqlRef.current.trim()
+    if (!last) return
+    void runRef.current('all', last, { seamless: true })
   }
 
   /**
@@ -2522,27 +2542,38 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             tableName={editCtx?.table || parseSingleTable(lastSqlRef.current)?.table || 'result'} durationMs={result.durationMs}
             onExport={fmt => void handleExport(fmt)}
             columnTypeMap={result.columnTypes}
-            stageEdits={!!editCtx} onRefresh={refreshResult} rowOffset={pageStart} hideStatus onPendingCount={setPendingCount} singleHeader
+            stageEdits={!!editCtx} onRefresh={refreshResult} onSeamlessRefresh={refreshResultSeamless} rowOffset={pageStart} hideStatus onPendingCount={setPendingCount} singleHeader
+            onRowsCommitted={(rows, totalDelta) => {
+              // 提交原地落位：换行集基线并修正计数，不重跑整段 SQL，网格不卸载不闪
+              const patch = (r: QueryResult): QueryResult => ({
+                ...r, rows,
+                rowCount: Math.max(0, r.rowCount + totalDelta),
+                loadedRows: r.loadedRows != null ? Math.max(0, r.loadedRows + totalDelta) : r.loadedRows,
+                totalRowsExact: r.totalRowsExact != null ? Math.max(0, r.totalRowsExact + totalDelta) : r.totalRowsExact
+              })
+              setResult(prev => (prev ? patch(prev) : prev))
+              setResultSets(list => list.map((s, i) => (i === activeRs ? { ...s, result: patch(s.result) } : s)))
+            }}
             onPendingSql={setPendingSql} onEditingDirty={setEditDirty}
             cornerSlot={<div className="grid-editbar">
               {/* 结果网格底栏的 ＋ − ✓ ✕（通栏一条、24px 按钮）：＋ 追加空行、− 标记删除，均暂存到点 ✓ 时写库 */}
               <button disabled={!editCtx} title={editCtx ? t('添加记录 ＋') : t('只读结果集不能添加记录')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'addRow' } }))}>
-                <Icon name="plus" size={15} strokeWidth={3.2} />
+                <Icon name="plus" size={17} strokeWidth={3.2} />
               </button>
               <button disabled={!editCtx} title={editCtx ? t('删除选中记录 −') : t('只读结果集不能删除记录')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'deleteRow' } }))}>
-                <Icon name="minus" size={15} strokeWidth={3.2} />
+                <Icon name="minus" size={17} strokeWidth={3.2} />
               </button>
               <button className={`ok${pendingCount || editDirty ? ' armed' : ''}`} disabled={!pendingCount && !editDirty}
                 onMouseDown={e => e.preventDefault()}
                 title={pendingCount || editDirty ? t('应用 {n} 处修改 ✓', { n: pendingCount + (editDirty ? 1 : 0) }) : t('没有待应用的修改')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'applyPending' } }))}>
-                <Icon name="check" size={15} strokeWidth={3.2} />
+                <Icon name="check" size={17} strokeWidth={3.2} />
               </button>
               <button disabled={!pendingCount && !editDirty} onMouseDown={e => e.preventDefault()} title={t('取消 ✕')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'cancelPending' } }))}>
-                <Icon name="close" size={14} strokeWidth={3} />
+                <Icon name="close" size={16} strokeWidth={3} />
               </button>
               {/* 导出放在网格自己的底栏（＋ − ✓ ✕ 同排，右端）：多结果集时跟着当前网格走，不会认错。
                   先选格式（记住上次选择）再进保存框，不再直达保存框默认 xlsx */}

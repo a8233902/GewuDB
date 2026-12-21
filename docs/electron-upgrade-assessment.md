@@ -73,3 +73,20 @@ Electron API 使用面（全仓 7 处 `from 'electron'`）：`app`、`BrowserWin
 - 不要为了升级顺带换打包工具/改更新链路，一次只动一层。
 - 不要跳过真机回归只看 CI 绿：CI 只能证明能编译打包，证明不了
   托盘/通知/安装升级在 Windows 上行为正常。
+
+## 2026-12-21 复核（第四部分 L4，只评估不升级）
+
+- 现状未变：仍 Electron 30.5.1 / electron-vite 2.3.0 / vite 5.4.x /
+  electron-builder 24.13.3，本批次按爸爸要求**未实际升级**，版本号未动。
+- 本批次已把升级前的门禁补齐，可直接作为升级分支的回归基线：
+  `npm run typecheck`（已开 noUnusedLocals/noUnusedParameters 并清零）、
+  `npm run lint`（零依赖，error 门禁 + 存量警告分级）、`npm test`、
+  `npm run build`，CI（windows-latest）四步全跑。
+- `package.json` 已补 `engines.node >= 20`（开发机 Node 与 Electron 30
+  内置 Node 20 的差异面收窄；CI 固定 Node 22）。
+- 升级时仍按上文节奏：单开分支、工具链先行、Electron 分跳、爸爸 PC
+  真机回归（启动/各库连接/查询/导入导出/托盘/更新检查/NSIS 覆盖升级），
+  不与功能改动混提。驱动大版本（mongodb 5→7、redis 4→6、mssql 11→12、
+  react 18→19）与 Electron 解耦，逐个评估、逐个回归，不打包一起升。
+- 待爸爸决定：升级目标版本与时间窗口（建议取「最新稳定版往前一个大版本」，
+  避开刚发布大版本的初期问题）；决定后单开分支执行，本评估不预设结论。

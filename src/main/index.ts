@@ -1,24 +1,24 @@
 ﻿import os from 'node:os'
-import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol, session } from 'electron'
 import { log, logFile } from './services/log'
 import { join, extname, resolve as resolvePath, relative, isAbsolute, sep } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync, readFileSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createAdapter, type BaseAdapter } from './db'
-import { store, dataDir } from './services/store'
-import { storagePaths, ensureStorage, checkDir, copyDataTo, setDataRoot, dirSize, logsDir, sqlDir, tempDir, backupRoot } from './services/paths'
+import { store, dataDir, takeStoreNotices } from './services/store'
+import { storagePaths, ensureStorage, checkDir, copyDataTo, setDataRoot, dirSize, logsDir, sqlDir } from './services/paths'
 import { JobEngine, previewSync } from './services/jobs'
 import { openTunnel, tunnelTarget, rewriteMongoUri, type Tunnel } from './services/tunnel'
 import { openHttpTunnel, type HttpTunnel } from './services/httpTunnel'
 import { writeRowsToFileAsync, type ExportFormat } from './services/exporters'
-import { smartSplit, splitStatements, quoteIdent } from './db/base'
+import { splitStatements, quoteIdent } from './db/base'
 import { compareStructures } from './services/structure'
 import { applySequenceStarts, createContext, generateRows, loadForeignRefs, recommendAll } from './services/generators'
 import { inspectBackup } from './services/restore'
 import { readBackupBody } from './services/nb3'
-import { listBackups, backupPath, readBackup, deleteBackup, revealBackupDir, nextBackupName, renameBackup, duplicateBackup, copyBackupTo } from './services/backup'
+import { listBackups, backupPath, readBackup, deleteBackup, revealBackupDir, nextBackupName, dedupeBackupName, renameBackup, duplicateBackup, copyBackupTo } from './services/backup'
 import { detectTools, physicalBackup } from './services/physical'
 import { readTableFile } from './services/tabular'
 import type {
@@ -31,6 +31,7 @@ import { classifyConnectionError, connectionTestSummary, TEST_CONNECTION_TIMEOUT
 import { packResult } from '../shared/resultWire'
 import { clampMaxRowsSetting, MAX_ROWS_REV, countNeedsSession, type PagingDialect } from '../shared/queryPaging'
 import { normalizeResultPageSize, RESULT_PAGE_SIZES } from '../shared/resultPaging'
+import { validateDataPageOptions, normalizeQueryTimeoutSec, queryTimeoutMs } from '../shared/security'
 import { checkUpdate } from './services/updater'
 import { startUpdateDownload, cancelUpdateDownload, downloadState, isDownloadedFile } from './services/downloader'
 import { installUpdate } from './services/installer'
@@ -189,6 +190,12 @@ const grantedPaths = new Set<string>()
 function grantPath(p: string): string {
   // 文件还不存在时 realpath 必然失败，属正常回落，不写日志（否则每次新建备份都刷一条）
   try { grantedPaths.add(resolvePath(realpathSync(p))) } catch { grantedPaths.add(resolvePath(p)) }
+  // M6：授权路径上限 500，淘汰最旧（重新选取文件即可再授权）
+  while (grantedPaths.size > 500) {
+    const first = grantedPaths.values().next()
+    if (first.done) break
+    grantedPaths.delete(first.value)
+  }
   return p
 }
 function insideDir(target: string, dir: string): boolean {
@@ -209,8 +216,19 @@ function safePath(filePath: string): string {
 function ownSender(e: Electron.IpcMainInvokeEvent): boolean {
   try {
     const url = e.senderFrame?.url || ''
-    return url.startsWith(`${RENDERER_ORIGIN}/`) || url === RENDERER_ORIGIN || url.startsWith('http://127.0.0.1:') || url.startsWith('http://localhost:') || url === 'about:blank'
+    if (url.startsWith(`${RENDERER_ORIGIN}/`) || url === RENDERER_ORIGIN) return true
+    // 开发模式只放行 Vite 的确切 origin；生产包不再接受 localhost/about:blank
+    const dev = process.env.ELECTRON_RENDERER_URL
+    if (dev) {
+      const origin = new URL(dev).origin
+      return url === origin || url.startsWith(`${origin}/`)
+    }
+    return false
   } catch (e) { log.warn('index', e); return false }
+}
+/** H10：查询窗口统一超时（0=不限制，兼容长查询）；内部作业/元数据不走这里。 */
+function currentQueryTimeoutMs(): number {
+  return queryTimeoutMs(store.settings().queryTimeoutSec)
 }
 function requireOwn(e: Electron.IpcMainInvokeEvent): void {
   if (!ownSender(e)) throw new Error('拒绝来源不明的调用')
@@ -321,6 +339,54 @@ function closeTunnel(connId: string): void {
   if (t) { t.close(); tunnels.delete(connId) }
 }
 
+/**
+ * M2：ping 存活缓存 15s。旧版每次 IPC 先 ping、会话双 ping，
+ * 高延迟链路每次点击多 1-2 个 RTT；15s 内刚确认存活的适配器直接复用，
+ * 真断连时下一次真实查询会报错并在下个 ensure 时重建。
+ */
+const pingOkAt = new WeakMap<BaseAdapter, number>()
+async function pingFresh(a: BaseAdapter): Promise<boolean> {
+  const at = pingOkAt.get(a) || 0
+  if (Date.now() - at < 15000) return true
+  const ok = await a.ping().catch(() => false)
+  if (ok) pingOkAt.set(a, Date.now())
+  return ok
+}
+function markPingOk(a: BaseAdapter): void { pingOkAt.set(a, Date.now()) }
+
+/** M13：会话上限与空闲回收（每标签一物理连接，不能无界打满服务端） */
+const MAX_SESSIONS = 64
+const SESSION_IDLE_MS = 10 * 60 * 1000
+const sessionLastUsed = new Map<string, number>()
+const countLastUsed = new Map<string, number>()
+function touchSession(key: string): void { sessionLastUsed.set(key, Date.now()) }
+function evictIdleSessions(exceptKey?: string): void {
+  const now = Date.now()
+  for (const [key, a] of [...sessionAdapters]) {
+    if (key === exceptKey) continue
+    const st = sessionState.get(key)
+    if (st?.inTx || st?.sessionBound) continue
+    if (a.busyCount > 0) continue
+    const idle = now - (sessionLastUsed.get(key) || 0)
+    if (idle > SESSION_IDLE_MS || sessionAdapters.size > MAX_SESSIONS) {
+      sessionAdapters.delete(key)
+      sessionLastUsed.delete(key)
+      sessionState.delete(key)
+      void a.drainAndClose(3000).catch((e: any) => log.warn('index', e))
+      if (sessionAdapters.size <= MAX_SESSIONS && idle <= SESSION_IDLE_MS) break
+    }
+  }
+  for (const [connId, a] of [...countAdapters]) {
+    if (a.busyCount === 0 && now - (countLastUsed.get(connId) || 0) > SESSION_IDLE_MS) {
+      countAdapters.delete(connId)
+      countLastUsed.delete(connId)
+      void a.drainAndClose(3000).catch((e: any) => log.warn('index', e))
+    }
+  }
+}
+const sessionSweeper = setInterval(() => evictIdleSessions(), 60000)
+sessionSweeper.unref?.()
+
 /** 正在建立连接的 in-flight Promise，避免并发 IPC 各自建连、互相关闭隧道 */
 const connecting = new Map<string, Promise<BaseAdapter>>()
 async function ensureConnected(connId: string): Promise<BaseAdapter> {
@@ -328,8 +394,14 @@ async function ensureConnected(connId: string): Promise<BaseAdapter> {
   if (inflight) return inflight
   const task = (async () => {
     const existing = adapters.get(connId)
-    if (existing && await existing.ping().catch(() => false)) return existing
-    if (existing) { await existing.close().catch(() => {}); adapters.delete(connId); closeTunnel(connId) }
+    if (existing && !existing.isDraining && await pingFresh(existing)) return existing
+    if (existing) {
+      // M14：旧适配器 draining 后台关闭，在途工作不被半路掐断；隧道有会话在用时不关
+      adapters.delete(connId)
+      void existing.drainAndClose().catch((e: any) => log.warn('index', e))
+      const prefix = `${connId}::`
+      if (![...sessionAdapters.keys()].some(k => k.startsWith(prefix)) && !countAdapters.has(connId)) closeTunnel(connId)
+    }
     const cfg = store.listConnections().find(c => c.id === connId)
     if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
     if (cfg.credentialLost) throw new Error(bi('该连接已保存的密码无法解密（本机凭据密钥已更换或丢失），请打开「编辑连接」重新输入密码并保存后再连接', 'The saved password for this connection can no longer be decrypted (the local credential key changed). Open "Edit Connection", re-enter the password and save.'))
@@ -341,6 +413,7 @@ async function ensureConnected(connId: string): Promise<BaseAdapter> {
       throw e
     }
     adapters.set(connId, a)
+    markPingOk(a)
     return a
   })()
   connecting.set(connId, task)
@@ -355,17 +428,21 @@ async function ensureConnected(connId: string): Promise<BaseAdapter> {
 async function ensureSession(connId: string, tabId: string): Promise<BaseAdapter> {
   await ensureConnected(connId)
   const key = `${connId}::${tabId}`
-  const live = sessionAdapters.get(key)
-  if (live && await live.ping().catch(() => false)) return live
-  if (live) { await live.close().catch(() => {}); sessionAdapters.delete(key) }
+  // M14：inflight 优先双重检查，并发首查不重复建会话泄漏连接
   const inflight = sessionConnecting.get(key)
   if (inflight) return inflight
+  const live = sessionAdapters.get(key)
+  if (live && !live.isDraining && await pingFresh(live)) { touchSession(key); return live }
+  if (live) { sessionAdapters.delete(key); void live.drainAndClose().catch((e: any) => log.warn('index', e)) }
+  evictIdleSessions(key)
   const cfg = store.listConnections().find(c => c.id === connId)
   if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
   const task = (async () => {
     const a = await buildAdapter(cfg, connId)
     await a.connect()
     sessionAdapters.set(key, a)
+    markPingOk(a)
+    touchSession(key)
     return a
   })()
   sessionConnecting.set(key, task)
@@ -375,17 +452,19 @@ async function ensureSession(connId: string, tabId: string): Promise<BaseAdapter
 /** 取该连接的独立 COUNT 适配器（与查询会话并行计数，隧道按 connId 复用） */
 async function ensureCountAdapter(connId: string): Promise<BaseAdapter> {
   await ensureConnected(connId)
-  const live = countAdapters.get(connId)
-  if (live && await live.ping().catch(() => false)) return live
-  if (live) { await live.close().catch(() => {}); countAdapters.delete(connId) }
   const inflight = countConnecting.get(connId)
   if (inflight) return inflight
+  const live = countAdapters.get(connId)
+  if (live && !live.isDraining && await pingFresh(live)) { countLastUsed.set(connId, Date.now()); return live }
+  if (live) { countAdapters.delete(connId); void live.drainAndClose().catch((e: any) => log.warn('index', e)) }
   const cfg = store.listConnections().find(c => c.id === connId)
   if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
   const task = (async () => {
     const a = await buildAdapter(cfg, connId)
     await a.connect()
     countAdapters.set(connId, a)
+    markPingOk(a)
+    countLastUsed.set(connId, Date.now())
     return a
   })()
   countConnecting.set(connId, task)
@@ -400,21 +479,25 @@ function closeSession(connId: string, tabId: string): void {
   const a = sessionAdapters.get(key)
   if (!a) return
   sessionAdapters.delete(key)
-  void a.close().catch((e: any) => log.warn('index', e))
+  sessionLastUsed.delete(key)
+  void a.drainAndClose().catch((e: any) => log.warn('index', e))
 }
 
 /** 连接断开/删除时释放该连接下所有标签会话 */
-function closeSessionsOfConn(connId: string): void {
+function closeSessionsOfConn(connId: string): Promise<void> {
+  const drains: Array<Promise<void>> = []
   const ca = countAdapters.get(connId)
-  if (ca) { countAdapters.delete(connId); void ca.close().catch((e: any) => log.warn('index', e)) }
+  if (ca) { countAdapters.delete(connId); countLastUsed.delete(connId); drains.push(ca.drainAndClose().catch((e: any) => log.warn('index', e))) }
   const prefix = `${connId}::`
   for (const key of [...sessionState.keys()]) if (key.startsWith(prefix)) sessionState.delete(key)
   for (const key of [...countInflight.keys()]) if (key.startsWith(prefix)) countInflight.delete(key)
   for (const [key, a] of sessionAdapters) {
     if (!key.startsWith(prefix)) continue
     sessionAdapters.delete(key)
-    void a.close().catch((e: any) => log.warn('index', e))
+    sessionLastUsed.delete(key)
+    drains.push(a.drainAndClose().catch((e: any) => log.warn('index', e)))
   }
+  return Promise.all(drains).then(() => undefined)
 }
 
 /** 设置变更时把新的 maxRows 下发给所有已建立的适配器 */
@@ -431,15 +514,18 @@ function registerIpc(): void {
   handle('connections:save', (e, cfg: ConnectionConfig) => { requireOwn(e); return store.saveConnection(cfg) })
   handle('connections:remove', (_e, id: string) => {
     const a = adapters.get(id)
-    if (a) { void a.close(); adapters.delete(id) }
-    closeSessionsOfConn(id)
-    closeTunnel(id)
+    if (a) { adapters.delete(id); void a.drainAndClose().catch((e: any) => log.warn('index', e)) }
+    void closeSessionsOfConn(id).then(() => closeTunnel(id))
     // 查询目录按「连接名」建，必须先按还存在的连接算出目录名再删连接，否则算出来的是连接 id
     store.removeQueriesOfConn(id)
     store.removeConnection(id)
   })
   handle('connections:test', async (e, cfg: ConnectionConfig, testId?: string) => {
     requireOwn(e)
+    // M13：测试连接并发上限，连点不堆积半开连接/隧道
+    if (pendingTests.size >= 4) {
+      return { ok: false, errorKind: 'busy', message: bi('已有多个测试连接进行中，请稍后再试', 'Too many connection tests in progress; try again shortly') }
+    }
     let a: BaseAdapter | null = null
     const testKey = '__test__' + randomUUID()
     const id = testId || testKey
@@ -515,9 +601,13 @@ function registerIpc(): void {
     catch (err: any) { return { ok: false, message: err?.message || String(err) } }
   })
   handle('connections:disconnect', async (_e, id: string) => {
+    // M14：先摘除映射拒绝新工作，在途完成后再关适配器与隧道
     const a = adapters.get(id)
-    if (a) { await a.close().catch(() => {}); adapters.delete(id) }
-    closeSessionsOfConn(id)
+    if (a) adapters.delete(id)
+    await Promise.all([
+      a ? a.drainAndClose().catch((e: any) => log.warn('index', e)) : Promise.resolve(),
+      closeSessionsOfConn(id)
+    ])
     closeTunnel(id)
   })
   handle('connections:connectedIds', () => [...adapters.keys()])
@@ -562,9 +652,11 @@ function registerIpc(): void {
       if (conn?.type !== 'mysql' && conn?.type !== 'mariadb')
         return { ok: false, message: bi('当前数据库类型不支持指定字符集', 'Charset is not supported for this database type') }
       const ad = await ensureConnected(id)
-      const cs = await ad.query('SHOW CHARACTER SET')
-      const co = await ad.query('SHOW COLLATION')
-      const dv = await ad.query("SHOW VARIABLES WHERE Variable_name IN ('character_set_server','collation_server')")
+      const [cs, co, dv] = await Promise.all([
+        ad.query('SHOW CHARACTER SET'),
+        ad.query('SHOW COLLATION'),
+        ad.query("SHOW VARIABLES WHERE Variable_name IN ('character_set_server','collation_server')")
+      ])
       const vars: Record<string, string> = {}
       for (const r of dv.rows) vars[String((r as any).Variable_name)] = String((r as any).Value || '')
       const charsets = cs.rows.map((r: any) => String(r.Charset)).filter(Boolean)
@@ -749,16 +841,36 @@ function registerIpc(): void {
     const firstPageLimit = pageSize == null
       ? normalizeResultPageSize(store.settings().pageSize)
       : normalizeResultPageSize(Math.floor(Number(pageSize)))
-    const runOne = async (adapter: any, text: string, db?: string, paged = false): Promise<QueryResult> =>
-      typeof adapter.queryStream === 'function'
-        ? adapter.queryStream(text, db, onProgress, paged ? { paged: true, offset: 0, limit: firstPageLimit } : undefined)
-        : adapter.query(text, db, paged ? { paged: true, offset: 0, limit: firstPageLimit } : undefined)
+    const timeoutMs = currentQueryTimeoutMs()
+    const runOne = async (adapter: any, text: string, db?: string, paged = false): Promise<QueryResult> => {
+      const opts = paged
+        ? { paged: true, offset: 0, limit: firstPageLimit, timeoutMs, capRows: true }
+        : { timeoutMs, capRows: true }
+      if (typeof adapter.queryStream === 'function') {
+        // MySQL 流式路径不经 BaseAdapter.query 的超时竞速，这里补一层并取消会话查询
+        const run = adapter.queryStream(text, db, onProgress, opts)
+        if (!timeoutMs) return run
+        let timer: NodeJS.Timeout | undefined
+        try {
+          return await Promise.race([
+            run,
+            new Promise<never>((_res, rej) => {
+              timer = setTimeout(() => {
+                try { adapter.cancel?.() } catch { /* ignore */ }
+                rej(new Error(bi(`查询超时（${Math.round(timeoutMs / 1000)} 秒），已取消`, `Query timed out after ${Math.round(timeoutMs / 1000)}s and was cancelled`)))
+              }, timeoutMs)
+            })
+          ])
+        } finally { if (timer) clearTimeout(timer) }
+      }
+      return adapter.query(text, db, opts)
+    }
     try {
       // 每个查询标签用独立物理会话：BEGIN/ROLLBACK/USE/#temp/@变量 互不干扰（W10-4）
       const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
       // 多语句：按引号感知切分后顺序执行（粘贴脚本、备份还原脚本常用）
       if (cfg?.type === 'mongodb') {
-        const result = await a.query(sql, database)
+        const result = await a.query(sql, database, { timeoutMs, capRows: true })
         writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
         return result
       }
@@ -1002,7 +1114,7 @@ function registerIpc(): void {
     }
     const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
     try {
-      return await a.queryPage(statements[0], database || undefined, off, lim)
+      return await a.queryPage(statements[0], database || undefined, off, lim, currentQueryTimeoutMs())
     } catch (err: any) {
       throw userError(err?.message || String(err))
     }
@@ -1030,12 +1142,12 @@ function registerIpc(): void {
       || countNeedsSession(statements[0], dialect, !!database)
     if (needsSession) {
       const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
-      return await a.countQueryRowsDetailed(statements[0], database || undefined)
+      return await a.countQueryRowsDetailed(statements[0], database || undefined, currentQueryTimeoutMs())
     }
     const a = await ensureCountAdapter(id)
     countInflight.set(key, a)
     try {
-      return await a.countQueryRowsDetailed(statements[0], database || undefined)
+      return await a.countQueryRowsDetailed(statements[0], database || undefined, currentQueryTimeoutMs())
     } finally {
       if (countInflight.get(key) === a) countInflight.delete(key)
     }
@@ -1078,7 +1190,12 @@ function registerIpc(): void {
   handle('queries:openFolder', (e, id: string, db: string) => { requireOwn(e); return store.openQueryFolder(id, db) })
 
   // ---------- 数据编辑 ----------
-  handle('data:page', async (_e, id: string, opts: DataQueryOptions) => packResult(await (await ensureConnected(id)).page(opts)))
+  handle('data:page', async (e, id: string, opts: DataQueryOptions) => {
+    requireOwn(e)
+    let clean: DataQueryOptions
+    try { clean = validateDataPageOptions(opts) } catch (err: any) { throw userError(err?.message || String(err)) }
+    return packResult(await (await ensureConnected(id)).page(clean))
+  })
   handle('data:insert', async (_e, id: string, db: string, table: string, row: any) => (await ensureConnected(id)).insert(db, table, row))
   handle('data:update', async (_e, id: string, db: string, table: string, key: any, row: any) => (await ensureConnected(id)).update(db, table, key, row))
   handle('data:remove', async (_e, id: string, db: string, table: string, key: any) => (await ensureConnected(id)).remove(db, table, key))
@@ -1181,7 +1298,7 @@ function registerIpc(): void {
     if (!conn) return { ok: false, message: bi('连接不存在', 'Connection not found') }
     const ext = conn.type === 'mongodb' ? 'archive' : conn.type === 'mssql' ? 'bak' : conn.type === 'postgres' ? 'dump' : 'sql'
     // 只允许备份目录（应用数据目录内）或用户显式选择过的路径
-    const file = opts.filePath?.trim() ? safePath(opts.filePath) : backupPath(opts.connId, opts.db, nextBackupName(ext))
+    const file = opts.filePath?.trim() ? safePath(opts.filePath) : backupPath(opts.connId, opts.db, dedupeBackupName(opts.connId, opts.db, nextBackupName(ext)))
     return physicalBackup(conn, opts.db, file, opts.serverPath)
   })
 
@@ -1198,6 +1315,7 @@ function registerIpc(): void {
     const stamp = nextBackupName('nb3')
     let name = opts.fileName?.trim() || (opts.table ? `${opts.table}_${stamp.split('.')[0]}.nb3` : stamp)
     if (!/\.[a-z0-9]+$/i.test(name)) name = `${name}.nb3`
+    name = dedupeBackupName(opts.connId, opts.db, name) // L8：重名避让，不静默覆盖已有备份
     const filePath = backupPath(opts.connId, opts.db, name)
     const result = await jobs.runAndWait(backupJobConfig(opts, filePath), getAdapter)
     return { ...result, name, filePath }
@@ -1217,6 +1335,7 @@ function registerIpc(): void {
     const stamp = nextBackupName('nb3')
     let name = opts.fileName?.trim() || (opts.table ? `${opts.table}_${stamp.split('.')[0]}.nb3` : stamp)
     if (!/\.[a-z0-9]+$/i.test(name)) name = `${name}.nb3`
+    name = dedupeBackupName(opts.connId, opts.db, name) // L8：重名避让，不静默覆盖已有备份
     const filePath = backupPath(opts.connId, opts.db, name)
     const jobId = jobs.start(backupJobConfig(opts, filePath), getAdapter)
     return { jobId, name, filePath }
@@ -1346,17 +1465,12 @@ function registerIpc(): void {
       return { ok: true, message: bi(`表${label}完成`, `Table ${op} completed`), sql: r.sql, lines: r.lines }
     } catch (err: any) { return { ok: false, message: err?.message || String(err), lines: [] } }
   })
-  handle('server:users', async (_e, id: string) => {
-    try { return await (await ensureConnected(id)).users() }
-    catch (e) { log.warn('index', e); return [] }
-  })
-  handle('server:status', async (_e, id: string) => {
-    try { return await (await ensureConnected(id)).serverStatus() }
-    catch (e) { log.warn('index', e); return [] }
-  })
+  // M7：失败抛错由界面明示，不再回 [] 假装「没有用户/无状态」
+  handle('server:users', async (_e, id: string) => (await ensureConnected(id)).users())
+  handle('server:status', async (_e, id: string) => (await ensureConnected(id)).serverStatus())
   handle('query:explain', async (_e, id: string, sqlText: string, database?: string, tabId?: string) => {
     const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
-    return packResult(await a.explain(sqlText, database))
+    return packResult(await a.explain(sqlText, database, currentQueryTimeoutMs()))
   })
 
   // ---------- 数据生成配置 / 同步预览 ----------
@@ -1422,6 +1536,7 @@ function registerIpc(): void {
 
   // ---------- 应用 ----------
   handle('app:settings', () => store.settings())
+  handle('app:storeNotice', () => takeStoreNotices())
   handle('app:saveSettings', (e, s: AppSettings) => {
     requireOwn(e)
     // 白名单校验并 clamp 数值，避免篡改设置导致 OOM / 配置污染
@@ -1434,6 +1549,7 @@ function registerIpc(): void {
       clean.maxRowsRev = MAX_ROWS_REV
     }
     if (clean.pageSize != null) clean.pageSize = Math.min(10000, Math.max(1, Math.floor(Number(clean.pageSize) || 100)))
+    if (clean.queryTimeoutSec != null) clean.queryTimeoutSec = normalizeQueryTimeoutSec(clean.queryTimeoutSec)
     store.saveSettings(clean)
     applySettingsToAdapters(store.settings())
   })
@@ -1627,7 +1743,23 @@ function registerRendererProtocol(rootDir: string): void {
       const buf = await readFile(full)
       return new Response(buf, {
         status: 200,
-        headers: { 'Content-Type': MIME[extname(full).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache' }
+        headers: {
+          'Content-Type': MIME[extname(full).toLowerCase()] || 'application/octet-stream',
+          'Cache-Control': 'no-cache',
+          // H1 CSP：脚本只许自身；内联样式为 React 现有用法；图片/iframe 保留单元格预览的 http(s) 能力
+          'Content-Security-Policy': [
+            "default-src 'self' gewudb:",
+            "script-src 'self' gewudb:",
+            "style-src 'self' gewudb: 'unsafe-inline'",
+            "img-src 'self' gewudb: data: blob: http: https:",
+            "font-src 'self' gewudb: data:",
+            "connect-src 'self' gewudb:",
+            "frame-src http: https:",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'"
+          ].join('; ')
+        }
       })
     } catch (e) {
       log.warn('index', e)
@@ -1650,13 +1782,41 @@ function createWindow(): void {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true,
+      webviewTag: false
     },
     // 直接显示：隐藏窗口等 ready-to-show 时，Windows 下常被当成后台窗口降频，
     // 实测首屏文字要 6s 才出来（用户看到的就是「点了图标半天没反应」）。
     // 底色用深灰，先出窗口再出内容也不会闪白。
     show: true,
     backgroundColor: '#131416'
+  })
+  // H1 导航拦截：主窗口只能停留在渲染层 origin；外链走系统浏览器（http/https 白名单）
+  const devOrigin = process.env.ELECTRON_RENDERER_URL ? new URL(process.env.ELECTRON_RENDERER_URL).origin : ''
+  const allowedNav = (url: string): boolean =>
+    url.startsWith(`${RENDERER_ORIGIN}/`) || url === RENDERER_ORIGIN || (!!devOrigin && (url === devOrigin || url.startsWith(`${devOrigin}/`)))
+  const openExternalSafe = (url: string): void => {
+    try {
+      const u = new URL(url)
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password) void shell.openExternal(u.href)
+    } catch { /* 非法链接直接丢弃 */ }
+  }
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!allowedNav(url)) { e.preventDefault(); openExternalSafe(url) }
+  })
+  win.webContents.on('will-redirect', (e, url) => {
+    if (!allowedNav(url)) e.preventDefault()
+  })
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    openExternalSafe(url)
+    return { action: 'deny' }
+  })
+  win.webContents.on('will-attach-webview', e => { e.preventDefault() })
+  // 权限默认拒绝；只给自身页面剪贴板读写（复制/粘贴是现有功能）
+  session.defaultSession.setPermissionRequestHandler((wc, permission, cb) => {
+    const url = wc.getURL()
+    const own = allowedNav(url)
+    cb(own && (permission === 'clipboard-read' || permission === 'clipboard-sanitized-write'))
   })
   // 兜底：万一首帧仍有延迟，确保窗口拿到焦点后立刻重绘
   win.once('ready-to-show', () => { if (!win.isVisible()) win.show() })

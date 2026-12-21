@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'

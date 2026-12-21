@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { BUSY_OVERLAY_DELAY_MS, formatBusyElapsedSeconds, shouldShowBusyOverlay } from '@shared/busyOverlay'

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { JobProgress } from '@shared/types'
 import { Icon } from './Icon'
 import { AsyncButton } from './AsyncButton'

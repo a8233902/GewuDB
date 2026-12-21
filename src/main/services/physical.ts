@@ -1,6 +1,9 @@
 import { log } from './log'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { tempDir } from './paths'
+import { redactSecrets } from '../../shared/security'
 import { join, dirname } from 'node:path'
 import type { ConnectionConfig } from '../../shared/types'
 import { bi } from '../../shared/i18n'
@@ -67,9 +70,9 @@ function runToFile(cmd: string, args: string[], outFile: string, env: Record<str
       clearTimeout(timer)
       if (code === 0) {
         const size = existsSync(outFile) ? statSync(outFile).size : 0
-        resolve({ ok: true, message: bi(`物理备份完成（${(size / 1024 / 1024).toFixed(2)} MB）`, `Physical backup done (${(size / 1024 / 1024).toFixed(2)} MB)`), filePath: outFile, command: `${cmd} ${args.join(' ')}` })
+        resolve({ ok: true, message: bi(`物理备份完成（${(size / 1024 / 1024).toFixed(2)} MB）`, `Physical backup done (${(size / 1024 / 1024).toFixed(2)} MB)`), filePath: outFile, command: redactSecrets(`${cmd} ${args.join(' ')}`) })
       } else {
-        resolve({ ok: false, message: (err || `exit code ${code}`).slice(0, 600), command: `${cmd} ${args.join(' ')}` })
+        resolve({ ok: false, message: redactSecrets(err || `exit code ${code}`).slice(0, 600), command: redactSecrets(`${cmd} ${args.join(' ')}`) })
       }
     })
   })
@@ -106,8 +109,16 @@ export async function physicalBackup(cfg: ConnectionConfig, db: string, outFile:
     const uri = cfg.host.includes('://')
       ? cfg.host
       : `mongodb://${encodeURIComponent(cfg.user || '')}:${encodeURIComponent(cfg.password || '')}@${cfg.host}:${cfg.port || 27017}`
-    const args = ['--uri', uri, '--db', db, '--archive=' + outFile, '--gzip']
-    return runToFile(tools.paths.mongodump, args, outFile, {})
+    // H8：URI（含口令）只进 0600 临时配置文件，不进进程参数；用完即删
+    mkdirSync(tempDir(), { recursive: true })
+    const cfgFile = join(tempDir(), `mongodump-${randomUUID()}.yaml`)
+    writeFileSync(cfgFile, `uri: '${uri.replace(/'/g, "''")}'\n`, { encoding: 'utf8', mode: 0o600 })
+    try {
+      const args = ['--config', cfgFile, '--db', db, '--archive=' + outFile, '--gzip']
+      return await runToFile(tools.paths.mongodump, args, outFile, {})
+    } finally {
+      try { unlinkSync(cfgFile) } catch { /* ignore */ }
+    }
   }
 
   if (cfg.type === 'mssql') {
@@ -116,14 +127,14 @@ export async function physicalBackup(cfg: ConnectionConfig, db: string, outFile:
     if (!target) return { ok: false, message: bi('SQL Server 物理备份的文件写在服务器上，请填写服务端可写路径（如 D:\\backup\\demo.bak）', 'SQL Server BACKUP writes on the server; provide a server-side writable path') }
     const q = `BACKUP DATABASE [${db.replace(/]/g, ']]')}] TO DISK = N'${target.replace(/'/g, "''")}' WITH INIT, COMPRESSION, CHECKSUM`
     return new Promise(resolve => {
-      const p = spawn(tools.paths.sqlcmd, ['-S', cfg.host, '-U', cfg.user, '-P', cfg.password || '', '-d', 'master', '-b', '-Q', q], { windowsHide: true })
+      const p = spawn(tools.paths.sqlcmd, ['-S', cfg.host, '-U', cfg.user, '-d', 'master', '-b', '-Q', q], { windowsHide: true, env: { ...process.env, SQLCMDPASSWORD: cfg.password || '' } })
       let out = ''
       p.stdout?.on('data', d => { out += String(d) })
       p.stderr?.on('data', d => { out += String(d) })
       p.on('error', e => resolve({ ok: false, message: String(e?.message || e) }))
       p.on('close', code => resolve(code === 0
         ? { ok: true, message: bi(`已在服务器生成备份：${target}`, `Backup created on server: ${target}`), filePath: target, serverPath: true, command: `sqlcmd -Q "${q}"` }
-        : { ok: false, message: out.slice(0, 600), command: `sqlcmd -Q "${q}"` }))
+        : { ok: false, message: redactSecrets(out).slice(0, 600), command: `sqlcmd -Q "${q}"` }))
     })
   }
 

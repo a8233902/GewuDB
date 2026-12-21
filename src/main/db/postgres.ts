@@ -1,9 +1,12 @@
-﻿import { Pool, type PoolClient } from 'pg'
+﻿import { Pool } from 'pg'
 import { log } from '../services/log'
 import { readFileSync } from 'node:fs'
-import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, orderBySql, isPlainBrowse, pgTriggerTimingEvent, sortKeys, type QueryExecOptions } from './base'
+import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, isPlainBrowse, pgTriggerTimingEvent, sortKeys, type QueryExecOptions, decodeBinaryValue } from './base'
 import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
+import { normalizeFkAction, assertSingleSqlFragment, affectedResult, propNum as num } from '../../shared/batchM'
+import { safePageWindow } from '../../shared/security'
+import { stableOrderBySql } from '../../shared/batchL'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
   ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, TableProperties
@@ -39,9 +42,8 @@ export class PostgresAdapter extends BaseAdapter {
   /** 服务端分页续取：LIMIT/OFFSET 改写 */
   protected pagingDialect = 'postgres' as const
   private pool: Pool | null = null
-  private active: PoolClient | null = null
   /** 本次查询的 backend pid，停止时只取消它，避免误杀同库其它会话 */
-  private activePid: number | undefined
+  private activePids = new Set<number>()
 
   /** 建议值走连接池（不占查询窗口的专用 client、不污染 cancel 的 pid）；基类超时竞速兜底 */
   override async distinctValuesFresh(database: string, table: string, column: string, limit = 300): Promise<string[]> {
@@ -87,7 +89,7 @@ export class PostgresAdapter extends BaseAdapter {
   private async q<T = any>(text: string, params: any[] = [], database?: string): Promise<{ rows: T[] }> {
     // pg 的 QueryResult 泛型与自定义类型不完全兼容，这里统一按 T[] 处理
     if (!this.pool) throw new Error(bi('连接未建立', 'Not connected'))
-    this.lastSql.push(text)
+    this.noteSql(text)
     if (database && database !== this.currentDb()) {
       const c = await this.pool.connect()
       try {
@@ -149,6 +151,7 @@ export class PostgresAdapter extends BaseAdapter {
   async tableMetaFresh(database: string, table: string): Promise<TableMeta> {
     // 列/主键/索引/外键/类型 5 条互不依赖，池上并行（原串行 5 轮，视图再加 DDL 1 轮）
     const empty = { rows: [] as any[] }
+    const warnings: string[] = []
     const [cols, pk, ix, fk, k] = await Promise.all([
       this.q<any>(
         `SELECT c.column_name, c.data_type, c.character_maximum_length, c.numeric_precision, c.numeric_scale,
@@ -174,7 +177,7 @@ export class PostgresAdapter extends BaseAdapter {
          JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
          JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
          WHERE n.nspname = $1 AND t.relname = $2 ORDER BY i.relname, k.ord`, [database, table]
-      ).catch(e => { log.warn('postgres', e); return empty }),
+      ).catch(e => { log.warn('postgres', e); warnings.push(bi('索引读取失败（可能无权限）', 'Failed to read indexes (permission?)')); return empty }),
       this.q<any>(
         `SELECT tc.constraint_name AS name, kcu.column_name AS col, ccu.table_name AS ref_table, ccu.column_name AS ref_col,
                 rc.delete_rule AS on_delete, rc.update_rule AS on_update, kcu.ordinal_position AS ord
@@ -184,7 +187,7 @@ export class PostgresAdapter extends BaseAdapter {
          JOIN information_schema.referential_constraints rc ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
          WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 AND tc.table_name = $2
          ORDER BY tc.constraint_name, kcu.ordinal_position`, [database, table]
-      ).catch(e => { log.warn('postgres', e); return empty }),
+      ).catch(e => { log.warn('postgres', e); warnings.push(bi('外键读取失败（可能无权限）', 'Failed to read foreign keys (permission?)')); return empty }),
       this.q<any>(`SELECT relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2`, [database, table]
       ).catch(e => { log.warn('postgres', e); return empty })
     ])
@@ -219,7 +222,7 @@ export class PostgresAdapter extends BaseAdapter {
     // tableMeta，二者互相 await 会无限递归，把连接池占满 —— 与 SQL Server 同一个坑）
     if (kind === 'view') { try { ddl = await this.objectDefinition(database, 'view', table) } catch (e) { log.warn('postgres', e); /* ignore */ } }
     if (!ddl) ddl = this.buildCreateTable(database, table, columns, primaryKeys)
-    return { name: table, kind, columns, primaryKeys, indexes: [...ixMap.values()], foreignKeys: [...fkMap.values()], ddl }
+    return { name: table, kind, columns, primaryKeys, indexes: [...ixMap.values()], foreignKeys: [...fkMap.values()], ddl, warnings: warnings.length ? warnings : undefined }
   }
 
   /** 由列/主键信息拼 CREATE TABLE（objectDefinition 的表分支共用） */
@@ -240,7 +243,6 @@ export class PostgresAdapter extends BaseAdapter {
 
   /** 表属性：pg_class 统计 + 触发器；database 参数在本适配器里是 schema 名 */
   override async tablePropertiesFresh(database: string, table: string): Promise<TableProperties> {
-    const num = (v: any) => (v === null || v === undefined || v === '' ? undefined : Number(v))
     const empty = { rows: [] as any[] }
     // 基础信息（共享 tableMeta 缓存）/ 统计 / 触发器三路并行
     const [base, stats, trgs] = await Promise.all([
@@ -287,61 +289,71 @@ export class PostgresAdapter extends BaseAdapter {
     // 用专用 client 执行查询并记录其 backend pid，使「停止」只取消本次查询
     if (!this.pool) throw new Error(bi('连接未建立', 'Not connected'))
     const client = await this.pool.connect()
-    this.active = client
     try {
       if (database && database !== this.currentDb()) await client.query(`SET search_path TO ${quoteIdent(database)}`)
       const pidRows = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
-      this.activePid = pidRows.rows[0]?.pid
-      // 分页取数：可分页 SELECT 改写成 LIMIT 1001 OFFSET n 只取一批，不可分页回落总上限
+      const pid = pidRows.rows[0]?.pid
+      if (pid) this.activePids.add(pid)
+      try {
       const plan = opts?.paged ? await this.planPageAsync(sqlText, database, opts.offset || 0, opts.limit) : null
-      const r: any = await client.query(plan ? plan.sql : sqlText)
+      const capPlan = !plan && opts?.capRows ? this.planCap(sqlText) : null
+      const effective = plan || capPlan
+      const timeoutMs = this.timeoutOf(opts)
+      const r: any = timeoutMs
+        ? await client.query({ text: effective ? effective.sql : sqlText, query_timeout: timeoutMs } as any)
+        : await client.query(effective ? effective.sql : sqlText)
       if (Array.isArray(r.rows) && r.rows.length) {
         const res = makeResult(r.rows, t0, {
-          maxRows: plan ? plan.fetch : this.maxRowsLimit,
+          maxRows: effective ? effective.fetch : this.maxRowsLimit,
           homogeneous: true,
           columnTypes: typesOfPgFields(r.fields)
         })
-        return plan ? this.finalizePaged(res, plan, opts?.offset || 0) : res
+        if (plan) return this.finalizePaged(res, plan, opts?.offset || 0)
+        return capPlan ? this.finalizeCapped(res, capPlan) : res
       }
       const affected = r.rowCount ?? 0
       // SELECT 命中 0 行：r.rows 为空但仍有 fields，表头照样能显示列名和类型
       const empty = makeResult([], t0, { affectedRows: affected, info: bi(`${affected} 行受影响`, `${affected} row(s) affected`), columnTypes: typesOfPgFields(r.fields) })
       if (!affected && Array.isArray(r.fields) && r.fields.length) empty.columns = r.fields.map((f: any) => f.name)
-      return plan ? this.finalizePaged(empty, plan, opts?.offset || 0) : empty
+      if (plan) return this.finalizePaged(empty, plan, opts?.offset || 0)
+      return capPlan ? this.finalizeCapped(empty, capPlan) : empty
+      } finally {
+        if (pid) this.activePids.delete(pid)
+      }
     } finally {
-      this.activePid = undefined
-      this.active = null
       try { await client.query('RESET search_path') } catch (e) { log.warn('postgres', e); /* ignore */ }
       client.release()
     }
   }
 
-  async page(opts: DataQueryOptions): Promise<DataPageResult> {
+  async pageFresh(opts: DataQueryOptions): Promise<DataPageResult> {
     const t0 = Date.now()
     const table = `${quoteIdent(opts.database)}.${quoteIdent(opts.table)}`
+    const columnTypes = opts.conditions?.length ? await this.columnTypesOf(opts.database, opts.table) : undefined
     const w = buildWhere(
       opts.conditions,
-      { quote: f => quoteIdent(f), ph: i => `$${i + 1}`, like: 'ILIKE', text: col => `CAST(${col} AS TEXT)` },
+      { quote: f => quoteIdent(f), ph: i => `$${i + 1}`, like: 'ILIKE', text: col => `CAST(${col} AS TEXT)`, columnTypes },
       opts.filters
     )
     const params = w.params
     const where: string[] = []
     if (w.sql) where.push(w.sql)
-    if (opts.whereSql && opts.whereSql.trim()) where.push('(' + opts.whereSql.trim() + ')')
+    if (opts.whereSql && opts.whereSql.trim()) where.push('(' + assertSingleSqlFragment(opts.whereSql, '自定义 WHERE') + ')')
     const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
-    const sortSql = orderBySql(opts, s => quoteIdent(s))
-    const offset = Math.max(0, (opts.page - 1) * opts.pageSize)
+    const { pageSize, offset } = safePageWindow(opts.page, opts.pageSize)
     const plain = isPlainBrowse(opts)
+    // L11：浅页主键定序 / 显式排序补主键 tiebreaker（同 mysql）
     const rowsSql = async (): Promise<string> => {
+      const pk = await this.pkForPage(opts.database, opts.table)
       if (offset >= DEEP_OFFSET) {
-        const pk = await this.pkForPage(opts.database, opts.table)
         const dj = deferredJoinSql({
           tableRef: table, pkCols: pk, whereSql, sorts: sortKeys(opts),
-          quote: c => quoteIdent(c), offset, limit: opts.pageSize, dialect: 'limit'
+          quote: c => quoteIdent(c), offset, limit: pageSize, dialect: 'limit'
         })
         if (dj) return dj
       }
-      return `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${opts.pageSize} OFFSET ${offset}`
+      const sortSql = stableOrderBySql(sortKeys(opts), pk, s => quoteIdent(s))
+      return `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${pageSize} OFFSET ${offset}`
     }
     // 计数与取页并行；筛选计数 15s 缓存（翻页不再每页全表 COUNT）；
     // 裸表读 reltuples 估算，无效才回退精确计数
@@ -371,13 +383,13 @@ export class PostgresAdapter extends BaseAdapter {
       })
       totalEstimated = false
     }
-    const res = makeResult(r.rows, t0, { maxRows: Math.max(this.maxRowsLimit, opts.pageSize) })
+    const res = makeResult(r.rows, t0, { maxRows: Math.max(this.maxRowsLimit, pageSize) })
     return { ...res, total, totalEstimated }
   }
 
   private norm(v: any): any {
     if (v === undefined) return null
-    if (v && typeof v === 'object' && v.__binary) return null
+    const bin = decodeBinaryValue(v); if (bin) return bin
     if (v && typeof v === 'object' && !(v instanceof Date)) return JSON.stringify(v)
     return v
   }
@@ -411,7 +423,7 @@ export class PostgresAdapter extends BaseAdapter {
         const valuesSql = chunk.map(r => `(${keys.map(k => { params.push(this.norm(r[k])); return `$${n++}` }).join(',')})`).join(',')
         await c.query(prefix + valuesSql, params)
         inserted += chunk.length
-        this.lastSql.push(prefix + valuesSql)
+        this.noteSql(prefix + valuesSql)
       }
       await c.query('COMMIT')
       return { ok: true, message: bi(`已插入 ${inserted} 行`, `Inserted ${inserted} row(s)`) }
@@ -428,10 +440,10 @@ export class PostgresAdapter extends BaseAdapter {
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
     const params: any[] = []
     const sets = keys.map(k => { params.push(this.norm(row[k])); return `${quoteIdent(k)} = $${params.length}` }).join(', ')
-    const cond = kk.map(k => { params.push(this.norm(key[k])); return `${quoteIdent(k)} = $${params.length}` }).join(' AND ')
+    const cond = kk.map(k => { params.push(this.norm(key[k])); return `${quoteIdent(k)} IS NOT DISTINCT FROM $${params.length}` }).join(' AND ')
     try {
       const r = await this.q(`UPDATE ${quoteIdent(database)}.${quoteIdent(table)} SET ${sets} WHERE ${cond}`, params, database)
-      return { ok: true, message: bi(`已更新 ${(r as any).rowCount || 0} 行`, `Updated ${(r as any).rowCount || 0} row(s)`) }
+      return affectedResult((r as any).rowCount || 0, 'update', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
@@ -439,19 +451,17 @@ export class PostgresAdapter extends BaseAdapter {
     const kk = Object.keys(key)
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
     const params: any[] = []
-    const cond = kk.map(k => { params.push(this.norm(key[k])); return `${quoteIdent(k)} = $${params.length}` }).join(' AND ')
+    const cond = kk.map(k => { params.push(this.norm(key[k])); return `${quoteIdent(k)} IS NOT DISTINCT FROM $${params.length}` }).join(' AND ')
     try {
       const r = await this.q(`DELETE FROM ${quoteIdent(database)}.${quoteIdent(table)} WHERE ${cond}`, params, database)
-      return { ok: true, message: bi(`已删除 ${(r as any).rowCount || 0} 行`, `Deleted ${(r as any).rowCount || 0} row(s)`) }
+      return affectedResult((r as any).rowCount || 0, 'remove', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
   }
 
   async cancel(): Promise<void> {
     try {
-      const pid = this.activePid
-      if (!pid || !this.pool) return
-      // 只取消本次查询的 backend，绝不再扫 pg_stat_activity 杀掉整个库的其它会话
-      await this.pool.query('SELECT pg_cancel_backend($1)', [pid])
+      if (!this.activePids.size || !this.pool) return
+      await Promise.all([...this.activePids].map(pid => this.pool!.query('SELECT pg_cancel_backend($1)', [pid])))
     } catch (e) { log.warn('postgres', e); /* ignore */ }
   }
 
@@ -538,7 +548,7 @@ export class PostgresAdapter extends BaseAdapter {
     await this.q(sql, [], database)
     return sql
   }
-  async dropIndexFresh(database: string, table: string, name: string): Promise<string> {
+  async dropIndexFresh(database: string, _table: string, name: string): Promise<string> {
     const sql = `DROP INDEX ${quoteIdent(database)}.${quoteIdent(name)}`
     await this.q(sql, [], database)
     return sql
@@ -547,8 +557,8 @@ export class PostgresAdapter extends BaseAdapter {
     const q = (s: string) => quoteIdent(s, '"')
     const sql = `ALTER TABLE ${q(database)}.${q(table)} ADD CONSTRAINT ${q(fk.name)} FOREIGN KEY (${fk.columns.map(q).join(', ')}) `
       + `REFERENCES ${q(database)}.${q(fk.refTable)} (${fk.refColumns.map(q).join(', ')})`
-      + (fk.onDelete ? ` ON DELETE ${fk.onDelete}` : '')
-      + (fk.onUpdate ? ` ON UPDATE ${fk.onUpdate}` : '')
+      + (normalizeFkAction(fk.onDelete) ? ` ON DELETE ${normalizeFkAction(fk.onDelete)}` : '')
+      + (normalizeFkAction(fk.onUpdate) ? ` ON UPDATE ${normalizeFkAction(fk.onUpdate)}` : '')
     await this.q(sql, [], database)
     return sql
   }

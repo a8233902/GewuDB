@@ -65,7 +65,7 @@ test('deferredJoinSql: 浅页/无主键不启用，深页生成子查询只取�
   assert.equal(deferredJoinSql({ ...base, offset: DEEP_OFFSET - 1 }), null)
   assert.equal(deferredJoinSql({ ...base, offset: DEEP_OFFSET, pkCols: [] }), null)
   const sql = deferredJoinSql({ ...base, offset: 100000 })!
-  assert.match(sql, /SELECT t\.\* FROM `db`\.`t` t JOIN \(SELECT `id` FROM `db`\.`t` WHERE `a` = \? ORDER BY `created` DESC LIMIT 100 OFFSET 100000\) k ON t\.`id` = k\.`id`/)
+  assert.match(sql, /SELECT t\.\* FROM `db`\.`t` t JOIN \(SELECT `id` FROM `db`\.`t` WHERE `a` = \? ORDER BY `created` DESC, `id` ASC LIMIT 100 OFFSET 100000\) k ON t\.`id` = k\.`id`/)
   // 平局裁决补主键
   assert.match(sql, /ORDER BY t\.`created` DESC, t\.`id` ASC$/)
 })
@@ -100,7 +100,7 @@ class FakeAdapter extends BaseAdapter {
   async queryFresh(): Promise<QueryResult> {
     return { columns: [], rows: [], rowCount: 0, durationMs: 0, truncated: false }
   }
-  async page(): Promise<DataPageResult> {
+  async pageFresh(): Promise<DataPageResult> {
     return { columns: [], rows: [], rowCount: 0, durationMs: 0, truncated: false, total: 0 }
   }
   async insertFresh() { return { ok: true, message: '' } }
@@ -194,6 +194,6 @@ test('arrayRowsToObjects: 数组行单遍转换语义不变（NULL/日期/bigint
     [[1, null, '2026-12-19 12:00:00', 9007199254740993n, 2],
      [3, undefined, null, 4.5, 3]]
   )
-  assert.deepEqual(rows[0], { id: 2, name: null, created: '2026-12-19 12:00:00', big: '9007199254740993' })
-  assert.deepEqual(rows[1], { id: 3, name: null, created: null, big: 4.5 })
+  assert.deepEqual(rows[0], { id: 1, id_2: 2, name: null, created: '2026-12-19 12:00:00', big: '9007199254740993' }) // M11 重名列保留两列
+  assert.deepEqual(rows[1], { id: 3, id_2: 3, name: null, created: null, big: 4.5 })
 })

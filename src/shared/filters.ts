@@ -16,6 +16,7 @@
  */
 
 import type { FilterCondition } from './types'
+import { likePatternFor, coerceTypedFilterValue } from './batchM'
 
 /** 一行的种类：普通准则 / 左括号 / 右括号 */
 export type FilterRowKind = 'cond' | 'open' | 'close'
@@ -129,6 +130,8 @@ export interface WhereSqlOptions {
   like?: 'LIKE' | 'ILIKE'
   /** 把绑定值转成占位符文本（同时收集参数）；状态栏回显时直接返回字面量 */
   value: (v: any) => string
+  /** 列类型查询（M9 按类型强转筛选值）；不给则原样字符串 */
+  columnType?: (field: string) => string | undefined
 }
 
 /** 允许的筛选运算符白名单（op 来自 IPC，必须校验，防止 SQL 注入） */
@@ -206,14 +209,15 @@ export function condToSql(c: FilterCondition, o: WhereSqlOptions): string {
   if (op === 'in' || op === 'notIn') {
     const items = splitFilterList(String(v))
     if (!items.length) return ''
-    return `${col} ${op === 'notIn' ? 'NOT IN' : 'IN'} (${items.map(o.value).join(', ')})`
+    return `${col} ${op === 'notIn' ? 'NOT IN' : 'IN'} (${items.map(v => o.value(coerceTypedFilterValue(v, o.columnType?.(c.field)))).join(', ')})`
   }
   if (op === 'contains' || op === 'notContains' || op === 'startsWith' || op === 'endsWith') {
     const like = o.like || 'LIKE'
-    const pat = op === 'startsWith' ? `${v}%` : op === 'endsWith' ? `%${v}` : `%${v}%`
-    return `${text} ${op === 'notContains' ? `NOT ${like}` : like} ${o.value(pat)}`
+    // M9：% _ \ 按字面转义 + ESCAPE，搜 "50%_x" 不再多匹配
+    const pat = likePatternFor(op, String(v))
+    return `${text} ${op === 'notContains' ? `NOT ${like}` : like} ${o.value(pat)} ESCAPE '\\'`
   }
-  return `${col} ${op} ${o.value(v)}`
+  return `${col} ${op} ${o.value(coerceTypedFilterValue(v, o.columnType?.(c.field)))}`
 }
 
 /** 括号树 → WHERE 片段（不含 WHERE 关键字）：先按 OR 拆分，再在每段内用 AND 连接 */

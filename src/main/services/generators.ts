@@ -252,7 +252,7 @@ export function evalExpression(expr: string, row: Record<string, any>): any {
   for (const n of names) {
     const val = row[n]
     const num = typeof val === 'number' ? val : (val === null || val === undefined || val === '' ? 0 : Number(val))
-    out = out.replace(new RegExp('(^|[^\\w.])' + n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w])', 'g'), (m, pre) => pre + (Number.isFinite(num) ? String(num) : '0'))
+    out = out.replace(new RegExp('(^|[^\\w.])' + n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w])', 'g'), (_m, pre) => pre + (Number.isFinite(num) ? String(num) : '0'))
   }
   // 白名单：只允许数字、运算符、括号、逗号、点、空白，以及我们自己注入的 __r
   const probe = out.replace(/__r/g, '')

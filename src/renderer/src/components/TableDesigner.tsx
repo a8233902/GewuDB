@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
 import { ContextMenu } from './ContextMenu'
 import { useStore } from '../store/useStore'
@@ -10,7 +10,8 @@ import { confirmOk } from './ConfirmDialog'
 import { EmptyState } from './EmptyState'
 import { AsyncButton } from './AsyncButton'
 
-type Row = ColumnDef & { _new?: boolean; _orig?: ColumnDef }
+type Row = ColumnDef & { _new?: boolean; _orig?: ColumnDef; _uid?: number }
+let rowUidSeq = 1
 
 const TYPES: Record<string, string[]> = {
   mysql: ['BIGINT', 'INT', 'SMALLINT', 'TINYINT', 'DECIMAL(18,4)', 'FLOAT', 'DOUBLE', 'VARCHAR(255)', 'TEXT', 'LONGTEXT', 'DATETIME', 'TIMESTAMP', 'DATE', 'TIME', 'JSON', 'BLOB'],
@@ -49,7 +50,7 @@ const defaultTone = (v: string | null | undefined): string => {
   return ''
 }
 
-const partitionTable = (connId: string, db: string, table: string): string => '`' + db + '`.`' + table + '`'
+const partitionTable = (_connId: string, db: string, table: string): string => '`' + db + '`.`' + table + '`'
 
 export function TableDesigner({ connId, database, table, onClose, onSaved }: {
   connId: string
@@ -88,7 +89,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
     if (!table) {
       // 新建表：首行标记 _new（没有 _orig），plan 计算时按「新增列」处理
       const defType = isMongo ? 'objectId' : conn?.type === 'sqlite' ? 'INTEGER' : conn?.type === 'postgres' ? 'BIGSERIAL' : 'BIGINT'
-      const initial: Row = { name: 'id', type: defType, nullable: false, primaryKey: true, autoIncrement: !isMongo, comment: '', _new: true }
+      const initial: Row = { name: 'id', type: defType, nullable: false, primaryKey: true, autoIncrement: !isMongo, comment: '', _new: true, _uid: rowUidSeq++ }
       setRows([initial]); setOriginals([]); setPk(['id'])
       return Promise.resolve()
     }
@@ -96,6 +97,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
     return window.api.meta.tableMeta(connId, database, table).then((meta: TableMeta) => {
       setMeta(meta)
       const list: Row[] = meta.columns.map(c => ({
+        _uid: rowUidSeq++,
         name: c.name,
         type: c.type,
         nullable: c.nullable,
@@ -168,7 +170,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
     label: t(p.label),
     onClick: () => { patch(i, { defaultValue: p.value }); setDefMenu(null) }
   }))
-  const addRow = () => setRows(list => [...list, { name: `column_${list.length + 1}`, type: types.includes('VARCHAR(255)') ? 'VARCHAR(255)' : types[0], nullable: true, primaryKey: false, autoIncrement: false, comment: '', _new: true }])
+  const addRow = () => setRows(list => [...list, { name: `column_${list.length + 1}`, type: types.includes('VARCHAR(255)') ? 'VARCHAR(255)' : types[0], nullable: true, primaryKey: false, autoIncrement: false, comment: '', _new: true, _uid: rowUidSeq++ }])
   const removeRow = (i: number) => setRows(list => list.filter((_, idx) => idx !== i))
   const move = (i: number, dir: -1 | 1) => setRows(list => {    const j = i + dir
     if (j < 0 || j >= list.length) return list
@@ -444,7 +446,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                 <span className="c-cmt">{t('注释')}</span>
                 <span className="c-act" />
               </div>
-              {rows.map((r, i) => <div className="dg-row" key={i}>
+              {rows.map((r, i) => <div className="dg-row" key={r._uid ?? i}>
                 <span className="c-idx">{i + 1}</span>
                 <span className="c-name"><input className="input" value={r.name} onChange={e => patch(i, { name: e.target.value })} /></span>
                 <span className="c-type">

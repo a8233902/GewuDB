@@ -1,5 +1,8 @@
 import { writeFileSync, createWriteStream } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
+import { neutralizeSpreadsheetFormula, binaryText } from '../../shared/security'
+import { sqlLiteral, cellTextForWidth as cellText } from './valueLiteral'
+import { uniqueSheetName, unionColumns, wallClockString } from '../../shared/batchM'
 
 export type ExportFormat = 'csv' | 'json' | 'xlsx' | 'sql' | 'markdown'
 
@@ -87,7 +90,7 @@ export function applyExcelTemporalCells(XLSX: any, ws: any, rows: Array<Record<s
 export function writeRowsToFile(filePath: string, rows: Array<Record<string, any>>, format: ExportFormat, tableName = 'result', dialect?: string, columnTypes?: Record<string, string>): void {
   const XLSX = require('xlsx')
   const ext = (filePath.toLowerCase().split('.').pop() || format) as string
-  const data = rows.map(cleanRow)
+  const data = rows.map(r => cleanRow(r, format === 'json' || ext === 'json'))
 
   if (format === 'json' || ext === 'json') {
     writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8')
@@ -98,7 +101,7 @@ export function writeRowsToFile(filePath: string, rows: Array<Record<string, any
     return
   }
   if (format === 'sql' || ext === 'sql') {
-    writeFileSync(filePath, toInsertSql(data, tableName, dialect), 'utf8')
+    writeFileSync(filePath, toInsertSql(rows, tableName, dialect), 'utf8')
     return
   }
   // CSV 自己写：xlsx 的 csv 导出不带 BOM，Excel 双击打开中文会变乱码
@@ -108,7 +111,7 @@ export function writeRowsToFile(filePath: string, rows: Array<Record<string, any
   }
 
   const wb = XLSX.utils.book_new()
-  const ws = XLSX.utils.json_to_sheet(data, { cellDates: true })
+  const ws = XLSX.utils.json_to_sheet(data.map(neutralizeRow), { cellDates: true })
   applyExcelTemporalCells(XLSX, ws, data, columnTypes)
   applyLayout(XLSX, ws, data)
   XLSX.utils.book_append_sheet(wb, ws, sheetName(tableName))
@@ -135,23 +138,21 @@ function displayWidth(s: string): number {
   return w
 }
 
-function cellText(v: any): string {
-  if (v === null || v === undefined) return ''
-  if (v instanceof Date) return v.toISOString().slice(0, 19).replace('T', ' ')
-  const s = String(v)
-  return s.length > 200 ? s.slice(0, 200) : s
-}
-
 /** 工作表名要去掉 Excel 不接受的字符，且不超过 31 字 */
 function sheetName(name: string): string {
-  const clean = String(name || 'result').replace(/[[\]:*?/\\]/g, '_').trim()
-  return (clean || 'Sheet1').slice(0, 31)
+  return uniqueSheetName(name)
 }
 
-function cleanRow(row: Record<string, any>): Record<string, any> {
+function neutralizeRow(row: Record<string, any>): Record<string, any> {
+  const out: any = {}
+  for (const [k, v] of Object.entries(row)) out[k] = typeof v === 'string' ? neutralizeSpreadsheetFormula(v) : v
+  return out
+}
+function cleanRow(row: Record<string, any>, keepBinary = false): Record<string, any> {
   const out: any = {}
   for (const [k, v] of Object.entries(row)) {
-    if (v && typeof v === 'object' && (v as any).__binary) out[k] = `[binary ${(v as any).size} bytes]`
+    // M17：JSON 导出保留 __binary{size,data:base64} 可往返，不写占位文本
+    if (v && typeof v === 'object' && (v as any).__binary) out[k] = keepBinary ? v : binaryText(v)
     else if (v instanceof Date) out[k] = v
     else if (v && typeof v === 'object') out[k] = JSON.stringify(v)
     else out[k] = v
@@ -166,7 +167,8 @@ function cleanRow(row: Record<string, any>): Record<string, any> {
  */
 export function csvCell(v: any): string {
   if (v === null || v === undefined) return ''
-  const s = v instanceof Date ? v.toISOString().slice(0, 19).replace('T', ' ') : String(v)
+  const raw = v instanceof Date ? wallClockString(v) : String(v)
+  const s = typeof v === 'string' ? neutralizeSpreadsheetFormula(raw) : raw
   if (s === '') return '""'
   return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
 }
@@ -174,24 +176,17 @@ export function csvCell(v: any): string {
 /** CSV 文本 */
 function toCsv(data: Array<Record<string, any>>): string {
   if (!data.length) return ''
-  const cols = Object.keys(data[0])
+  const cols = unionColumns(data)
   const lines = [cols.map(csvCell).join(',')]
   for (const r of data) lines.push(cols.map(c => csvCell(r[c])).join(','))
   return lines.join('\r\n')
 }
 
-function sqlLiteral(v: any): string {
-  // 空串是合法字符串值，必须写成 ''，不能与 NULL 混同（往返语义丢失）
-  if (v === null || v === undefined) return 'NULL'
-  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
-  return `'${String(v).replaceAll("'", "''")}'`
-}
-
 function toInsertSql(rows: Array<Record<string, any>>, tableName: string, dialect?: string): string {
   if (!rows.length) return ''
-  const cols = Object.keys(rows[0])
+  const cols = unionColumns(rows)
   const q = identQuoter(dialect)
-  return rows.map(r => `INSERT INTO ${q(tableName)} (${cols.map(q).join(', ')}) VALUES (${cols.map(c => sqlLiteral(r[c])).join(', ')});`).join('\n')
+  return rows.map(r => `INSERT INTO ${q(tableName)} (${cols.map(q).join(', ')}) VALUES (${cols.map(c => sqlLiteral(r[c], dialect)).join(', ')});`).join('\n')
 }
 
 /** 标识符引号按方言：MySQL/MariaDB 反引号、SQL Server 方括号、PG/SQLite 双引号，未知按 MySQL（本项目主用） */
@@ -210,7 +205,7 @@ export function markdownCell(v: any): string {
 
 function toMarkdown(rows: Array<Record<string, any>>, title: string): string {
   if (!rows.length) return `# ${title}\n\n(no rows)`
-  const cols = Object.keys(rows[0])
+  const cols = unionColumns(rows)
   const lines = [`# ${title}`, '', `| ${cols.map(markdownCell).join(' | ')} |`, `| ${cols.map(() => '---').join(' | ')} |`]
   for (const r of rows) lines.push(`| ${cols.map(c => markdownCell(r[c])).join(' | ')} |`)
   return lines.join('\n')
@@ -245,7 +240,7 @@ export async function streamTextChunks(filePath: string, chunks: AsyncGenerator<
 }
 
 async function* textChunks(rows: Array<Record<string, any>>, format: string, tableName: string, dialect?: string): AsyncGenerator<string> {
-  const cols = rows.length ? Object.keys(rows[0]) : []
+  const cols = unionColumns(rows)
   if (format === 'json') {
     if (!rows.length) { yield '[]'; return }
     yield '[\n'
@@ -271,7 +266,7 @@ async function* textChunks(rows: Array<Record<string, any>>, format: string, tab
     const q = identQuoter(dialect)
     for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
       yield (i ? '\n' : '') + rows.slice(i, i + EXPORT_CHUNK)
-        .map(r => `INSERT INTO ${q(tableName)} (${cols.map(q).join(', ')}) VALUES (${cols.map(c => sqlLiteral(r[c])).join(', ')});`).join('\n')
+        .map(r => `INSERT INTO ${q(tableName)} (${cols.map(q).join(', ')}) VALUES (${cols.map(c => sqlLiteral(r[c], dialect)).join(', ')});`).join('\n')
     }
     return
   }
@@ -346,7 +341,7 @@ parentPort.on('message', m => {
       if (y > 1900 || (y === 1900 && mo >= 3)) serial += 1
       return serial
     }
-    const cols = rows.length ? Object.keys(rows[0]) : []
+    const cols = unionColumns(rows)
     const temporal = cols.map(c => workerData.columnTypes ? kindOf(workerData.columnTypes[c]) : null)
     if (!rows.length) XLSX.utils.sheet_add_json(ws, [], { cellDates: true })
     for (let i = 0; i < rows.length; i += CH) {
@@ -413,16 +408,18 @@ export async function writeRowsToFileAsync(filePath: string, rows: Array<Record<
     : format === 'sql' || ext === 'sql' ? 'sql'
     : format === 'csv' || ext === 'csv' ? 'csv' : 'xlsx'
   // cleanRow 也分片做，避免大表 map 一次占满事件循环
+  if (kind === 'sql') { await streamTextChunks(filePath, textChunks(rows, kind, tableName, dialect)); return }
   const data: Array<Record<string, any>> = new Array(rows.length)
   for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
     const end = Math.min(rows.length, i + EXPORT_CHUNK)
-    for (let j = i; j < end; j++) data[j] = cleanRow(rows[j])
+    for (let j = i; j < end; j++) data[j] = cleanRow(rows[j], kind === 'json')
     if (end < rows.length) await yieldLoop()
   }
   if (kind !== 'xlsx') {
     await streamTextChunks(filePath, textChunks(data, kind, tableName, dialect))
     return
   }
+  for (let i = 0; i < data.length; i++) data[i] = neutralizeRow(data[i])
   if (data.length >= XLSX_WORKER_MIN_ROWS) {
     try { await writeXlsxInWorker(filePath, data, tableName, columnTypes); return }
     catch { /* worker 不可用（如 asar 内 require 失败）回落进程内分片建表 */ }
@@ -431,4 +428,59 @@ export async function writeRowsToFileAsync(filePath: string, rows: Array<Record<
   const wb = await buildWorkbookChunked(XLSX, data, tableName, columnTypes)
   const buf: Buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'buffer', cellDates: true })
   await writeFile(filePath, buf)
+}
+
+/**
+ * H5：按批流式导出。文本格式逐批序列化落盘，不攒整表；
+ * xlsx 仍需建工作簿，批次先收集后走原 worker/分片路径（内存峰值只剩一份行数据）。
+ */
+export async function writeRowBatchesToFile(
+  filePath: string,
+  batches: AsyncIterable<Array<Record<string, any>>>,
+  format: string,
+  tableName = 'result',
+  dialect?: string,
+  columnTypes?: Record<string, string>,
+  knownColumns?: string[]
+): Promise<number> {
+  const kind = format === 'md' ? 'markdown' : format
+  if (kind === 'xlsx') {
+    const rows: Array<Record<string, any>> = []
+    for await (const batch of batches) rows.push(...batch)
+    await writeRowsToFileAsync(filePath, rows, 'xlsx', tableName, dialect, columnTypes)
+    return rows.length
+  }
+  let total = 0
+  let cols = knownColumns?.length ? [...knownColumns] : []
+  const chunks = async function* (): AsyncGenerator<string> {
+    let headerDone = false
+    let firstJson = true
+    for await (const rawBatch of batches) {
+      if (!rawBatch.length) continue
+      if (!cols.length) cols = unionColumns(rawBatch)
+      const batch = kind === 'sql' ? rawBatch : rawBatch.map(r => cleanRow(r, kind === 'json'))
+      total += batch.length
+      if (kind === 'json') {
+        if (!headerDone) { yield '[\n'; headerDone = true }
+        yield (firstJson ? '' : ',\n') + batch.map(r => JSON.stringify(r, null, 2).split('\n').map(l => '  ' + l).join('\n')).join(',\n')
+        firstJson = false
+      } else if (kind === 'markdown') {
+        if (!headerDone) { yield `# ${tableName}\n\n| ${cols.map(markdownCell).join(' | ')} |\n| ${cols.map(() => '---').join(' | ')} |`; headerDone = true }
+        yield '\n' + batch.map(r => `| ${cols.map(c => markdownCell(r[c])).join(' | ')} |`).join('\n')
+      } else if (kind === 'sql') {
+        const q = identQuoter(dialect)
+        yield (headerDone ? '\n' : '') + batch.map(r => `INSERT INTO ${q(tableName)} (${cols.map(q).join(', ')}) VALUES (${cols.map(c => sqlLiteral(r[c], dialect)).join(', ')});`).join('\n')
+        headerDone = true
+      } else {
+        // csv
+        if (!headerDone) { yield '\ufeff' + cols.map(csvCell).join(','); headerDone = true }
+        yield '\r\n' + batch.map(r => cols.map(c => csvCell(r[c])).join(',')).join('\r\n')
+      }
+    }
+    if (kind === 'json') yield headerDone ? '\n]' : '[]'
+    else if (kind === 'markdown' && !headerDone) yield `# ${tableName}\n\n(no rows)`
+    else if (kind === 'csv' && !headerDone && cols.length) yield '\ufeff' + cols.map(csvCell).join(',')
+  }
+  await streamTextChunks(filePath, chunks())
+  return total
 }

@@ -1,7 +1,11 @@
 import { log } from './log'
 import { Client, type ConnectConfig } from 'ssh2'
 import { createServer } from 'node:net'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { configDir } from './paths'
+import { sshHostKeyDecision } from '../../shared/security'
 import type { ConnectionConfig } from '../../shared/types'
 import { bi } from '../../shared/i18n'
 
@@ -17,14 +21,49 @@ type SshCfg = NonNullable<ConnectionConfig['ssh']>
  * 建立 SSH 本地端口转发（等价于 ssh -L）。
  * 仅监听 127.0.0.1 的随机端口，隧道关闭后立即释放。
  */
+function knownHostsFile(): string { return join(configDir(), 'ssh-known-hosts.json') }
+function readKnownHosts(): Record<string, string> {
+  try {
+    const v = JSON.parse(readFileSync(knownHostsFile(), 'utf8'))
+    return v && typeof v === 'object' ? v : {}
+  } catch { return {} }
+}
+function recordKnownHost(key: string, fingerprint: string): void {
+  const all = readKnownHosts()
+  all[key] = fingerprint
+  mkdirSync(configDir(), { recursive: true })
+  const tmp = `${knownHostsFile()}.tmp-${process.pid}`
+  writeFileSync(tmp, JSON.stringify(all, null, 2), 'utf8')
+  renameSync(tmp, knownHostsFile())
+}
+
 export async function openTunnel(ssh: SshCfg, targetHost: string, targetPort: number): Promise<Tunnel> {
   const client = new Client()
+  let hostKeyError = ''
   const config: ConnectConfig = {
     host: ssh.host,
     port: ssh.port || 22,
     username: ssh.user,
     readyTimeout: 20000,
-    keepaliveInterval: 15000
+    keepaliveInterval: 15000,
+    // H7 SSH 主机指纹 TOFU：首次记录，后续不一致硬失败（防中间人）
+    hostVerifier: (key: Buffer) => {
+      const fingerprint = `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`
+      const id = `${ssh.host}:${ssh.port || 22}`
+      const stored = readKnownHosts()[id]
+      const decision = sshHostKeyDecision(stored, fingerprint)
+      if (decision === 'reject') {
+        hostKeyError = bi(
+          `SSH 主机指纹已变化，已拒绝连接。期望 ${stored}，实际 ${fingerprint}。若服务器确实重装，请删除配置目录 ssh-known-hosts.json 中该主机记录后重试`,
+          `SSH host key changed; connection refused. Expected ${stored}, got ${fingerprint}. If the server was rebuilt, remove its entry from ssh-known-hosts.json and retry`
+        )
+        return false
+      }
+      if (decision === 'record') {
+        try { recordKnownHost(id, fingerprint) } catch (e) { log.warn('tunnel', e) }
+      }
+      return true
+    }
   }
   if (ssh.privateKeyPath) {
     try {
@@ -39,7 +78,7 @@ export async function openTunnel(ssh: SshCfg, targetHost: string, targetPort: nu
 
   await new Promise<void>((resolve, reject) => {
     client.once('ready', () => resolve())
-    client.once('error', (e: any) => reject(new Error(bi(`SSH 连接失败：${e?.message || e}`, `SSH connection failed: ${e?.message || e}`))))
+    client.once('error', (e: any) => reject(new Error(hostKeyError || bi(`SSH 连接失败：${e?.message || e}`, `SSH connection failed: ${e?.message || e}`))))
     try { client.connect(config) } catch (e: any) { reject(e) }
   })
 

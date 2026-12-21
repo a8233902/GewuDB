@@ -21,8 +21,24 @@ const WRITE_CMDS = new Set([
 ])
 
 /** 命令返回的对象里可能是嵌套数组，统一转成可读值 */
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  return btoa(bin)
+}
+
+/** Buffer/Uint8Array：合法 UTF-8 文本原样返回；非 UTF-8 或含 NUL 时以 __binary 保真。 */
+export function redisBytesValue(v: Uint8Array): any {
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(v)
+    if (!text.includes('\0')) return text
+  } catch { /* 非 UTF-8 走二进制 */ }
+  return { __binary: true, encoding: 'base64', size: v.length, data: bytesToBase64(v) }
+}
+
 export function sanitizeRedisReply(v: any): any {
   if (v === null || v === undefined) return null
+  if (v instanceof Uint8Array) return redisBytesValue(v)
   if (Array.isArray(v)) return v.map(sanitizeRedisReply)
   if (typeof v === 'object') {
     const out: Record<string, any> = {}
@@ -43,7 +59,7 @@ export function shapeRedisReply(cmd: string, reply: any): RedisReplyShape {
     return {
       rows,
       columns: ['index', 'value'],
-      info: { zh: `游标 ${reply[0]} · 共 ${items.length} 项`, en: `cursor ${reply[0]} · ${items.length} item(s)` }
+      info: { zh: `游标 ${sanitizeRedisReply(reply[0])} · 共 ${items.length} 项`, en: `cursor ${sanitizeRedisReply(reply[0])} · ${items.length} item(s)` }
     }
   }
   // HGETALL 等对象回复：field/value 两列，比「一整行宽表」可读
@@ -81,5 +97,5 @@ export function shapeRedisReply(cmd: string, reply: any): RedisReplyShape {
     return { rows: [], columns: ['result'], affected }
   }
   // 标量（OK / 整数 / 字符串）：单行 result 列，列头不再是通用提示文案
-  return { rows: [{ result: typeof reply === 'bigint' ? reply.toString() : reply }], columns: ['result'], affected }
+  return { rows: [{ result: typeof reply === 'bigint' ? reply.toString() : sanitizeRedisReply(reply) }], columns: ['result'], affected }
 }

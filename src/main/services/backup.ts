@@ -1,7 +1,9 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { join, basename } from 'node:path'
 import { backupRoot } from './paths'
 import { bi } from '../../shared/i18n'
+import { safePathSegment } from '../../shared/security'
+import { backupStampName, dedupeFileName } from '../../shared/batchL'
 import { NB3_EXT, isNb3Name, readNb3Meta, readBackupBody } from './nb3'
 
 /**
@@ -12,7 +14,8 @@ import { NB3_EXT, isNb3Name, readNb3Meta, readBackupBody } from './nb3'
  * 备份文件形态一致：一个文件、内部压缩、自带注释与对象清单。
  * .sql / .json 纯文本备份同样可读、可还原、可提取。
  */
-const safe = (s: string) => s.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || '_'
+/** L3/L8：共享 safePathSegment；纯点名（./..）回落 '_'，不再上跳目录 */
+const safe = (s: string) => safePathSegment(s, { max: 80, fallback: '_' })
 
 export interface BackupFile {
   name: string        // 文件名，如 20261116092958.nb3
@@ -30,26 +33,35 @@ export interface BackupFile {
   container?: boolean
 }
 
-function backupDir(connId: string, db: string): string {
+function backupDir(connId: string, db: string, create = true): string {
   const dir = join(backupRoot(), safe(connId), safe(db))
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  if (create && !existsSync(dir)) mkdirSync(dir, { recursive: true })
   return dir
 }
 
 /** 时间戳文件名 yyyyMMddHHmmss */
 export function nextBackupName(ext = NB3_EXT): string {
-  const d = new Date()
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.${ext}`
+  // L8：毫秒级时间戳，同秒两次备份不再同名
+  return backupStampName(ext)
+}
+
+/** L8：目标目录内重名避让（name 已存在时加 _2/_3…），返回实际可用名 */
+export function dedupeBackupName(connId: string, db: string, name: string): string {
+  const dir = backupDir(connId, db)
+  return dedupeFileName(basename(name), candidate => existsSync(join(dir, candidate)))
 }
 
 /** 列出某库的全部备份文件（按时间倒序） */
 export function listBackups(connId: string, db: string): BackupFile[] {
-  const dir = backupDir(connId, db)
+  // L8：读操作不建目录；单文件 stat 竞态（刚被删）只跳过该文件，不整表抛错
+  const dir = backupDir(connId, db, false)
   if (!existsSync(dir)) return []
-  return readdirSync(dir)
-    .filter(f => /\.(nb3|sql|json)$/i.test(f))
-    .map(f => {
+  let names: string[]
+  try { names = readdirSync(dir) } catch { return [] }
+  const out: BackupFile[] = []
+  for (const f of names) {
+    if (!/\.(nb3|sql|json)$/i.test(f)) continue
+    try {
       const full = join(dir, f)
       const st = statSync(full)
       const item: BackupFile = { name: f, size: st.size, mtime: st.mtimeMs, ext: extnameOf(f), path: full }
@@ -62,9 +74,10 @@ export function listBackups(connId: string, db: string): BackupFile[] {
           item.rows = meta.rows || 0
         }
       }
-      return item
-    })
-    .sort((a, b) => b.mtime - a.mtime)
+      out.push(item)
+    } catch { /* 文件在列举期间被删/改名：跳过 */ }
+  }
+  return out.sort((a, b) => b.mtime - a.mtime)
 }
 
 function extnameOf(f: string): string {
@@ -145,11 +158,4 @@ export function copyBackupTo(
 /** 打开备份所在文件夹 */
 export function revealBackupDir(connId: string, db: string): string {
   return backupDir(connId, db)
-}
-
-/** 写备份文件（纯文本，非容器；保留给「转储 SQL 文件」等场景） */
-export function writeBackup(connId: string, db: string, name: string, content: string): string {
-  const p = backupPath(connId, db, name)
-  writeFileSync(p, content, 'utf8')
-  return p
 }
