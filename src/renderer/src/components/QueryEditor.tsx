@@ -19,6 +19,7 @@ import { buildTableDdl, createTableHoverDom, identifierAt } from '../tableHover'
 import { insertPairHighlight } from '../insertPair'
 import type { QueryResult } from '@shared/types'
 import { adoptResult } from '../resultWire'
+import { treeFetchSeq } from '../refreshConsistency'
 import { DataGrid, type ExportFmt } from './DataGrid'
 import { ExportFormatButton, lastExportFormat, rememberExportFormat } from './ExportFormatMenu'
 import { StatementGrid } from './StatementGrid'
@@ -686,6 +687,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     setDbs(cached)
     setDbErr('')
     setDbLoading(!cached.length)
+    const rootSeq = treeFetchSeq.begin(`${connId}::`)
     void window.api.meta.databases(connId).then(list => {
       if (cancelled) return
       setDbs(list)
@@ -694,8 +696,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       if (!st.connectedIds.includes(connId)) st.setConnectedIds([...st.connectedIds, connId])
       // 同步到左侧树的根层：新建查询可能先连上连接，而侧栏还没刷新，
       // 否则侧栏会显示「（没有可访问的数据库）」。
-      if (Array.isArray(list) && list.length) {
-        st.setTree(`${connId}::`, list.map((name: string) => ({ kind: 'database', name, container: '' })))
+      if (Array.isArray(list) && list.length && treeFetchSeq.isLatest(`${connId}::`, rootSeq)) {
+        st.setTree(`${connId}::`, list.map((name: string) => ({ kind: 'database' as const, name, container: '' })))
       }
       // 查询窗口默认不选库：SQL 里直接写 "库名".表 或 库名.表 即可。
       // 这里只登记库列表供补全使用，绝不替用户自动选库。
@@ -831,8 +833,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (cached?.length) return Promise.resolve(cached)
     const inflight = dbFetch.current.get(key)
     if (inflight) return inflight
+    const seq = treeFetchSeq.begin(key)
     const p = window.api.meta.objects(connId, db)
-      .then((list: any[]) => { if (list?.length) useStore.getState().setTree(key, list); return list || [] })
+      .then((list: any[]) => { if (list?.length && treeFetchSeq.isLatest(key, seq)) useStore.getState().setTree(key, list); return list || [] })
       .catch(() => [] as any[])
       .finally(() => { dbFetch.current.delete(key) })
     dbFetch.current.set(key, p)

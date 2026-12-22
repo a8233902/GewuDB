@@ -7,7 +7,10 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()],
     build: {
       rollupOptions: {
-        input: { index: resolve(__dirname, 'src/main/index.ts') }
+        input: { index: resolve(__dirname, 'src/main/index.ts') },
+        // P2-1：适配器动态 import 必须拆独立 chunk 按需加载，
+        // 禁止内联回主包（否则驱动 require 又回到启动路径）
+        output: { inlineDynamicImports: false }
       }
     }
   },

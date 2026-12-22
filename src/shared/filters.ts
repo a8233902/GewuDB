@@ -16,7 +16,7 @@
  */
 
 import type { FilterCondition } from './types'
-import { likePatternFor, coerceTypedFilterValue } from './batchM'
+import { likePatternFor, coerceTypedFilterValue, LIKE_ESCAPE_CHAR } from './batchM'
 
 /** 一行的种类：普通准则 / 左括号 / 右括号 */
 export type FilterRowKind = 'cond' | 'open' | 'close'
@@ -195,6 +195,12 @@ export function formatFilterList(values: string[]): string {
     .join(', ')
 }
 
+/** 筛选预览（状态栏/面板回显）的字面量渲染：MySQL/MariaDB 字符串里反斜杠是转义符，须双写才与绑定参数的实际值一致；其余方言原样 */
+export function filterValuePreviewLiteral(v: any, backslashEscapes = false): string {
+  const s = String(v ?? '')
+  return `'${(backslashEscapes ? s.replaceAll('\\', '\\\\') : s).replaceAll("'", "''")}'`
+}
+
 export function condToSql(c: FilterCondition, o: WhereSqlOptions): string {
   const rawOp = String(c.op || '=')
   if (!OPS.has(rawOp)) return '' // 非法运算符整行丢弃
@@ -213,9 +219,9 @@ export function condToSql(c: FilterCondition, o: WhereSqlOptions): string {
   }
   if (op === 'contains' || op === 'notContains' || op === 'startsWith' || op === 'endsWith') {
     const like = o.like || 'LIKE'
-    // M9：% _ \ 按字面转义 + ESCAPE，搜 "50%_x" 不再多匹配
+    // M9/U-05：! % _ [ 按字面转义 + ESCAPE '!'（反斜杠作转义符时 MySQL 字面量 ESCAPE '\' 语法错误）
     const pat = likePatternFor(op, String(v))
-    return `${text} ${op === 'notContains' ? `NOT ${like}` : like} ${o.value(pat)} ESCAPE '\\'`
+    return `${text} ${op === 'notContains' ? `NOT ${like}` : like} ${o.value(pat)} ESCAPE '${LIKE_ESCAPE_CHAR}'`
   }
   return `${col} ${op} ${o.value(coerceTypedFilterValue(v, o.columnType?.(c.field)))}`
 }

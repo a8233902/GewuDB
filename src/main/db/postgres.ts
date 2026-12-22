@@ -1,7 +1,7 @@
 ﻿import { Pool } from 'pg'
 import { log } from '../services/log'
 import { readFileSync } from 'node:fs'
-import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, isPlainBrowse, pgTriggerTimingEvent, sortKeys, type QueryExecOptions, decodeBinaryValue } from './base'
+import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, isPlainBrowse, pgTriggerTimingEvent, sortKeys, type QueryExecOptions, type CountOptions, decodeBinaryValue } from './base'
 import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
 import { normalizeFkAction, assertSingleSqlFragment, affectedResult, propNum as num } from '../../shared/batchM'
@@ -68,9 +68,12 @@ export class PostgresAdapter extends BaseAdapter {
         cert: readFileSafe(this.cfg.ssl.certPath),
         key: readFileSafe(this.cfg.ssl.keyPath)
       } : undefined,
-      max: 4,
+      // P2-3：shared/standalone 池 max 4（元数据+作业）；session 角色
+      // 每标签只留 max 1 的会话池，同一物理 client 跨语句复用，
+      // 事务/临时表/search_path 不串标签，元数据与 COUNT 借 shared 池。
+      max: this.role === 'session' ? 1 : 4,
       connectionTimeoutMillis: 15000,
-      idleTimeoutMillis: 30000
+      idleTimeoutMillis: this.role === 'session' ? 0 : 30000
     })
     const c = await this.pool.connect()
     c.release()
@@ -81,17 +84,71 @@ export class PostgresAdapter extends BaseAdapter {
     this.pool = null
   }
 
+  /** 元数据池：session 角色借 shared 的池，其余用自己的 */
+  private metaPool(): Pool | null {
+    if (this.role === 'session') return (this.metaPeer as PostgresAdapter | null)?.pool || this.pool
+    return this.pool
+  }
+
   async ping(): Promise<boolean> {
-    if (!this.pool) return false
-    try { await this.pool.query('SELECT 1'); return true } catch (e) { log.warn('postgres', e); return false }
+    const pool = this.metaPool()
+    if (!pool) return false
+    try { await pool.query('SELECT 1'); return true } catch (e) { log.warn('postgres', e); return false }
+  }
+
+  /**
+   * P2-4 meta 通道 COUNT：从共享池借一个 client，SET search_path
+   * 只作用于借出的连接，归还前 RESET；多标签并行（池 max 4 为上限），
+   * 取消只 pg_cancel_backend 这一次 COUNT 的 pid，不误杀会话查询。
+   */
+  protected override async countQueryFresh(
+    sqlText: string, database: string | undefined, timeoutMs: number,
+    registerCancel?: CountOptions['registerCancel']
+  ): Promise<any> {
+    const pool = this.metaPool()
+    if (!pool) throw new Error(bi('连接未建立', 'Not connected'))
+    this.noteSql(sqlText)
+    let cancelled = false
+    let pid = 0
+    registerCancel?.(async () => {
+      cancelled = true
+      if (!pid) return
+      try { await pool.query('SELECT pg_cancel_backend($1)', [pid]) }
+      catch (e) { log.warn('postgres', e); /* 已结束时忽略，生成号仍丢弃旧结果 */ }
+    })
+    const client = await pool.connect()
+    let destroy = false
+    try {
+      if (cancelled) throw new Error(bi('计算总数已取消', 'Row count cancelled'))
+      if (database && database !== this.currentDb()) {
+        await client.query(`SET search_path TO ${quoteIdent(database)}`)
+      }
+      const pidRows = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+      pid = pidRows.rows[0]?.pid || 0
+      if (cancelled && pid) await pool.query('SELECT pg_cancel_backend($1)', [pid]).catch((e: any) => log.warn('postgres', e))
+      const r: any = timeoutMs
+        ? await client.query({ text: sqlText, query_timeout: timeoutMs } as any)
+        : await client.query(sqlText)
+      const row = r.rows?.[0]
+      return row && typeof row === 'object' ? Object.values(row)[0] : undefined
+    } catch (e) {
+      destroy = true // 被取消/出错的 client 不还池，避免残留状态
+      throw e
+    } finally {
+      if (!destroy) {
+        try { await client.query('RESET search_path') } catch (e) { log.warn('postgres', e); destroy = true }
+      }
+      client.release(destroy ? new Error('count client discarded') : undefined)
+    }
   }
 
   private async q<T = any>(text: string, params: any[] = [], database?: string): Promise<{ rows: T[] }> {
     // pg 的 QueryResult 泛型与自定义类型不完全兼容，这里统一按 T[] 处理
-    if (!this.pool) throw new Error(bi('连接未建立', 'Not connected'))
+    const pool = this.metaPool()
+    if (!pool) throw new Error(bi('连接未建立', 'Not connected'))
     this.noteSql(text)
     if (database && database !== this.currentDb()) {
-      const c = await this.pool.connect()
+      const c = await pool.connect()
       try {
         await c.query(`SET search_path TO ${quoteIdent(database)}`)
         return await c.query<any>(text, params) as any
@@ -101,7 +158,7 @@ export class PostgresAdapter extends BaseAdapter {
         c.release()
       }
     }
-    return await this.pool.query<any>(text, params) as any
+    return await pool.query<any>(text, params) as any
   }
 
   private currentDb(): string { return this.cfg.database || 'postgres' }
@@ -460,8 +517,11 @@ export class PostgresAdapter extends BaseAdapter {
 
   async cancel(): Promise<void> {
     try {
-      if (!this.activePids.size || !this.pool) return
-      await Promise.all([...this.activePids].map(pid => this.pool!.query('SELECT pg_cancel_backend($1)', [pid])))
+      // session 池 max 1 正被查询占着，取消信号必须走共享元数据池，
+      // 否则 pg_cancel_backend 会排在被取消的查询后面永远发不出去
+      const pool = this.metaPool()
+      if (!this.activePids.size || !pool) return
+      await Promise.all([...this.activePids].map(pid => pool.query('SELECT pg_cancel_backend($1)', [pid])))
     } catch (e) { log.warn('postgres', e); /* ignore */ }
   }
 

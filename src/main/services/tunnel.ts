@@ -1,5 +1,5 @@
 import { log } from './log'
-import { Client, type ConnectConfig } from 'ssh2'
+import type { ConnectConfig } from 'ssh2' // P2-1：类型静态、ssh2 本体在 openTunnel 内动态 import，启动不加载
 import { createServer } from 'node:net'
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -38,6 +38,8 @@ function recordKnownHost(key: string, fingerprint: string): void {
 }
 
 export async function openTunnel(ssh: SshCfg, targetHost: string, targetPort: number): Promise<Tunnel> {
+  const ssh2: any = await import('ssh2')
+  const Client = ssh2.Client || ssh2.default?.Client
   const client = new Client()
   let hostKeyError = ''
   const config: ConnectConfig = {
@@ -83,7 +85,7 @@ export async function openTunnel(ssh: SshCfg, targetHost: string, targetPort: nu
   })
 
   const server = createServer(socket => {
-    client.forwardOut('127.0.0.1', 0, targetHost, targetPort, (err: Error | undefined, stream) => {
+    client.forwardOut('127.0.0.1', 0, targetHost, targetPort, (err: Error | undefined, stream: any) => {
       if (err) { socket.destroy(); return }
       socket.on('error', () => stream.close())
       stream.on('error', () => socket.destroy())

@@ -3,9 +3,16 @@
  * 只做正确性/性能收口，不新增任何界面入口或文案面。
  */
 
-/** LIKE 字面量转义：\ % _ 一律按字面匹配（配合 ESCAPE '\'） */
+/** LIKE 转义符：用 '!' 而非反斜杠——MySQL 字符串字面量里 ESCAPE '\' 的 \' 会转义引号致语法错误（U-05），'!' 在各方言字面量里都无特殊含义 */
+export const LIKE_ESCAPE_CHAR = '!'
+
+/**
+ * LIKE 字面量转义（配合 ESCAPE '!'）：! % _ 按字面匹配，[ 一并转义
+ * （SQL Server LIKE 里 [ 是字符类通配，其余方言转义后仍按字面匹配）；
+ * 反斜杠在 ESCAPE '!' 下是普通字符，不转义，绑定参数原样传入即可。
+ */
 export function escapeLikeLiteral(value: string): string {
-  return String(value ?? '').replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')
+  return String(value ?? '').replace(/[!%_\[]/g, '!$&')
 }
 
 export function likePatternFor(op: 'contains' | 'notContains' | 'startsWith' | 'endsWith', value: string): string {

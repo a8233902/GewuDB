@@ -1,6 +1,6 @@
 ﻿import mysql, { type Connection, type Pool, type ResultSetHeader, type FieldPacket } from 'mysql2/promise'
 import { log } from '../services/log'
-import { BaseAdapter, makeResult, arrayRowsToObjects, quoteIdent, columnDdl, buildWhere, isPlainBrowse, sortKeys, type MaintainResult, type QueryExecOptions, decodeBinaryValue } from './base'
+import { BaseAdapter, makeResult, arrayRowsToObjects, quoteIdent, columnDdl, buildWhere, isPlainBrowse, sortKeys, type MaintainResult, type QueryExecOptions, type CountOptions, decodeBinaryValue } from './base'
 import { deferredJoinSql, isMutatingText, DEEP_OFFSET } from './perf'
 import type {
   DbObject, TableMeta, ColumnMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
@@ -99,6 +99,10 @@ export class MysqlAdapter extends BaseAdapter {
   /** 连接参数：停止时用另一条连接发 KILL QUERY，真正中止服务端执行 */
   private connOpts: mysql.ConnectionOptions | null = null
   /** 全库表名索引缓存（补全用，60 秒内复用；建表/删表后最多滞后一分钟） */
+  /** 会话状态：连接死亡重建后需重放（USE 库 / 外键检查开关）；事务中死亡不可重放 */
+  private sessionDb: string | null = null
+  private sessionFkOff = false
+  private sessionTx = false
   private tblIdxCache: { at: number; data: Array<{ database: string; name: string; kind: string; comment?: string }> } | null = null
 
   async connect(): Promise<void> {
@@ -123,17 +127,26 @@ export class MysqlAdapter extends BaseAdapter {
       connectTimeout: 15000,
       // 保留大数据类型原样，由 sanitize 处理
       supportBigNumbers: true,
-      bigNumberStrings: true
+      bigNumberStrings: true,
+      // 会话连接与池同开 TCP 保活：旧版只有池保活，会话连接闲置被服务端
+      // wait_timeout 关闭后无人察觉，作业写路径（insertMany/query）全报 closed state，
+      // 而池上的读路径正常——六类作业同根即此。
+      enableKeepAlive: true,
+      keepAliveInitialDelay: 10000
     }
-    this.conn = await mysql.createConnection(this.connOpts)
-    this.pool = mysql.createPool({
-      ...this.connOpts,
-      connectionLimit: 4,
-      waitForConnections: true,
-      queueLimit: 64,
-      enableKeepAlive: true
-    })
-    const [ver] = await this.conn.query('SELECT VERSION() AS v')
+    this.adoptSession(await mysql.createConnection(this.connOpts))
+    // P2-3：session 角色（每查询标签）不复制元数据池，meta 通道借
+    // shared 适配器的池（见 metaPool）；每连接池恒为 4 条，不随标签放大。
+    if (this.role !== 'session') {
+      this.pool = mysql.createPool({
+        ...this.connOpts,
+        connectionLimit: 4,
+        waitForConnections: true,
+        queueLimit: 64,
+        enableKeepAlive: true
+      })
+    }
+    const [ver] = await this.conn!.query('SELECT VERSION() AS v')
     const v = (ver as any[])[0]?.v || ''
     if (/mariadb/i.test(String(v))) this.cfg.type = 'mariadb'
   }
@@ -144,31 +157,137 @@ export class MysqlAdapter extends BaseAdapter {
     try { await this.conn?.end() } catch (e) { log.warn('mysql', e); /* 连接可能已断开 */ }
     try { this.conn?.destroy() } catch (e) { log.warn('mysql', e); /* ignore */ }
     this.conn = null
+    this.sessionDb = null
+    this.sessionFkOff = false
+    this.sessionTx = false
   }
 
   protected override onMetaInvalidated(): void { this.tblIdxCache = null }
 
-  /** 会话连接可能被截断/取消销毁；下次查询窗口使用前重建（池不受影响） */
+  /** 接管一条会话连接：死亡（fatal error / end）时立刻摘除，下次使用自动重建 */
+  private adoptSession(c: Connection): Connection {
+    this.conn = c
+    const core: any = (c as any).connection
+    const drop = () => { if (this.conn === c) this.conn = null }
+    try { core?.once?.('error', drop); core?.once?.('end', drop) } catch (e) { log.warn('mysql', e) }
+    return c
+  }
+
+  private sessionAlive(c: Connection | null): boolean {
+    if (!c) return false
+    const state = (c as any).connection?.state
+    return state !== 'disconnected' && state !== 'error'
+  }
+
+  /**
+   * 会话连接可能被截断/取消销毁，或闲置被服务端 wait_timeout 关闭；
+   * 使用前验活，死了就重建并重放 USE / 外键检查开关（池不受影响）。
+   * 事务中死亡：未提交事务已被服务端回滚，绝不悄悄换连接续跑，明确报错。
+   */
   private async ensureSession(): Promise<Connection> {
-    if (this.conn) return this.conn
+    if (this.conn && this.sessionAlive(this.conn)) return this.conn
+    if (this.conn) {
+      const dying = this.conn
+      this.conn = null
+      try { dying.destroy() } catch (e) { log.warn('mysql', e) }
+      if (this.sessionTx) {
+        this.sessionTx = false
+        throw new Error(bi('会话连接已断开，未提交的事务已被回滚，请重试', 'Session connection lost; the uncommitted transaction was rolled back. Please retry'))
+      }
+    }
     if (!this.connOpts) throw new Error(bi('连接未建立', 'Not connected'))
     if (!this.sessionPending) {
-      this.sessionPending = mysql.createConnection(this.connOpts)
-        .then(c => { this.conn = c; return c })
-        .finally(() => { this.sessionPending = null })
+      this.sessionPending = (async () => {
+        const c = this.adoptSession(await mysql.createConnection(this.connOpts!))
+        // 重放会话状态：还原/作业依赖 USE 目标库与 FOREIGN_KEY_CHECKS=0，
+        // 换了新连接不重放会在错库执行或建表被外键顺序挡住。
+        if (this.sessionDb) await c.query(`USE ${quoteIdent(this.sessionDb, '`')}`)
+        if (this.sessionFkOff) await c.query('SET FOREIGN_KEY_CHECKS=0')
+        return c
+      })().finally(() => { this.sessionPending = null })
     }
     return this.sessionPending
   }
 
+  /** 跟踪会话状态语句（USE / 外键开关 / 事务边界），供重建时重放与事务保护 */
+  private noteSessionSql(sql: string): void {
+    const t = sql.trim().replace(/;+\s*$/, '')
+    const use = /^USE\s+`?([^`\s;]+)`?$/i.exec(t)
+    if (use) { this.sessionDb = use[1]; return }
+    if (/^SET\s+FOREIGN_KEY_CHECKS\s*=\s*0$/i.test(t)) { this.sessionFkOff = true; return }
+    if (/^SET\s+FOREIGN_KEY_CHECKS\s*=\s*1$/i.test(t)) { this.sessionFkOff = false; return }
+    if (/^(START\s+TRANSACTION|BEGIN)$/i.test(t)) { this.sessionTx = true; return }
+    if (/^(COMMIT|ROLLBACK)$/i.test(t)) { this.sessionTx = false }
+  }
+
+  private isClosedState(e: any): boolean {
+    return /closed state/i.test(String(e?.message || e || ''))
+  }
+
+  /** 元数据池：自己的（shared/standalone）或借 shared 的（session 角色） */
+  private metaPool(): Pool | null {
+    return this.pool || (this.metaPeer as MysqlAdapter | null)?.pool || null
+  }
+
   async ping(): Promise<boolean> {
-    if (!this.pool && !this.conn) return false
+    const pool = this.metaPool()
+    if (!pool && !this.conn) return false
     // 走池探测：会话连接正跑慢查询时 ping 不应排队误判断线。
     // 探测失败只说明连接已断，是正常状态，不写日志（否则断网时会刷屏）
     try {
-      if (this.pool) { const c = await this.pool.getConnection(); try { await c.ping() } finally { c.release() } }
+      if (pool) { const c = await pool.getConnection(); try { await c.ping() } finally { c.release() } }
       else await this.conn!.ping()
       return true
     } catch { return false }
+  }
+
+  /**
+   * P2-4 meta 通道 COUNT：从共享池借一条连接，USE 目标库后数，
+   * 多标签并行互不串库；取消只 KILL 这条借出连接的 thread。
+   * 归还前把当前库复位回连接默认库；无默认库可复位时销毁连接，
+   * 绝不把改过 USE 的连接还回池里污染后续元数据查询。
+   */
+  protected override async countQueryFresh(
+    sql: string, database: string | undefined, timeoutMs: number,
+    registerCancel?: CountOptions['registerCancel']
+  ): Promise<any> {
+    const pool = this.metaPool()
+    if (!pool) throw new Error(bi('连接未建立', 'Not connected'))
+    this.noteSql(sql)
+    let cancelled = false
+    let threadId = 0
+    registerCancel?.(async () => {
+      cancelled = true
+      if (!threadId || !this.connOpts) return
+      try {
+        const killer = await mysql.createConnection({ ...this.connOpts, database: undefined })
+        try { await killer.query(`KILL QUERY ${threadId}`) } finally { killer.destroy() }
+      } catch (e) { log.warn('mysql', e); /* 无权限/已结束时忽略，生成号仍丢弃旧结果 */ }
+    })
+    const conn = await pool.getConnection()
+    threadId = Number((conn as any).connection?.threadId || (conn as any).threadId || 0)
+    let destroy = false
+    try {
+      if (cancelled) throw new Error(bi('计算总数已取消', 'Row count cancelled'))
+      if (database) await conn.query(`USE ${quoteIdent(database, '`')}`)
+      const text = navicatQuotes(sql)
+      const [rows] = (timeoutMs
+        ? await conn.query({ sql: text, timeout: timeoutMs })
+        : await conn.query(text)) as [any, FieldPacket[]]
+      const row = Array.isArray(rows) ? rows[0] : undefined
+      return row && typeof row === 'object' ? Object.values(row)[0] : undefined
+    } catch (e) {
+      destroy = true // 出错/被 KILL 的连接状态不可信，不还池
+      throw e
+    } finally {
+      if (!destroy && database && database !== this.cfg.database) {
+        if (this.cfg.database) {
+          try { await conn.query(`USE ${quoteIdent(this.cfg.database, '`')}`) }
+          catch (e) { log.warn('mysql', e); destroy = true }
+        } else destroy = true
+      }
+      if (destroy) conn.destroy(); else conn.release()
+    }
   }
 
   /**
@@ -180,11 +299,25 @@ export class MysqlAdapter extends BaseAdapter {
   private async exec(sql: string, params?: any[], lane: 'meta' | 'session' = 'meta', timeoutMs = 0): Promise<[any, FieldPacket[]]> {
     this.noteSql(sql)
     if (lane === 'session') {
-      const conn = await this.ensureSession()
-      return (timeoutMs ? conn.query({ sql, timeout: timeoutMs }, params) : conn.query(sql, params)) as Promise<[any, FieldPacket[]]>
+      const run = async (): Promise<[any, FieldPacket[]]> => {
+        const conn = await this.ensureSession()
+        const r = await (timeoutMs ? conn.query({ sql, timeout: timeoutMs }, params) : conn.query(sql, params)) as [any, FieldPacket[]]
+        this.noteSessionSql(sql)
+        return r
+      }
+      try {
+        return await run()
+      } catch (e: any) {
+        // closed state = 命令根本没发出去（连接此前已死）：重建后安全重试一次。
+        // 事务中不重试——ensureSession 会明确报事务已回滚，避免半截续跑。
+        if (!this.isClosedState(e) || this.sessionTx) throw e
+        if (this.conn) { const dying = this.conn; this.conn = null; try { dying.destroy() } catch (err) { log.warn('mysql', err) } }
+        return run()
+      }
     }
-    if (!this.pool) throw new Error(bi('连接未建立', 'Not connected'))
-    return this.pool.query(sql, params) as Promise<[any, FieldPacket[]]>
+    const pool = this.metaPool()
+    if (!pool) throw new Error(bi('连接未建立', 'Not connected'))
+    return pool.query(sql, params) as Promise<[any, FieldPacket[]]>
   }
 
   /**
@@ -794,8 +927,10 @@ export class MysqlAdapter extends BaseAdapter {
   /** 批量插入：多值 INSERT + 事务，避免逐行往返与半截数据 */
   async insertManyFresh(database: string, table: string, rows: Record<string, any>[]) {
     if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
-    const session = await this.ensureSession().catch(() => null)
-    if (!session) return { ok: false, message: bi('连接未建立', 'Not connected') }
+    let session: Connection
+    try { session = await this.ensureSession() } catch (e: any) {
+      return { ok: false, message: e?.message || bi('连接未建立', 'Not connected') }
+    }
     const keys: string[] = []
     for (const r of rows) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
@@ -804,6 +939,7 @@ export class MysqlAdapter extends BaseAdapter {
     let inserted = 0
     try {
       await session.beginTransaction()
+      this.sessionTx = true
       for (let i = 0; i < rows.length; i += chunkSize) {
         const chunk = rows.slice(i, i + chunkSize)
         const valuesSql = chunk.map(() => `(${keys.map(() => '?').join(',')})`).join(',')
@@ -813,8 +949,10 @@ export class MysqlAdapter extends BaseAdapter {
         inserted += chunk.length
       }
       await session.commit()
+      this.sessionTx = false
       return { ok: true, message: bi(`已插入 ${inserted} 行`, `Inserted ${inserted} row(s)`) }
     } catch (e: any) {
+      this.sessionTx = false
       try { await session.rollback() } catch (e) { log.warn('mysql', e); /* ignore */ }
       return { ok: false, message: e?.message || String(e) }
     }

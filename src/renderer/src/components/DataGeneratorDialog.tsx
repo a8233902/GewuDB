@@ -120,6 +120,8 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
         options: { rows, truncate, configs }
       })
       setJobId(id); setStep(2)
+      const p = await window.api.job.progress(id).catch(() => null)
+      if (p) setProgress(p)
     } catch (e: any) { toast(m(e?.message), 'err') }
     finally { setBusy(false) }
   }

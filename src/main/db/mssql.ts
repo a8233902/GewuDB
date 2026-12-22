@@ -1,6 +1,6 @@
 import sql from 'mssql'
 import { log } from '../services/log'
-import { BaseAdapter, makeResult, bracketIdent, splitGoBatchesText, type MaintainResult, columnDdl, buildWhere, isPlainBrowse, sortKeys, type QueryExecOptions, decodeBinaryValue } from './base'
+import { BaseAdapter, makeResult, bracketIdent, splitGoBatchesText, type MaintainResult, columnDdl, buildWhere, isPlainBrowse, sortKeys, type QueryExecOptions, type CountOptions, decodeBinaryValue } from './base'
 import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
 import { normalizeFkAction, assertSingleSqlFragment, affectedResult, isTzAwareIso } from '../../shared/batchM'
@@ -97,7 +97,8 @@ export class MSSqlAdapter extends BaseAdapter {
 
   async connect(): Promise<void> {
     const targetDb = this.cfg.database || 'master'
-    if (targetDb.toLowerCase() !== 'master' && await this.databaseExists(targetDb) === false)
+    // session 角色由 shared 先行建连并已验过库存在，跳过每标签一次的探针连接
+    if (this.role !== 'session' && targetDb.toLowerCase() !== 'master' && await this.databaseExists(targetDb) === false)
       throw new Error(bi(`数据库「${targetDb}」不存在或无访问权限`, `Database "${targetDb}" does not exist or is not accessible`))
     const cfg: sql.config = {
       server: this.cfg.host,
@@ -113,7 +114,9 @@ export class MSSqlAdapter extends BaseAdapter {
       },
       pool: { max: 5, min: 0, idleTimeoutMillis: 30000 }
     }
-    this.pool = await new sql.ConnectionPool(cfg).connect()
+    // P2-3：session 角色（每查询标签）不复制主池（max 5），只建自己的
+    // 单连接会话池；元数据/COUNT 经 metaPool() 借 shared 的主池。
+    if (this.role !== 'session') this.pool = await new sql.ConnectionPool(cfg).connect()
     // 单连接常驻池：min 1 让它一开始就建好；idleTimeout 拉到 24h，避免空闲回收导致 #temp 丢失
     // （tarn 不接受 0，用一个大值等价于「不回收」）
     this.sessionPool = await new sql.ConnectionPool({
@@ -129,9 +132,40 @@ export class MSSqlAdapter extends BaseAdapter {
     this.pool = null
   }
 
+  /** 主池：自己的（shared/standalone）或借 shared 的（session 角色） */
+  private metaPool(): sql.ConnectionPool | null {
+    return this.pool || (this.metaPeer as MSSqlAdapter | null)?.pool || null
+  }
+
   async ping(): Promise<boolean> {
-    if (!this.pool) return false
-    try { await this.pool.request().query('SELECT 1'); return true } catch (e) { log.warn('mssql', e); return false }
+    const pool = this.metaPool() || this.sessionPool
+    if (!pool) return false
+    try { await pool.request().query('SELECT 1'); return true } catch (e) { log.warn('mssql', e); return false }
+  }
+
+  /**
+   * P2-4 meta 通道 COUNT：主池上一个独立 Request（池内一条连接），
+   * USE 与 COUNT 同批发出，库上下文只作用于这次请求；多标签并行
+   * （主池 max 5 即并发上限，超限排队），取消只 cancel 这一个 Request，
+   * 不再像旧 COUNT 适配器那样全标签挤一条会话池串行、停一个杀全部。
+   */
+  protected override async countQueryFresh(
+    sqlText: string, database: string | undefined, timeoutMs: number,
+    registerCancel?: CountOptions['registerCancel']
+  ): Promise<any> {
+    const pool = this.metaPool()
+    if (!pool) throw new Error(bi('连接未建立', 'Not connected'))
+    this.noteSql(sqlText)
+    const req = pool.request()
+    if (timeoutMs) (req as any).timeout = timeoutMs
+    let cancelled = false
+    registerCancel?.(() => { cancelled = true; try { req.cancel() } catch (e) { log.warn('mssql', e) } })
+    if (cancelled) throw new Error(bi('计算总数已取消', 'Row count cancelled'))
+    const prefix = database ? `USE ${bracketIdent(database)};\n` : ''
+    const r = await req.batch(prefix + sqlText)
+    const sets: any[] = ((r.recordsets || []) as any[]).filter((s: any) => Array.isArray(s) && s.length)
+    const row = sets.length ? sets[sets.length - 1][0] : r.recordset?.[0]
+    return row && typeof row === 'object' ? Object.values(row)[0] : undefined
   }
 
   private makeReq(pool: sql.ConnectionPool | null, track = false): sql.Request {
@@ -154,9 +188,9 @@ export class MSSqlAdapter extends BaseAdapter {
     return r
   }
 
-  /** 主池请求（元数据 / DDL / 分页等一次性操作） */
+  /** 主池请求（元数据 / DDL / 分页等一次性操作；session 角色借 shared 主池） */
   private req(): sql.Request {
-    return this.makeReq(this.pool)
+    return this.makeReq(this.metaPool())
   }
 
   /** 会话池请求（查询窗口的 SQL，保证跨语句复用同一物理连接） */
@@ -693,7 +727,8 @@ export class MSSqlAdapter extends BaseAdapter {
   /** 批量插入：多行 VALUES + 事务；自动处理 IDENTITY 列 */
   async insertManyFresh(database: string, table: string, rows: Record<string, any>[]) {
     if (!rows.length) return { ok: true, message: bi('没有需要写入的行', 'No rows to write') }
-    if (!this.pool) return { ok: false, message: bi('连接未建立', 'Not connected') }
+    const metaPool = this.metaPool()
+    if (!metaPool) return { ok: false, message: bi('连接未建立', 'Not connected') }
     const keys: string[] = []
     for (const r of rows) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
@@ -706,7 +741,7 @@ export class MSSqlAdapter extends BaseAdapter {
       hasIdentity = meta.columns.some(c => c.autoIncrement && keys.includes(c.name))
     } catch (e) { log.warn('mssql', e); /* ignore */ }
 
-    const tx = new sql.Transaction(this.pool)
+    const tx = new sql.Transaction(metaPool)
     try {
       await tx.begin()
       for (let i = 0; i < rows.length; i += chunkSize) {

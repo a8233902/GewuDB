@@ -11,12 +11,13 @@ import type { DataPageResult, TablePref, FilterCondition, FilterGroup, FilterOp,
 import { adoptResult } from '../resultWire'
 import {
   buildFilterTree, treeToSql, filterDepths, nextSibling, isLastOfLevel, rowKind,
-  matchClose, matchOpen, groupRange, splitFilterList, formatFilterList
+  matchClose, matchOpen, groupRange, splitFilterList, formatFilterList, filterValuePreviewLiteral
 } from '@shared/filters'
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
 import { ExportFormatButton, exportExt, lastExportFormat, rememberExportFormat, type AnyExportFormat } from './ExportFormatMenu'
 import { EmptyState } from './EmptyState'
+import { tablePagingView, provenExactTotal } from '@shared/tablePaging'
 
 /** 单元格内容显示格式 */
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
@@ -196,6 +197,9 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const loadedPrefKeyRef = useRef<string | null>(null)
   /** 请求序号：丢弃快速翻页/连改筛选时后到的旧响应 */
   const loadSeq = useRef(0)
+  /** U-18：估算探页已证实的空页边界（该页不存在）；切表/改筛选排序/刷新/增删后作废 */
+  const [provenEmptyPage, setProvenEmptyPage] = useState<number | null>(null)
+  useEffect(() => { setProvenEmptyPage(null) }, [connId, database, table, pageSize, sorts, applied, mongoFilter, mongoMode])
 
   /**
    * 取当前页数据。seamless=true 是提交新增后的无缝刷新：旧数据与网格保持
@@ -205,6 +209,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const load = async (override?: FilterCondition[], seamless = false) => {
     const seq = ++loadSeq.current
     const useConds = override ?? applied
+    // 无缝刷新发生在增删提交后：旧的空页边界可能已失效，先作废再取数
+    if (seamless) setProvenEmptyPage(null)
     if (!seamless) { setLoading(true); setError(null) }
     try {
       const r = adoptResult<DataPageResult>(await window.api.data.page(connId, {
@@ -213,13 +219,31 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         sorts: sorts.length ? sorts : undefined, mongoFilter: mongoMode && mongoFilter.trim() ? mongoFilter : undefined
       }))
       if (seq !== loadSeq.current) return
+      // U-18：估算总数探出的空页不存在（估算偏大），不把空页当结果展示
+      // （更不误导成空表），记住空页边界并退回上一页重新取数
+      const correction = tablePagingView({
+        total: Number(r.total || 0), totalEstimated: r.totalEstimated,
+        page, pageSize, rowCount: r.rows.length
+      }).correctionPage
+      if (correction != null) {
+        setProvenEmptyPage(prev => prev == null ? page : Math.min(prev, page))
+        setPage(correction)
+        setFormRow(0)
+        return
+      }
+      // 本页不满页已证实真实总数，不再拿估算值标「约」
+      const provenTotal = provenExactTotal({
+        total: Number(r.total || 0), totalEstimated: r.totalEstimated,
+        page, pageSize, rowCount: r.rows.length
+      })
+      if (provenTotal != null) { r.total = provenTotal; r.totalEstimated = false }
       setData(r)
       // 状态栏按标签隔离（组D 10）：后台表标签取数只写自己那份，不污染当前标签
       // 状态栏回显执行的 SQL（底部同样显示带库名、WHERE 与 LIMIT 的语句）
       const qi = conn?.type === 'mysql' || conn?.type === 'mariadb' ? '`' : '"'
       const q = (s: string) => qi + s.replaceAll(qi, qi + qi) + qi
       const offset = (page - 1) * pageSize
-      const whereSql = condsToSql(useConds, q)
+      const whereSql = condsToSql(useConds, q, conn?.type === 'mysql' || conn?.type === 'mariadb')
       // 排序也要出现在状态栏语句里，否则排完看不出 SQL 发生了什么
       const orderSql = sorts.length
         ? ' ORDER BY ' + sorts.map(s => `${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`).join(', ')
@@ -368,13 +392,20 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const rows = data?.rows || []
   const safeIndex = Math.min(formRow, Math.max(0, rows.length - 1))
   const current = rows[safeIndex]
+  // U-18：估算总数不生成空末页（满页可探下一页）；真实总数原逻辑
+  const total = Number(data?.total || 0)
+  const paging = tablePagingView({
+    total, totalEstimated: data?.totalEstimated, page, pageSize,
+    rowCount: rows.length, provenEmptyPage
+  })
+  const totalPages = paging.totalPages
 
   const formNav = async (dir: -1 | 1) => {
     if (!(await confirmDiscardStaged(t('切换记录')))) return
     const next = safeIndex + dir
     if (next < 0) return
     if (next >= rows.length) {
-      if (data && page * pageSize < data.total) { setPage(p => p + 1); setFormRow(0) }
+      if (data && paging.canNext) { setPage(p => p + 1); setFormRow(0) }
       return
     }
     setFormRow(next)
@@ -433,7 +464,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     if (isMongo) return ''
     const qi = conn?.type === 'mysql' || conn?.type === 'mariadb' ? '`' : '"'
     const q = (s: string) => qi + s.replaceAll(qi, qi + qi) + qi
-    return condsToSql(conds, q).trim()
+    return condsToSql(conds, q, conn?.type === 'mysql' || conn?.type === 'mariadb').trim()
   }, [conds, conn?.type, isMongo])
   /**
    * 控件宽度：字段 / 运算符是「贴着文字排」的（id 后面紧跟 =，telephone 后面紧跟开头是），
@@ -974,7 +1005,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     const r = await window.api.data.insert(connId, database, table, row)
     toast(m(r.message), r.ok ? 'ok' : 'err')
     // 新增要补数据库生成值：无缝刷新，旧数据顶着、新数据就绪再替换，不闪
-    if (r.ok) { await load(undefined, true) }
+    if (r.ok) { setProvenEmptyPage(null); await load(undefined, true) }
   }
 
   const deleteRecord = async () => {
@@ -990,6 +1021,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     // 成功原地移除当前行并停在相邻记录，不整页重拉、不跳回第一条
     if (r.ok && data) {
       data.rows.splice(safeIndex, 1)
+      setProvenEmptyPage(null)
       setData({ ...data, rowCount: data.rows.length, total: Math.max(0, data.total - 1) })
       setFormRow(Math.max(0, Math.min(safeIndex, data.rows.length - 1)))
     }
@@ -1106,9 +1138,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     setter({ x: r.left, y: r.bottom + 2 })
   }
 
-  /* —— 底部记录栏（网格 / 表单共用） —— */
-  const total = Number(data?.total || 0)
-  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  /* —— 底部记录栏（网格 / 表单共用）；total/totalPages 见上方 paging —— */
   const firstOfPage = total ? (page - 1) * pageSize + 1 : 0
 
   const viewToggle = (
@@ -1372,16 +1402,16 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       <div className="tdata-grid-wrap" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         {data && view === 'grid' && <DataGrid columns={data.columns} rows={data.rows} ctx={{ connId, database, table }}
           stageEdits virtual
-          total={data.total} totalEstimated={data.totalEstimated} page={page} pageSize={pageSize} sorts={sorts}
+          total={data.total} totalEstimated={data.totalEstimated} provenEmptyPage={provenEmptyPage} page={page} pageSize={pageSize} sorts={sorts}
           filterFields={filteredFields}
           view="grid" onView={v => setView(v)} bottomSlot={cellViewer}
           onActiveCell={c => setActive(c)}
           onExport={fmt => void exportTable(fmt)}
           onPendingCount={setGridPending} onEditingDirty={setGridEditingDirty}
-          onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => void load()}
-          onRowsCommitted={(rows, totalDelta) => setData(prev => prev
+          onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => { setProvenEmptyPage(null); void load() }}
+          onRowsCommitted={(rows, totalDelta) => { setProvenEmptyPage(null); setData(prev => prev
             ? { ...prev, rows, rowCount: rows.length, total: Math.max(0, prev.total + totalDelta) }
-            : prev)}
+            : prev) }}
           onSeamlessRefresh={() => void load(undefined, true)}
           onCellPatched={(ri, col, v) => {
             // 同一 rows 数组原地换行对象：引用不变，网格不重置选中/滚动
@@ -1427,7 +1457,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           <div className="rec-nav">
             <button className="btn ghost icon" title={t('添加记录 ＋')} onClick={() => void addRecord()}><Icon name="plus" size={17} /></button>
             <button className="btn ghost icon" title={t('删除记录 −')} disabled={!current} onClick={() => void deleteRecord()}><Icon name="minusCircle" size={17} /></button>
-            <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={async () => { if (await confirmDiscardStaged(t('刷新'))) void load() }}><Icon name="refresh" size={17} /></button>
+            <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={async () => { if (await confirmDiscardStaged(t('刷新'))) { setProvenEmptyPage(null); void load() } }}><Icon name="refresh" size={17} /></button>
             <span className="mtb-sep" />
             {formDirtyCols.length > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: formDirtyCols.length })}</span>}
             <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('应用 ✓')} onClick={() => void applyForm()}><Icon name="check" size={17} color="var(--green)" /></button>
@@ -1436,11 +1466,11 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
             <span className="mtb-sep" />
             <button className="btn ghost icon" disabled={page <= 1 && safeIndex === 0} onClick={async () => { if (safeIndex === 0 && page > 1) { if (await confirmDiscardStaged(t('切换记录'))) { setPage(p => p - 1); setFormRow(pageSize - 1) } } else void formNav(-1) }} title={t('上一条记录')}>◀</button>
             <span className="rec-pos" title={data?.totalEstimated ? t('总行数为估算值，与实际行数可能有偏差') : undefined}>{t('第 {i} 条记录（共 {n} 条）', { i: (firstOfPage + safeIndex).toLocaleString(), n: data?.totalEstimated ? t('约 {n}', { n: total.toLocaleString() }) : total.toLocaleString() })}</span>
-            <button className="btn ghost icon" disabled={page >= totalPages && safeIndex >= rows.length - 1} onClick={() => void formNav(1)} title={t('下一条记录')}>▶</button>
+            <button className="btn ghost icon" disabled={!paging.canNext && safeIndex >= rows.length - 1} onClick={() => void formNav(1)} title={t('下一条记录')}>▶</button>
             <span className="rec-pages">{t('第 {p} / {pages} 页', { p: page, pages: totalPages })}</span>
             <div style={{ flex: 1 }} />
             <button className="btn ghost icon" disabled={page <= 1} onClick={async () => { if (await confirmDiscardStaged(t('切换记录'))) { setPage(1); setFormRow(0) } }} title={t('首记录')}>⏮</button>
-            <button className="btn ghost icon" disabled={page >= totalPages} onClick={async () => { if (await confirmDiscardStaged(t('切换记录'))) { setPage(totalPages); setFormRow(0) } }} title={t('末记录')}>⏭</button>
+            <button className="btn ghost icon" disabled={!paging.canLast} onClick={async () => { if (await confirmDiscardStaged(t('切换记录'))) { setPage(paging.lastPage); setFormRow(0) } }} title={t('末记录')}>⏭</button>
             {viewToggle}
           </div>
         </div>}
@@ -1512,11 +1542,12 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
  * 把筛选准则渲染成可读的 WHERE 片段（仅用于状态栏回显 SQL，底部语句栏一致）。
  * 真正的参数化 SQL 由主进程按数据库方言生成；这里复用同一套括号树，保证括号位置一致。
  */
-function condsToSql(conds: FilterCondition[], q: (s: string) => string): string {
+function condsToSql(conds: FilterCondition[], q: (s: string) => string, backslashEscapes = false): string {
   const sql = treeToSql(buildFilterTree(conds), {
     quote: q,
     like: 'LIKE',
-    value: (v: any) => `'${String(v ?? '').replaceAll("'", "''")}'`
+    // U-05：预览字面量与执行绑定值一致（MySQL 反斜杠双写，ESCAPE '!' 各方言同形）
+    value: (v: any) => filterValuePreviewLiteral(v, backslashEscapes)
   })
   return sql ? ' WHERE ' + sql : ''
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+﻿import React, { useEffect, useRef, useState } from 'react'
 import { Icon, dbLabel, dbGlyph } from './Icon'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
@@ -163,7 +163,12 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJ
 
   const start = async () => {
     setBusy(true)
-    try { const id = await window.api.job.start(buildConfig()); setJobId(id); toast(t('任务已启动'), 'info') }
+    try {
+      const id = await window.api.job.start(buildConfig()); setJobId(id); toast(t('任务已启动'), 'info')
+      // 立即失败的终态推送可能在 jobId 落地前被订阅过滤丢弃，主动拉一次补齐，防卡 0%
+      const p = await window.api.job.progress(id).catch(() => null)
+      if (p) { setProgress(p); if (p.done) loadHistory() }
+    }
     catch (e: any) { toast(m(e.message), 'err') }
     finally { setBusy(false) }
   }

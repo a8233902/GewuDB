@@ -12,6 +12,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { EmptyState } from './EmptyState'
 import { AsyncButton } from './AsyncButton'
 import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/perf'
+import { treeFetchSeq } from '../refreshConsistency'
 
 /**
  * 对象」窗格：在树里点「表 / 视图 / 函数 / …」分类后，
@@ -78,8 +79,13 @@ export function ObjectListPanel({ connId, database, category }: {
     if (loadStateRef.current.inFlight) { loadStateRef.current.rerun = true; return }
     loadStateRef.current.inFlight = true
     setBusy(true)
+    // 与对象树共用序号锁：本趟结果写回 tree 缓存，树与侧栏搜索随表列表一起更新，
+    // 不再出现「表列表有新表、树里还是旧表」；旧趟后到不许覆盖新趟。
+    const treeKey = `${connId}::${database}`
+    const seq = treeFetchSeq.begin(treeKey)
     try {
       const all = await window.api.meta.objects(connId, database)
+      if (treeFetchSeq.isLatest(treeKey, seq)) useStore.getState().setTree(treeKey, all)
       // 视图在部分驱动里也可能报成 table，这里按 kind 精确过滤；
       // 「函数」分类，同时列出函数与存储过程
       const kinds = category === 'function' ? ['function', 'procedure'] : [category]

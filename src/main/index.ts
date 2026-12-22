@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { createAdapter, type BaseAdapter } from './db'
+import { createAdapter, type BaseAdapter, type AdapterRole } from './db'
 import { store, dataDir, takeStoreNotices } from './services/store'
 import { storagePaths, ensureStorage, checkDir, copyDataTo, setDataRoot, dirSize, logsDir, sqlDir } from './services/paths'
 import { JobEngine, previewSync } from './services/jobs'
@@ -20,7 +20,7 @@ import { inspectBackup } from './services/restore'
 import { readBackupBody } from './services/nb3'
 import { listBackups, backupPath, readBackup, deleteBackup, revealBackupDir, nextBackupName, dedupeBackupName, renameBackup, duplicateBackup, copyBackupTo } from './services/backup'
 import { detectTools, physicalBackup } from './services/physical'
-import { readTableFile } from './services/tabular'
+import { inspectTableFileAsync } from './services/tabular'
 import type {
   ConnectionConfig, QueryResult, HistoryEntry, AppSettings, DataQueryOptions, JobConfig,
   ColumnDef, TableDesignPlan, GeneratorConfig, GeneratorProfile,
@@ -91,14 +91,28 @@ const tunnels = new Map<string, Tunnel | HttpTunnel>()
  */
 const sessionAdapters = new Map<string, BaseAdapter>()
 /**
- * 独立 COUNT 适配器（每连接一条）：自动 COUNT 保留现有规则，但普通 SELECT
- * 在这条连接上与翻页并行数，不占查询会话队列（爸爸决定 COUNT 不加开关）。
+ * COUNT 在途登记（P2-4）：自动 COUNT 保留现有规则（爸爸决定不加开关），
+ * 普通 SELECT 在共享元数据池上逐请求借连接并行数，不占查询会话队列，
+ * 也不再每连接一条 COUNT 适配器让多标签串行/串库/停一个杀全部。
+ * 每标签一个生成号：新 COUNT/新执行/停止/关标签都递增生成号并只取消
+ * 该标签这一次 COUNT，晚到的旧结果按生成号丢弃。
  * 依赖会话上下文的语句仍回落标签会话串行（见 query:count）。
  */
-const countAdapters = new Map<string, BaseAdapter>()
-const countConnecting = new Map<string, Promise<BaseAdapter>>()
-/** 正在独立 COUNT 的标签 → 适配器：「停止」/新执行时一并取消，不串话 */
-const countInflight = new Map<string, BaseAdapter>()
+interface CountInflight { gen: number; cancel: (() => Promise<void> | void) | null; abort: () => void }
+const countInflight = new Map<string, CountInflight>()
+const countGen = new Map<string, number>()
+/** 递增标签 COUNT 生成号并取消其在途 COUNT（只杀这一次，不动其它标签） */
+function supersedeCount(key: string): number {
+  const gen = (countGen.get(key) || 0) + 1
+  countGen.set(key, gen)
+  const inflight = countInflight.get(key)
+  if (inflight) {
+    countInflight.delete(key)
+    inflight.abort() // handler 立即以「已取消」返回，不等池队列/驱动收尾
+    if (inflight.cancel) void Promise.resolve(inflight.cancel()).catch((e: any) => log.warn('index', e))
+  }
+  return gen
+}
 /**
  * 标签会话状态跟踪：事务内未提交数据 / 临时表 / 会话变量只在这条物理
  * 连接上可见，命中时 COUNT 必须回落同会话串行。由 query:run 的语句更新。
@@ -327,9 +341,16 @@ async function effectiveConfig(cfg: ConnectionConfig, tunnelKey?: string): Promi
   return viaTunnel(tunnel.localPort)
 }
 
-/** 按连接配置构造适配器（含 SSH 隧道改写与设置下发） */
-async function buildAdapter(cfg: ConnectionConfig, tunnelKey?: string): Promise<BaseAdapter> {
-  const a = createAdapter(await effectiveConfig(cfg, tunnelKey))
+/**
+ * 按连接配置构造适配器（含 SSH 隧道改写与设置下发）。
+ * role=shared 每连接一条持有元数据池；role=session 每标签一条只持会话
+ * 连接、借 shared 的池（P2-3）；测试连接 standalone 行为不变。
+ * 驱动模块在 createAdapter 内按类型动态 import（P2-1 懒加载）。
+ */
+async function buildAdapter(
+  cfg: ConnectionConfig, tunnelKey?: string, role: AdapterRole = 'standalone', metaPeer?: BaseAdapter
+): Promise<BaseAdapter> {
+  const a = await createAdapter(await effectiveConfig(cfg, tunnelKey), { role, metaPeer })
   a.setMaxRows(store.settings().maxRows)
   return a
 }
@@ -354,33 +375,37 @@ async function pingFresh(a: BaseAdapter): Promise<boolean> {
 }
 function markPingOk(a: BaseAdapter): void { pingOkAt.set(a, Date.now()) }
 
-/** M13：会话上限与空闲回收（每标签一物理连接，不能无界打满服务端） */
+/**
+ * M13/P2-3：会话上限与空闲回收。每标签一条会话物理连接（隔离必需），
+ * 元数据池每连接恒定一份不随标签放大；会话总数硬上限 MAX_SESSIONS，
+ * 超限先淘汰最久未用的空闲会话（事务中/会话绑定/忙碌的不淘汰），
+ * 实在无可淘汰时拒绝新建并明示，连接数有界不打满服务端。
+ */
 const MAX_SESSIONS = 64
 const SESSION_IDLE_MS = 10 * 60 * 1000
 const sessionLastUsed = new Map<string, number>()
-const countLastUsed = new Map<string, number>()
 function touchSession(key: string): void { sessionLastUsed.set(key, Date.now()) }
-function evictIdleSessions(exceptKey?: string): void {
+function evictSession(key: string, a: BaseAdapter): void {
+  sessionAdapters.delete(key)
+  sessionLastUsed.delete(key)
+  sessionState.delete(key)
+  supersedeCount(key)
+  countGen.delete(key)
+  void a.drainAndClose(3000).catch((e: any) => log.warn('index', e))
+}
+function evictIdleSessions(exceptKey?: string, limit = MAX_SESSIONS): void {
   const now = Date.now()
-  for (const [key, a] of [...sessionAdapters]) {
-    if (key === exceptKey) continue
-    const st = sessionState.get(key)
-    if (st?.inTx || st?.sessionBound) continue
-    if (a.busyCount > 0) continue
+  const eligible = [...sessionAdapters.entries()]
+    .filter(([key, a]) => {
+      if (key === exceptKey) return false
+      const st = sessionState.get(key)
+      return !st?.inTx && !st?.sessionBound && a.busyCount === 0
+    })
+    .sort((x, y) => (sessionLastUsed.get(x[0]) || 0) - (sessionLastUsed.get(y[0]) || 0))
+  for (const [key, a] of eligible) {
     const idle = now - (sessionLastUsed.get(key) || 0)
-    if (idle > SESSION_IDLE_MS || sessionAdapters.size > MAX_SESSIONS) {
-      sessionAdapters.delete(key)
-      sessionLastUsed.delete(key)
-      sessionState.delete(key)
-      void a.drainAndClose(3000).catch((e: any) => log.warn('index', e))
-      if (sessionAdapters.size <= MAX_SESSIONS && idle <= SESSION_IDLE_MS) break
-    }
-  }
-  for (const [connId, a] of [...countAdapters]) {
-    if (a.busyCount === 0 && now - (countLastUsed.get(connId) || 0) > SESSION_IDLE_MS) {
-      countAdapters.delete(connId)
-      countLastUsed.delete(connId)
-      void a.drainAndClose(3000).catch((e: any) => log.warn('index', e))
+    if (idle > SESSION_IDLE_MS || sessionAdapters.size + sessionConnecting.size > limit) {
+      evictSession(key, a)
     }
   }
 }
@@ -400,12 +425,12 @@ async function ensureConnected(connId: string): Promise<BaseAdapter> {
       adapters.delete(connId)
       void existing.drainAndClose().catch((e: any) => log.warn('index', e))
       const prefix = `${connId}::`
-      if (![...sessionAdapters.keys()].some(k => k.startsWith(prefix)) && !countAdapters.has(connId)) closeTunnel(connId)
+      if (![...sessionAdapters.keys()].some(k => k.startsWith(prefix))) closeTunnel(connId)
     }
     const cfg = store.listConnections().find(c => c.id === connId)
     if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
     if (cfg.credentialLost) throw new Error(bi('该连接已保存的密码无法解密（本机凭据密钥已更换或丢失），请打开「编辑连接」重新输入密码并保存后再连接', 'The saved password for this connection can no longer be decrypted (the local credential key changed). Open "Edit Connection", re-enter the password and save.'))
-    const a = await buildAdapter(cfg, connId)
+    const a = await buildAdapter(cfg, connId, 'shared')
     try {
       await a.connect()
     } catch (e) {
@@ -413,6 +438,9 @@ async function ensureConnected(connId: string): Promise<BaseAdapter> {
       throw e
     }
     adapters.set(connId, a)
+    // shared 重建后，存量标签会话的元数据借用指向新池（会话连接不动）
+    const prefix = `${connId}::`
+    for (const [key, s] of sessionAdapters) if (key.startsWith(prefix)) s.setMetaPeer(a)
     markPingOk(a)
     return a
   })()
@@ -426,7 +454,7 @@ async function ensureConnected(connId: string): Promise<BaseAdapter> {
  * 隧道按 connId 复用，不会为每个标签各开一条。
  */
 async function ensureSession(connId: string, tabId: string): Promise<BaseAdapter> {
-  await ensureConnected(connId)
+  const shared = await ensureConnected(connId)
   const key = `${connId}::${tabId}`
   // M14：inflight 优先双重检查，并发首查不重复建会话泄漏连接
   const inflight = sessionConnecting.get(key)
@@ -434,11 +462,16 @@ async function ensureSession(connId: string, tabId: string): Promise<BaseAdapter
   const live = sessionAdapters.get(key)
   if (live && !live.isDraining && await pingFresh(live)) { touchSession(key); return live }
   if (live) { sessionAdapters.delete(key); void live.drainAndClose().catch((e: any) => log.warn('index', e)) }
-  evictIdleSessions(key)
+  evictIdleSessions(key, MAX_SESSIONS - 1) // 为新会话腾位：淘汰最久未用空闲会话
+  if (sessionAdapters.size + sessionConnecting.size >= MAX_SESSIONS) {
+    throw new Error(bi(
+      `查询会话已达上限（${MAX_SESSIONS}），请关闭不用的查询标签后再试`,
+      `Too many query sessions (${MAX_SESSIONS}); close unused query tabs and retry`))
+  }
   const cfg = store.listConnections().find(c => c.id === connId)
   if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
   const task = (async () => {
-    const a = await buildAdapter(cfg, connId)
+    const a = await buildAdapter(cfg, connId, 'session', shared)
     await a.connect()
     sessionAdapters.set(key, a)
     markPingOk(a)
@@ -449,33 +482,12 @@ async function ensureSession(connId: string, tabId: string): Promise<BaseAdapter
   try { return await task } finally { sessionConnecting.delete(key) }
 }
 
-/** 取该连接的独立 COUNT 适配器（与查询会话并行计数，隧道按 connId 复用） */
-async function ensureCountAdapter(connId: string): Promise<BaseAdapter> {
-  await ensureConnected(connId)
-  const inflight = countConnecting.get(connId)
-  if (inflight) return inflight
-  const live = countAdapters.get(connId)
-  if (live && !live.isDraining && await pingFresh(live)) { countLastUsed.set(connId, Date.now()); return live }
-  if (live) { countAdapters.delete(connId); void live.drainAndClose().catch((e: any) => log.warn('index', e)) }
-  const cfg = store.listConnections().find(c => c.id === connId)
-  if (!cfg) throw new Error(bi('连接不存在', 'Connection not found'))
-  const task = (async () => {
-    const a = await buildAdapter(cfg, connId)
-    await a.connect()
-    countAdapters.set(connId, a)
-    markPingOk(a)
-    countLastUsed.set(connId, Date.now())
-    return a
-  })()
-  countConnecting.set(connId, task)
-  try { return await task } finally { countConnecting.delete(connId) }
-}
-
 /** 标签关闭时释放它的专属会话 */
 function closeSession(connId: string, tabId: string): void {
   const key = `${connId}::${tabId}`
   sessionState.delete(key)
-  countInflight.delete(key)
+  supersedeCount(key)
+  countGen.delete(key)
   const a = sessionAdapters.get(key)
   if (!a) return
   sessionAdapters.delete(key)
@@ -486,11 +498,10 @@ function closeSession(connId: string, tabId: string): void {
 /** 连接断开/删除时释放该连接下所有标签会话 */
 function closeSessionsOfConn(connId: string): Promise<void> {
   const drains: Array<Promise<void>> = []
-  const ca = countAdapters.get(connId)
-  if (ca) { countAdapters.delete(connId); countLastUsed.delete(connId); drains.push(ca.drainAndClose().catch((e: any) => log.warn('index', e))) }
   const prefix = `${connId}::`
   for (const key of [...sessionState.keys()]) if (key.startsWith(prefix)) sessionState.delete(key)
-  for (const key of [...countInflight.keys()]) if (key.startsWith(prefix)) countInflight.delete(key)
+  for (const key of [...countInflight.keys()]) if (key.startsWith(prefix)) supersedeCount(key)
+  for (const key of [...countGen.keys()]) if (key.startsWith(prefix)) countGen.delete(key)
   for (const [key, a] of sessionAdapters) {
     if (!key.startsWith(prefix)) continue
     sessionAdapters.delete(key)
@@ -504,7 +515,6 @@ function closeSessionsOfConn(connId: string): Promise<void> {
 function applySettingsToAdapters(s: AppSettings): void {
   for (const a of adapters.values()) a.setMaxRows(s.maxRows)
   for (const a of sessionAdapters.values()) a.setMaxRows(s.maxRows)
-  for (const a of countAdapters.values()) a.setMaxRows(s.maxRows)
 }
 
 function registerIpc(): void {
@@ -797,6 +807,8 @@ function registerIpc(): void {
     requireOwn(e)
     const cfg = store.listConnections().find(c => c.id === id)
     const started = Date.now()
+    // 新执行取代该标签旧 COUNT：生成号递增 + 只取消那一次（P2-4）
+    if (tabId) supersedeCount(`${id}::${tabId}`)
     if (runId) runOwners.set(runId, { connId: id, tabId })
     // 排队提示：只在同一个查询会话内判断。不同标签各自有独立会话，不应互相报「排队中」。
     const scope = runScope(id, tabId)
@@ -1083,9 +1095,9 @@ function registerIpc(): void {
     const key = sid ? `${id}::${sid}` : ''
     const target = (key && sessionAdapters.get(key)) || getAdapter(id)
     await target?.cancel()
-    // 独立 COUNT 连接上的在途计数一并取消：新执行/停止后旧 COUNT 不串话
-    const counting = key ? countInflight.get(key) : undefined
-    if (counting && counting !== target) await counting.cancel().catch(() => {})
+    // 该标签在途 COUNT 一并取消并递增生成号：停止后旧 COUNT 不串话、
+    // 晚到结果被丢弃；其它标签的 COUNT 不受影响（P2-4）
+    if (key) supersedeCount(key)
   })
   /**
    * 服务端离散分页取一页：offset=(page-1)*limit、limit=每页行数，
@@ -1121,10 +1133,12 @@ function registerIpc(): void {
   }))
   /**
    * 真实总行数 COUNT（自动 COUNT / 末页先 COUNT 再跳 / 「计算总数」按钮）。
-   * 爸爸决定 COUNT 不加开关、按现有规则自动数；普通 SELECT 走独立 COUNT
-   * 连接与翻页并行，不占查询会话队列。依赖会话上下文（未选库靠 USE 解析、
-   * @变量/#temp/临时表/会话变量、事务内未提交数据）回落标签会话串行。
-   * 失败返回 total=null + 原因，渲染层明示，不静默当总数未知假翻页。
+   * 爸爸决定 COUNT 不加开关、按现有规则自动数；普通 SELECT 走共享
+   * 元数据池逐请求借连接与翻页并行（P2-4：多标签并行、库上下文随借
+   * 随设不串库、取消只杀这一次），不占查询会话队列。依赖会话上下文
+   * （未选库靠 USE 解析、@变量/#temp/临时表/会话变量、事务内未提交
+   * 数据）回落标签会话串行。每标签生成号：新 COUNT/新执行/停止都会
+   * 取代旧 COUNT，旧结果晚到也丢弃。失败返回 total=null + 原因明示。
    */
   handle('query:count', async (e, id: string, sql: string, database?: string, tabId?: string) => {
     requireOwn(e)
@@ -1137,19 +1151,38 @@ function registerIpc(): void {
     const dialect = pagingDialectOf(cfg.type)
     const key = tabId ? `${id}::${tabId}` : ''
     const st = key ? sessionState.get(key) : undefined
-    // SQLite 是本地文件副本，独立适配器会读到旧数据，必须同会话
+    // SQLite 是本地文件，COUNT 必须同会话（共享实例语义不变）
     const needsSession = !dialect || dialect === 'sqlite' || !tabId || !!st?.inTx || !!st?.sessionBound
       || countNeedsSession(statements[0], dialect, !!database)
-    if (needsSession) {
-      const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
-      return await a.countQueryRowsDetailed(statements[0], database || undefined, currentQueryTimeoutMs())
-    }
-    const a = await ensureCountAdapter(id)
-    countInflight.set(key, a)
+    // 取代该标签上一次 COUNT：递增生成号 + 只取消那一次
+    const gen = key ? supersedeCount(key) : 0
+    const stale = (): boolean => !!key && countGen.get(key) !== gen
+    const cancelledResult = { total: null, error: bi('计算总数已取消', 'Row count cancelled') }
+    // abort 竞速：停止/新执行/新 COUNT 取代时 handler 立即返回已取消，
+    // 底层请求由驱动单请求取消收尾，晚到结果按生成号丢弃
+    let abort!: () => void
+    const aborted = new Promise<typeof cancelledResult>(resolve => { abort = () => resolve(cancelledResult) })
+    const inflight: CountInflight = { gen, cancel: null, abort }
+    if (key) countInflight.set(key, inflight)
     try {
-      return await a.countQueryRowsDetailed(statements[0], database || undefined, currentQueryTimeoutMs())
+      const work = (async () => {
+        if (needsSession) {
+          const a = tabId ? await ensureSession(id, tabId) : await ensureConnected(id)
+          if (stale()) return cancelledResult
+          return a.countQueryRowsDetailed(statements[0], database || undefined, currentQueryTimeoutMs(), { lane: 'session' })
+        }
+        const a = await ensureConnected(id)
+        if (stale()) return cancelledResult
+        return a.countQueryRowsDetailed(statements[0], database || undefined, currentQueryTimeoutMs(), {
+          lane: 'meta',
+          registerCancel: cancel => { inflight.cancel = cancel }
+        })
+      })()
+      work.catch(() => { /* abort 后底层晚到错误已无接收方，生成号丢弃 */ })
+      const r = await Promise.race([work, aborted])
+      return stale() ? cancelledResult : r
     } finally {
-      if (countInflight.get(key) === a) countInflight.delete(key)
+      if (key && countInflight.get(key) === inflight) countInflight.delete(key)
     }
   })
   // 标签关闭时释放它的专属会话（W10-4）
@@ -1212,13 +1245,13 @@ function registerIpc(): void {
   // ---------- 导入字段映射 ----------
   handle('mapping:inspect', async (e, filePath: string) => {
     requireOwn(e)
-    const rows = readTableFile(safePath(filePath))
-    const columns = rows.length ? Object.keys(rows[0]) : []
+    // P2-2：流式/worker 异步预检，大文件不冻结、不攒全表
+    const info = await inspectTableFileAsync(safePath(filePath))
     return {
-      columns,
-      rows: rows.length,
-      format: (filePath.toLowerCase().split('.').pop() || ''),
-      samples: rows.slice(0, 5).map((r: any) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v === null || v === undefined ? null : (typeof v === 'object' ? JSON.stringify(v) : String(v).slice(0, 40))])))
+      columns: info.columns,
+      rows: info.rows,
+      format: info.format,
+      samples: info.samples.map((r: any) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v === null || v === undefined ? null : (typeof v === 'object' ? JSON.stringify(v) : String(v).slice(0, 40))])))
     }
   })
 

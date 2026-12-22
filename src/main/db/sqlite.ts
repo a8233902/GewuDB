@@ -1,7 +1,7 @@
 ﻿import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js'
 import { log } from '../services/log'
-import { existsSync, readFileSync, writeFileSync, statSync } from 'node:fs'
-import { basename } from 'node:path'
+import { existsSync, readFileSync, writeFileSync, statSync, realpathSync, lstatSync, readlinkSync } from 'node:fs'
+import { basename, dirname, resolve } from 'node:path'
 import { BaseAdapter, makeResult, quoteIdent, columnDdl, buildWhere, sortKeys, type QueryExecOptions, binaryValue, decodeBinaryValue } from './base'
 import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
@@ -15,6 +15,58 @@ import type {
 
 let SQL: SqlJsStatic | null = null
 
+/**
+ * 同一 SQLite 文件的共享实例（P1-2 整库副本修复）。
+ *
+ * sql.js 是整库读入内存的：旧实现每个适配器（共享适配器 / 每标签会话 /
+ * COUNT 适配器）各 `new SQL.Database(fileBytes)` 一份副本，写后只导出
+ * 自己那份、close 时无条件整库覆盖 —— 其他标签读旧数据，后关者赢、
+ * 先写者的数据被整库回滚。
+ *
+ * 现在按规范化文件路径共享同一个 sql.js Database，引用计数管理生命期：
+ * - 所有标签读写同一实例，写后立刻读到新数据；
+ * - 非最后引用 close 只摘引用，不导出、不关实例，绝不覆盖；
+ * - 最后引用 close 才整库导出落盘并释放实例；
+ * - 每次落盘（即每次写）同步失效全部共享适配器的元数据/计数缓存。
+ *
+ * 代价（sql.js 本身的限制，无增量落盘）：每次写仍是整库 export 写回
+ * 文件，大库写放大与旧实现相同；且共享同一实例意味着标签间不再有
+ * 事务/PRAGMA 隔离（一个标签 BEGIN，其他标签的写也在同一事务里，
+ * 未提交数据互相可见）—— 这是「同一文件一份内存库」的必然结果，
+ * 换来的是不再整库互相覆盖丢数据。
+ */
+interface SharedSqliteDb {
+  key: string
+  /** 规范化后的落盘路径（所有引用统一写这里） */
+  filePath: string
+  db: Database | null
+  refs: Set<SqliteAdapter>
+  /** 打开中去重：并发 connect 同一文件只真正读一次整库 */
+  ready: Promise<Database>
+}
+
+const sharedDbs = new Map<string, SharedSqliteDb>()
+let savepointSeq = 0
+
+/** 规范化路径：相对转绝对、消 `.`/`..`、解析符号链接（文件不存在时解析父目录） */
+function canonicalSqlitePath(raw: string): string {
+  const abs = resolve(raw)
+  const stripWinPrefix = (p: string): string =>
+    p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+  try { return stripWinPrefix(realpathSync.native(abs)) } catch { /* 文件尚不存在 */ }
+  // 悬空符号链接（目标还没建）：realpath 失败，按链接指向的目标规范化，
+  // 否则先经链接建库、再经真实路径打开会命中两个实例
+  try {
+    if (lstatSync(abs).isSymbolicLink()) return canonicalSqlitePath(resolve(dirname(abs), readlinkSync(abs)))
+  } catch { /* 不是链接/不存在，继续 */ }
+  try { return resolve(stripWinPrefix(realpathSync.native(dirname(abs))), basename(abs)) } catch { return abs }
+}
+
+/** 注册表 key：Windows 路径大小写不敏感，同文件不同大小写写法必须命中同一实例 */
+function sharedKey(filePath: string): string {
+  return process.platform === 'win32' ? filePath.toLowerCase() : filePath
+}
+
 const q = (s: string) => quoteIdent(s, '"')
 const lit = (s: string) => `'${String(s).replaceAll("'", "''")}'`
 const uniqName = (base: string, taken: Set<string>): string => {
@@ -25,7 +77,10 @@ const uniqName = (base: string, taken: Set<string>): string => {
 
 const MUTATING_HEADS = new Set([
   'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER',
-  'TRUNCATE', 'VACUUM', 'REINDEX', 'ANALYZE', 'COMMIT', 'END'
+  'TRUNCATE', 'VACUUM', 'REINDEX', 'ANALYZE', 'COMMIT', 'END',
+  // ROLLBACK/RELEASE 不直接改数据，但事务内写的落盘被 export 忙碌推迟，
+  // 事务结束时必须补一次 persist + 失效其他标签缓存（共享实例下尤其如此）
+  'ROLLBACK', 'RELEASE'
 ])
 
 /**
@@ -91,6 +146,8 @@ export class SqliteAdapter extends BaseAdapter {
   protected pagingDialect = 'sqlite' as const
   private db: Database | null = null
   private filePath = ''
+  /** 本适配器持有的共享实例引用；close 时摘引用，最后引用才落盘释放 */
+  private shared: SharedSqliteDb | null = null
 
   /** SQLite 只有主库，表名不能带库前缀（与 page 里的 FROM 写法一致，建议值查询也走这里） */
   protected tableRef(_database: string, table: string): string {
@@ -111,27 +168,105 @@ export class SqliteAdapter extends BaseAdapter {
   }
 
   async connect(): Promise<void> {
-    this.filePath = (this.cfg.database || '').trim()
-    if (!this.filePath) throw new Error(bi('请在「数据库」中填写 SQLite 文件路径（.db / .sqlite）', 'Set the SQLite file path (.db / .sqlite) in the Database field'))
-    if (!SQL) SQL = await initSqlJs()
-    const isNew = !existsSync(this.filePath)
-    this.db = isNew ? new SQL.Database() : new SQL.Database(readFileSync(this.filePath))
-    if (isNew) this.persist()
-    try { this.run0('PRAGMA foreign_keys = ON') } catch (e) { log.warn('sqlite', e); /* ignore */ }
+    const raw = (this.cfg.database || '').trim()
+    if (!raw) throw new Error(bi('请在「数据库」中填写 SQLite 文件路径（.db / .sqlite）', 'Set the SQLite file path (.db / .sqlite) in the Database field'))
+    const filePath = canonicalSqlitePath(raw)
+    const key = sharedKey(filePath)
+    if (this.shared) {
+      if (this.shared.key === key && this.db) return // 已连同一文件，重复 connect 不重复计数
+      await this.close() // 同一适配器改连别的文件：先摘旧引用
+    }
+    let entry = sharedDbs.get(key)
+    if (!entry) {
+      // 先占位再 await：并发 connect 同一文件只打开一份整库，其余等 ready
+      const created: SharedSqliteDb = {
+        key, filePath, db: null, refs: new Set(),
+        ready: Promise.resolve(null as unknown as Database) // 下一行立即替换为真实打开任务
+      }
+      sharedDbs.set(key, created)
+      created.ready = (async () => {
+        if (!SQL) SQL = await initSqlJs()
+        const isNew = !existsSync(filePath)
+        const db = isNew ? new SQL.Database() : new SQL.Database(readFileSync(filePath))
+        created.db = db
+        if (isNew) writeFileSync(filePath, Buffer.from(db.export()))
+        try { db.run('PRAGMA foreign_keys = ON') } catch (e) { log.warn('sqlite', e); /* ignore */ }
+        return db
+      })()
+      entry = created
+    }
+    // await 前先登记引用：打开期间其他标签 close 不会把实例当最后引用释放掉
+    entry.refs.add(this)
+    this.shared = entry
+    this.filePath = entry.filePath
+    try {
+      const db = await entry.ready
+      if (this.shared !== entry) {
+        // 打开期间已被 close 摘引用：若已无引用，释放刚打开的实例，不留孤儿
+        if (!entry.refs.size && entry.db) {
+          if (sharedDbs.get(key) === entry) sharedDbs.delete(key)
+          const orphan = entry.db; entry.db = null
+          try { orphan.close() } catch (e) { log.warn('sqlite', e); /* ignore */ }
+        }
+        throw new Error(bi('连接在打开期间已被关闭', 'Connection was closed while opening'))
+      }
+      this.db = db
+      this.invalidateMeta() // 重连/新引用不吃旧缓存
+    } catch (e) {
+      // 打开失败/打开期间被关：摘引用；无引用残留时清注册表，
+      // 不能把已 reject 的 ready 留在表里毒化后续 connect
+      if (this.shared === entry) { this.shared = null; this.db = null }
+      entry.refs.delete(this)
+      if (!entry.refs.size) {
+        if (sharedDbs.get(key) === entry) sharedDbs.delete(key)
+        if (entry.db) {
+          const db = entry.db; entry.db = null
+          try { db.close() } catch (err) { log.warn('sqlite', err); /* ignore */ }
+        }
+      }
+      throw e
+    }
   }
 
   async close(): Promise<void> {
-    try { this.persist() } catch (e) { log.warn('sqlite', e); /* ignore */ }
-    try { this.db?.close() } catch (e) { log.warn('sqlite', e); /* ignore */ }
+    const entry = this.shared
+    this.shared = null
     this.db = null
+    if (!entry) return // 未连接/重复 close 不重复扣引用
+    entry.refs.delete(this)
+    if (entry.refs.size > 0) return // 非最后引用：不导出覆盖、不关共享实例，其余标签继续用
+    if (sharedDbs.get(entry.key) === entry) sharedDbs.delete(entry.key)
+    const db = entry.db
+    entry.db = null
+    if (!db) return // 还在打开中：connect 收尾发现已脱离引用后自行释放
+    // 最后引用才整库导出落盘（sql.js 无增量落盘）并释放实例
+    try { writeFileSync(entry.filePath, Buffer.from(db.export())) } catch (e) { log.warn('sqlite', e); /* ignore */ }
+    try { db.close() } catch (e) { log.warn('sqlite', e); /* ignore */ }
   }
 
   async ping(): Promise<boolean> { return !!this.db }
 
-  /** 写回磁盘（sql.js 在内存中操作） */
+  /**
+   * 写回磁盘（sql.js 在内存中操作，只能整库 export，无增量落盘）。
+   * 写的是共享实例，所有标签的已提交写都在里面，不会整库回滚别人的写。
+   * 显式事务未结束时 export 会报 busy/locked：此时推迟落盘（未提交数据
+   * 本就不该进文件），COMMIT/ROLLBACK/RELEASE 与最后引用 close 时补落盘；
+   * 其他落盘错误（磁盘满/无权限）照常抛出，不静默吞。
+   * 无论落盘成败都同步失效全部共享适配器的元数据/计数缓存，
+   * 否则其他标签在 TTL 内读到旧对象树/旧行数。
+   */
   private persist(): void {
     if (!this.db || !this.filePath) return
-    writeFileSync(this.filePath, Buffer.from(this.db.export()))
+    const entry = this.shared
+    try {
+      writeFileSync(entry?.filePath || this.filePath, Buffer.from(this.db.export()))
+    } catch (e: any) {
+      if (!/busy or locked/i.test(String(e?.message || e))) throw e
+      log.warn('sqlite', e) // 事务未结束，落盘推迟到事务结束/最后引用 close
+    } finally {
+      if (entry) { for (const peer of entry.refs) peer.invalidateMeta() }
+      else this.invalidateMeta()
+    }
   }
 
   /** 执行任意 SQL，返回列与行（DDL/DML 返回受影响行数） */
@@ -366,14 +501,17 @@ export class SqliteAdapter extends BaseAdapter {
     for (const r of rows) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
     const sqlText = `INSERT INTO ${q(table)} (${keys.map(q).join(',')}) VALUES (${keys.map(() => '?').join(',')})`
+    // SAVEPOINT 而非 BEGIN：共享实例下别的标签可能已开显式事务，
+    // BEGIN 会直接报错、ROLLBACK 会误回滚别人的事务；SAVEPOINT 两头都成立
+    const sp = `gewu_sp_${++savepointSeq}`
     try {
-      this.run0('BEGIN')
+      this.run0(`SAVEPOINT ${sp}`)
       for (const row of rows) this.run0(sqlText, keys.map(k => this.norm(row[k])))
-      this.run0('COMMIT')
+      this.run0(`RELEASE ${sp}`)
       this.persist()
       return { ok: true, message: bi(`已插入 ${rows.length} 行`, `Inserted ${rows.length} row(s)`) }
     } catch (e: any) {
-      try { this.run0('ROLLBACK') } catch (e) { log.warn('sqlite', e); /* ignore */ }
+      try { this.run0(`ROLLBACK TO ${sp}`); this.run0(`RELEASE ${sp}`) } catch (e) { log.warn('sqlite', e); /* ignore */ }
       return { ok: false, message: e?.message || String(e) }
     }
   }
@@ -464,13 +602,15 @@ export class SqliteAdapter extends BaseAdapter {
         if (!ix.columns.length || !ix.columns.every(c => nextNames.has(c))) continue
         stmts.push(`CREATE ${ix.unique ? 'UNIQUE ' : ''}INDEX ${q(ix.name)} ON ${q(table)} (${ix.columns.map(q).join(', ')})`)
       }
+      // 同 insertMany：SAVEPOINT 兼容别的标签已开的显式事务，不误回滚
+      const sp = `gewu_sp_${++savepointSeq}`
       try {
         this.run0('PRAGMA foreign_keys = OFF')
-        this.run0('BEGIN')
+        this.run0(`SAVEPOINT ${sp}`)
         for (const s of stmts) this.run0(s)
-        this.run0('COMMIT')
+        this.run0(`RELEASE ${sp}`)
       } catch (e: any) {
-        try { this.run0('ROLLBACK') } catch (e) { log.warn('sqlite', e); /* ignore */ }
+        try { this.run0(`ROLLBACK TO ${sp}`); this.run0(`RELEASE ${sp}`) } catch (e) { log.warn('sqlite', e); /* ignore */ }
         throw e
       } finally {
         try { this.run0('PRAGMA foreign_keys = ON') } catch (e) { log.warn('sqlite', e); /* ignore */ }

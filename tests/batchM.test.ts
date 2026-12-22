@@ -18,12 +18,12 @@ const src = (p: string) => readFileSync(join(process.cwd(), p), 'utf8')
 const bi = (zh: string) => zh
 
 test('M9 LIKE 转义 + ESCAPE，类型强转，Mongo 变体', () => {
-  assert.equal(escapeLikeLiteral('50%_x\\y'), '50\\%\\_x\\\\y')
-  assert.equal(likePatternFor('contains', '50%_x'), '%50\\%\\_x%')
+  assert.equal(escapeLikeLiteral('50%_x\\y!z[w'), '50!%!_x\\y!!z![w') // U-05：ESCAPE '!'，反斜杠普通字符
+  assert.equal(likePatternFor('contains', '50%_x'), '%50!%!_x%')
   const r = buildWhere([{ field: 'name', op: 'contains', value: '50%_x' }],
     { quote: n => `"${n}"`, ph: () => '?' })
-  assert.deepEqual(r.params, ['%50\\%\\_x%'])
-  assert.match(r.sql, /ESCAPE/)
+  assert.deepEqual(r.params, ['%50!%!_x%'])
+  assert.match(r.sql, /ESCAPE '!'/)
   const typed = buildWhere([{ field: 'id', op: '=', value: '42' }, { field: 'ok', op: '=', value: 'true' }],
     { quote: n => `"${n}"`, ph: i => `$${i + 1}`, columnTypes: { id: 'bigint', ok: 'boolean' } })
   assert.deepEqual(typed.params, [42, true])

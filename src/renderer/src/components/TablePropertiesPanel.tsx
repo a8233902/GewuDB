@@ -5,6 +5,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { highlightDdl, markMatches } from '../tableHover'
 import type { TableProperties } from '@shared/types'
 import { EmptyState } from './EmptyState'
+import { useStore } from '../store/useStore'
 
 /**
  * 表属性右侧面板（参考 DBX 的表信息面板组织方式，用 GewuDB 风格重写）：
@@ -106,21 +107,41 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
+  // 拉取序号：结构变更后重取与手动刷新并发时，只认最后一趟，
+  // 旧趟（改结构前发起）后到不许把新 DDL 覆盖回旧结构（U-12）。
+  const loadSeqRef = useRef(0)
+  const dataRef = useRef<TableProperties | null>(null)
+  dataRef.current = data
+  const dataKeyRef = useRef('')
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
+    // 切换表时先清旧表数据，避免新表加载失败还挂着旧表 DDL
+    const key = `${connId}::${database}::${table}`
+    if (dataKeyRef.current !== key) { dataKeyRef.current = key; dataRef.current = null; setData(null) }
     setLoading(true)
     setError('')
     try {
-      setData(await window.api.meta.tableProperties(connId, database, table))
+      const next = await window.api.meta.tableProperties(connId, database, table)
+      if (loadSeqRef.current === seq) setData(next)
     } catch (e: any) {
-      setError(m(e?.message || String(e)))
+      // 已有数据时后台重取失败保留旧面板，不整页换成错误；无数据才报
+      if (loadSeqRef.current === seq && !dataRef.current) setError(m(e?.message || String(e)))
     } finally {
-      setLoading(false)
+      if (loadSeqRef.current === seq) setLoading(false)
     }
     // m 随语言变化，不作为依赖避免切语言重复请求
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId, database, table])
 
   useEffect(() => { void load() }, [load])
+  // U-12：设计器加列保存等结构变更经 DDL 广播 bump treeRefreshToken，
+  // 面板开着时跟着失效重取，DDL/字段/索引不再停在旧结构。
+  const treeRefreshToken = useStore(s => s.treeRefreshToken)
+  const firstTokenRef = useRef(treeRefreshToken)
+  useEffect(() => {
+    if (treeRefreshToken === firstTokenRef.current) return
+    void load()
+  }, [treeRefreshToken, load])
 
   const kw = q.trim().toLowerCase()
   const hit = (s: string) => !kw || s.toLowerCase().includes(kw)

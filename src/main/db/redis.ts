@@ -129,6 +129,11 @@ export class RedisAdapter extends BaseAdapter {
   /** 取 (用途, db) 对应连接，懒创建；建连即选库，之后永不切换 */
   private async clientFor(db: number, lane: 'meta' | 'query'): Promise<RedisClientType> {
     if (!this.baseOpts) throw new Error(bi('连接未建立', 'Not connected'))
+    // P2-3：session 标签的 meta 通道借 shared 的连接（按 db 共享），
+    // query 通道仍每标签独立（SELECT/MULTI/阻塞命令隔离，cancel 只杀自己的）
+    if (lane === 'meta' && this.role === 'session' && this.metaPeer instanceof RedisAdapter) {
+      return this.metaPeer.clientFor(db, 'meta')
+    }
     const key = `${lane}:${db}`
     const hit = this.clients.get(key)
     if (hit) { hit.lastUsed = Date.now(); return hit.client }
@@ -146,7 +151,9 @@ export class RedisAdapter extends BaseAdapter {
     // CLIENT ID 供 cancel 时精准 KILL（Redis 5+；旧版取不到则断开兜底）
     const id = await client.sendCommand(['CLIENT', 'ID']).then(v => Number(v) || null).catch(() => null)
     this.clients.set(key, { client, id, lastUsed: Date.now(), busy: false })
-    if (this.clients.size > MAX_CLIENTS) {
+    // session 角色只持有 query 通道连接，上限收紧；shared 维持原上限
+    const cap = this.role === 'session' ? 6 : MAX_CLIENTS
+    if (this.clients.size > cap) {
       const idle = [...this.clients.entries()]
         .filter(([k, v]) => k !== key && !v.busy)
         .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0]
@@ -374,8 +381,8 @@ export class RedisAdapter extends BaseAdapter {
     let error: string | undefined
     let stopped = false
 
-    const record = (line: string, cmd: string, reply: any, c0: number) => {
-      const shape = shapeRedisReply(cmd, reply)
+    const record = (line: string, cmd: string, reply: any, c0: number, args?: string[]) => {
+      const shape = shapeRedisReply(cmd, reply, args)
       if (shape.affected != null) affected += shape.affected
       const one = makeResult(shape.rows, c0, {
         maxRows: this.maxRowsLimit,
@@ -401,7 +408,7 @@ export class RedisAdapter extends BaseAdapter {
         settled.forEach((r, idx) => {
           const { line, args } = parsed[idx]
           const cmd = args[0].toUpperCase()
-          if (r.status === 'fulfilled') record(line, cmd, r.value, c0)
+          if (r.status === 'fulfilled') record(line, cmd, r.value, c0, args)
           else {
             const msg = r.reason?.message || String(r.reason)
             batches.push({ sql: line, ok: false, status: gen !== this.cancelGen ? 'cancelled' : 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
@@ -437,7 +444,7 @@ export class RedisAdapter extends BaseAdapter {
           this.queryInFlight = { key: entry?.key || `query:${db}`, client, id: entry?.id ?? null }
           try {
             const reply: any = await client.sendCommand(args as any, { returnBuffers: true } as any)
-            record(line, cmd, reply, c0)
+            record(line, cmd, reply, c0, args)
           } finally {
             this.queryInFlight = null
             if (entry && this.clients.get(entry.key)) this.clients.get(entry.key)!.busy = false

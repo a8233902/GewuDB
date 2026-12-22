@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react'
+﻿import React, { useEffect, useState } from 'react'
 import { Icon, dbGlyph, dbLabel } from './Icon'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
 import type { JobProgress, StructureDiffResult, StructureSyncItem, StructureSyncOptions, TableDiff } from '@shared/types'
+import { syncSelectionError } from '../refreshConsistency'
 
 const STATUS_META: Record<TableDiff['status'], { zh: string; en: string; cls: string }> = {
   missing: { zh: '目标缺失', en: 'Missing', cls: 'miss' },
@@ -37,18 +38,22 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
   const [jobId, setJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState<JobProgress | null>(null)
   const [items, setItems] = useState<StructureSyncItem[] | null>(null)
+  // U-11：校验/失败反馈放弹窗内可见处。此前只走状态栏 toast，
+  // 被弹窗遮挡看似点「开始比对」无反应（状态栏规范保留，不恢复浮层）。
+  const [formError, setFormError] = useState('')
 
   useEffect(() => window.api.onJobProgress(p => { if (jobId && p.jobId === jobId) setProgress(p) }), [jobId])
-  useEffect(() => { if (!sourceConn) return; void window.api.meta.databases(sourceConn).then(setDbs).catch(e => toast(m(e.message), 'err')) }, [sourceConn])
-  useEffect(() => { if (!targetConn) return; void window.api.meta.databases(targetConn).then(setTargetDbs).catch(e => toast(m(e.message), 'err')) }, [targetConn])
+  useEffect(() => { if (!sourceConn) return; void window.api.meta.databases(sourceConn).then(setDbs).catch(e => setFormError(m(e.message))) }, [sourceConn])
+  useEffect(() => { if (!targetConn) return; void window.api.meta.databases(targetConn).then(setTargetDbs).catch(e => setFormError(m(e.message))) }, [targetConn])
 
   const srcType = connections.find(c => c.id === sourceConn)?.type
   const dstType = connections.find(c => c.id === targetConn)?.type
   const presenceOnly = srcType === 'mongodb' || dstType === 'mongodb'
 
   const doCompare = async () => {
-    if (!sourceConn || !sourceDb || !targetConn || !targetDb) { toast(t('请选择源和目标连接、数据库'), 'err'); return }
-    if (sourceConn === targetConn && sourceDb === targetDb) { toast(t('源与目标不能是同一个库'), 'err'); return }
+    const invalid = syncSelectionError({ sourceConn, sourceDb, targetConn, targetDb })
+    if (invalid) { setFormError(t(invalid === 'same' ? '源与目标不能是同一个库' : '请选择源和目标连接、数据库')); return }
+    setFormError('')
     setBusy(true)
     try {
       const r = await window.api.structure.compare({ sourceConnId: sourceConn, sourceDatabase: sourceDb, targetConnId: targetConn, targetDatabase: targetDb })
@@ -57,12 +62,13 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
       setSelected(new Set(r.tables.filter(x => x.status === 'missing' || x.status === 'different').map(x => x.name)))
       setStep(1)
       toast(t('比对完成：{n} 处差异', { n: r.summary.missing + r.summary.extra + r.summary.different }), 'info')
-    } catch (e: any) { toast(t('比对失败：{msg}', { msg: m(e?.message) }), 'err') }
+    } catch (e: any) { setFormError(t('比对失败：{msg}', { msg: m(e?.message) })) }
     finally { setBusy(false) }
   }
 
   const start = async () => {
-    if (!selected.size) { toast(t('请至少选择一张表'), 'err'); return }
+    if (!selected.size) { setFormError(t('请至少选择一张表')); return }
+    setFormError('')
     setBusy(true)
     try {
       const id = await window.api.job.start({
@@ -73,8 +79,10 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
       })
       setJobId(id)
       setStep(2)
+      const p = await window.api.job.progress(id).catch(() => null)
+      if (p) setProgress(p)
       toast(t('任务已启动'), 'info')
-    } catch (e: any) { toast(m(e?.message), 'err') }
+    } catch (e: any) { setFormError(m(e?.message)) }
     finally { setBusy(false) }
   }
 
@@ -113,18 +121,21 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
             </React.Fragment>)}
           </div>
 
+          {(formError || (step === 0 && syncSelectionError({ sourceConn, sourceDb, targetConn, targetDb }) === 'same')) &&
+            <div className="msg err" role="alert">{formError || t('源与目标不能是同一个库')}</div>}
+
           {step === 0 && <>
             <div className="sync-two">
               <div>
                 <div className="form-section-title">{t('源（结构基准）')}</div>
                 <div className="field"><label>{t('连接')}</label>
-                  <select className="select" style={{ width: '100%' }} value={sourceConn} onChange={e => { setSourceConn(e.target.value); setSourceDb('') }}>
+                  <select className="select" style={{ width: '100%' }} value={sourceConn} onChange={e => { setSourceConn(e.target.value); setSourceDb(''); setFormError('') }}>
                     <option value="">{t('选择连接…')}</option>
                     {connections.map(c => <option key={c.id} value={c.id}>{dbGlyph[c.type]} {c.name} ({dbLabel[c.type]})</option>)}
                   </select>
                 </div>
                 <div className="field"><label>{t('数据库')}</label>
-                  <select className="select" style={{ width: '100%' }} value={sourceDb} onChange={e => setSourceDb(e.target.value)}>
+                  <select className="select" style={{ width: '100%' }} value={sourceDb} onChange={e => { setSourceDb(e.target.value); setFormError('') }}>
                     <option value="">{t('选择数据库…')}</option>
                     {dbs.map(db => <option key={db} value={db}>{db}</option>)}
                   </select>
@@ -133,13 +144,13 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
               <div>
                 <div className="form-section-title">{t('目标（被同步方）')}</div>
                 <div className="field"><label>{t('连接')}</label>
-                  <select className="select" style={{ width: '100%' }} value={targetConn} onChange={e => { setTargetConn(e.target.value); setTargetDb('') }}>
+                  <select className="select" style={{ width: '100%' }} value={targetConn} onChange={e => { setTargetConn(e.target.value); setTargetDb(''); setFormError('') }}>
                     <option value="">{t('选择连接…')}</option>
                     {connections.map(c => <option key={c.id} value={c.id}>{dbGlyph[c.type]} {c.name} ({dbLabel[c.type]})</option>)}
                   </select>
                 </div>
                 <div className="field"><label>{t('数据库')}</label>
-                  <select className="select" style={{ width: '100%' }} value={targetDb} onChange={e => setTargetDb(e.target.value)}>
+                  <select className="select" style={{ width: '100%' }} value={targetDb} onChange={e => { setTargetDb(e.target.value); setFormError('') }}>
                     <option value="">{t('选择数据库…')}</option>
                     {targetDbs.map(db => <option key={db} value={db}>{db}</option>)}
                   </select>

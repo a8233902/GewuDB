@@ -13,6 +13,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import type { SortKey } from '@shared/types'
 import { rememberExportFormat } from './ExportFormatMenu'
 import { EmptyState } from './EmptyState'
+import { tablePagingView } from '@shared/tablePaging'
 
 type Props = {
   columns: string[]
@@ -22,6 +23,8 @@ type Props = {
   readOnlyWhy?: string
   /** total 为估算值：底栏标「约」（组D 15c） */
   totalEstimated?: boolean
+  /** 估算探页已证实的空页边界（U-18）：该页不存在，下一页不再放行探页 */
+  provenEmptyPage?: number | null
   /** 表数据模式下的上下文 */
   ctx?: { connId: string; database: string; table: string }
   total?: number
@@ -297,7 +300,7 @@ const GridRow = React.memo(function GridRow(props: GridRowProps) {
   )
 })
 
-export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, totalEstimated, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, columnCommentMap, onCellPatched, durationMs, stageEdits, onRefresh, onRowsCommitted, onSeamlessRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onExport }: Props) {
+export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, totalEstimated, provenEmptyPage, ctx, total, page = 1, pageSize = 100, sorts, filterFields, onPage, onSortsChange, onChanged, virtual, tableName, view, onView, onActiveCell, bottomSlot, columnTypeMap, columnCommentMap, onCellPatched, durationMs, stageEdits, onRefresh, onRowsCommitted, onSeamlessRefresh, rowOffset, hideStatus, onPendingCount, singleHeader, onPendingSql, cornerSlot, onEditingDirty, onExport }: Props) {
   // 只订阅用到的两个设置字段（性能组 10）：此前订阅整个 settings，
   // 改主题/语言/字号等任意设置都会重渲染每个挂载网格的全部单元格
   const { showRowNumbers, gridZebra, toast } = useStore(useShallow(s => ({
@@ -2081,7 +2084,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     toast(res.ok ? t('已导出 {n} 行', { n: rows.length.toLocaleString() }) : res.message, res.ok ? 'ok' : 'err')
   }
 
-  const pages = total != null ? Math.max(1, Math.ceil(total / pageSize)) : 1
+  // U-18：估算总数不 ceil 生成空末页（满页可探下一页）；真实总数原逻辑
+  const paging = total != null
+    ? tablePagingView({ total, totalEstimated, page, pageSize, rowCount: sourceRows.length, provenEmptyPage })
+    : null
+  const pages = paging?.totalPages ?? 1
 
   /* —— 行 memo 接线（性能组 4）：派生集合按行分组，事件走 ref 转发保持引用恒定 —— */
   const selectedRowSet = useMemo(() => new Set(selectedRows), [selectedRows])
@@ -2276,8 +2283,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         <button className="btn ghost icon" disabled={page <= 1} onClick={() => void goPage(1)} title={t('首页')}><Icon name="skipStart" size={15} /></button>
         <button className="btn ghost icon" disabled={page <= 1} onClick={() => void goPage(page - 1)} title={t('上一页')}><Icon name="chevronLeft" size={15} /></button>
         <span className="rec-pos" title={totalEstimated ? t('总行数为估算值，与实际行数可能有偏差') : undefined}>{t('第 {i} 条记录（共 {n} 条）', { i: ((page - 1) * pageSize + 1).toLocaleString(), n: (totalEstimated ? t('约 {n}', { n: total.toLocaleString() }) : total.toLocaleString()) })}</span>
-        <button className="btn ghost icon" disabled={page >= pages} onClick={() => void goPage(page + 1)} title={t('下一页')}><Icon name="chevron" size={15} /></button>
-        <button className="btn ghost icon" disabled={page >= pages} onClick={() => void goPage(pages)} title={t('末页')}><Icon name="skipEnd" size={15} /></button>
+        <button className="btn ghost icon" disabled={!paging?.canNext} onClick={() => void goPage(page + 1)} title={t('下一页')}><Icon name="chevron" size={15} /></button>
+        <button className="btn ghost icon" disabled={!paging?.canLast} onClick={() => void goPage(paging?.lastPage ?? pages)} title={t('末页')}><Icon name="skipEnd" size={15} /></button>
         <span className="rec-pages">{t('第 {p} / {pages} 页', { p: page, pages })}</span>
         {!readOnly && ctx && <span className="mtb-sep" />}
         <div className="spacer" style={{ flex: 1 }} />

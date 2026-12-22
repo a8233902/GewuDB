@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   ConnectionConfig, DbObject, TableMeta, QueryResult, DataQueryOptions, DataPageResult, RowKey,
   ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo, TableProperties,
   FilterCondition
@@ -17,6 +17,25 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 
 /** 查询执行选项：paged = 查询窗口离散分页取一页（offset + limit=每页行数） */
 export interface QueryExecOptions { paged?: boolean; offset?: number; limit?: number; timeoutMs?: number; capRows?: boolean }
+
+/**
+ * 适配器角色（P2-3 连接池放大修复）：
+ * - shared：每连接一条，持有元数据池（对象树/分页/DDL/网格 DML/COUNT 借连接），
+ *   同时保留自己的会话连接供作业（导入事务/还原 USE 等）使用；
+ * - session：每查询标签一条，只持有会话物理连接（事务/USE/#temp/@变量隔离），
+ *   元数据通道经 metaPeer 借 shared 的池，不再每标签复制一整套池；
+ * - standalone：测试连接/独立使用，行为与旧版一致（会话 + 元数据池齐全）。
+ */
+export type AdapterRole = 'shared' | 'session' | 'standalone'
+export interface AdapterOptions { role?: AdapterRole; metaPeer?: BaseAdapter }
+
+/** COUNT 执行通道：meta = 共享元数据池逐请求借一条连接（多标签并行、库上下文随借随设）；
+ *  session = 标签会话串行（依赖 USE/#temp/@变量/未提交事务时必须）。 */
+export interface CountOptions {
+  lane?: 'meta' | 'session'
+  /** 驱动把「只取消这一次 COUNT」的入口注册回来，主进程按标签生成号调用 */
+  registerCancel?: (cancel: () => Promise<void> | void) => void
+}
 export type { QueryPagePlan }
 
 /** 表维护结果：执行的语句 + 数据库回显的结果行（界面直接展示，不再只闪一行提示） */
@@ -64,7 +83,17 @@ export abstract class BaseAdapter {
   /** 最近一次执行的 SQL（供错误定位与 DDL 预览） */
   protected lastSql: string[] = []
 
-  constructor(protected cfg: ConnectionConfig) {}
+  readonly role: AdapterRole
+  /** session 角色借用的 shared 适配器（只借元数据池，绝不借会话连接） */
+  protected metaPeer: BaseAdapter | null
+
+  constructor(protected cfg: ConnectionConfig, opts?: AdapterOptions) {
+    this.role = opts?.role || 'standalone'
+    this.metaPeer = opts?.metaPeer || null
+  }
+
+  /** shared 适配器被重建时，主进程把存量标签会话的元数据借用指向新池 */
+  setMetaPeer(peer: BaseAdapter | null): void { this.metaPeer = peer }
 
   /** 由主进程在设置变更时下发（0 表示不限制） */
   setMaxRows(n: number): void {
@@ -86,9 +115,10 @@ export abstract class BaseAdapter {
 
   // ——— M14 draining：在途计数 + 断连等待 ———
   private inFlight = 0
+  private leases = 0
   private draining = false
   private drainWaiters: Array<() => void> = []
-  get busyCount(): number { return this.inFlight }
+  get busyCount(): number { return this.inFlight + this.leases }
   get isDraining(): boolean { return this.draining }
 
   private trackAls = new AsyncLocalStorage<boolean>()
@@ -98,14 +128,32 @@ export abstract class BaseAdapter {
     this.inFlight++
     try { return await this.trackAls.run(true, fn) } finally {
       this.inFlight--
-      if (this.inFlight === 0) { const w = this.drainWaiters; this.drainWaiters = []; w.forEach(f => f()) }
+      if (this.inFlight === 0 && this.leases === 0) { const w = this.drainWaiters; this.drainWaiters = []; w.forEach(f => f()) }
     }
   }
 
-  /** 标记 draining：拒绝新工作，等在途完成（上限 timeoutMs）后关闭，不再半路掐断 */
+  /**
+   * 作业租约：长作业（导入/还原/传输等）批次之间 inFlight 会归零，
+   * 没有租约时断连/换适配器会在批次间把连接关掉，下一批撞 closed state
+   * （六类作业同根之一）。租约持有期间 drainAndClose 不关闭，
+   * 租约上下文内的调用也不被 draining 拒绝。
+   */
+  async withLease<T>(fn: () => Promise<T>): Promise<T> {
+    this.leases++
+    try { return await this.trackAls.run(true, fn) } finally {
+      this.leases--
+      if (this.inFlight === 0 && this.leases === 0) { const w = this.drainWaiters; this.drainWaiters = []; w.forEach(f => f()) }
+    }
+  }
+
+  /** 标记 draining：拒绝新工作，等在途与作业租约完成后再关闭，不再半路掐断 */
   async drainAndClose(timeoutMs = 15000): Promise<void> {
     this.draining = true
-    if (this.inFlight > 0) {
+    if (this.leases > 0) {
+      // 作业租约不设超时强关：强关正是 closed state / 还原丢表的来源；
+      // 作业有终态与取消兜底，租约必然释放。
+      await new Promise<void>(res => this.drainWaiters.push(res))
+    } else if (this.inFlight > 0) {
       await Promise.race([
         new Promise<void>(res => this.drainWaiters.push(res)),
         new Promise<void>(res => setTimeout(res, timeoutMs))
@@ -319,12 +367,13 @@ export abstract class BaseAdapter {
    * 上执行，返回还原原 LIMIT/TOP/OFFSET 语义后的总数；不可计数/执行失败返回
    * null，绝不抛错——总数只是分页 UI 的辅助信息，不能拖垮已经取回的查询结果。
    *
-   * 执行连接由主进程选择（爸爸决定自动 COUNT 保留）：普通 SELECT 走独立
-   * COUNT 连接与翻页并行，不占查询会话队列；依赖会话上下文（USE 当前库 /
+   * 执行连接由主进程选择（爸爸决定自动 COUNT 保留）：普通 SELECT 走共享
+   * 元数据池逐请求借连接与翻页并行（P2-4：不再每连接一条 COUNT 适配器
+   * 让多标签串行/串库），不占查询会话队列；依赖会话上下文（USE 当前库 /
    * #temp / @变量 / 未提交事务）的语句由 countNeedsSession + 会话状态跟踪
    * 判定后回落标签会话串行，换连接数错库/找不到临时表的问题不存在。
-   * 渲染层在首屏显示后异步发起（不挡首屏）；用户点「停止」时主进程
-   * 同时取消会话与独立 COUNT 连接，失败回落无总数。
+   * 渲染层在首屏显示后异步发起（不挡首屏）；用户点「停止」时主进程按
+   * 标签生成号只取消该标签这一次 COUNT，旧结果丢弃，失败回落无总数。
    *
    * 经 this.query 执行且不传 paged opts：COUNT 只回 1 行，不会递归分页；
    * database 与原查询一致，保证 USE/search_path 上下文相同。
@@ -333,8 +382,29 @@ export abstract class BaseAdapter {
     return (await this.countQueryRowsDetailed(sql, database, timeoutMs)).total
   }
 
+  /**
+   * meta 通道 COUNT 的驱动实现：从共享元数据池逐请求借一条物理连接，
+   * 在借来的连接上设库上下文（USE/search_path）后执行，归还前复位/销毁。
+   * 多标签因此真正并行（池大小即并发上限，超限在池队列排队），
+   * 一标签的 USE 不会串到另一标签，取消也只杀这一次请求。
+   * 默认回落会话通道（SQLite 等无池方言）；mysql/mssql/postgres 覆盖。
+   * 返回 COUNT 首行首列的原始值。
+   */
+  protected async countQueryFresh(
+    sql: string, database: string | undefined, timeoutMs: number,
+    _registerCancel?: CountOptions['registerCancel']
+  ): Promise<any> {
+    const r = await this.query(sql, database, { timeoutMs })
+    const row = (r.rows || [])[0] as Record<string, any> | undefined
+    if (!row || typeof row !== 'object') return undefined
+    const firstCol = r.columns?.[0]
+    return firstCol != null && firstCol in row ? row[firstCol] : Object.values(row)[0]
+  }
+
   /** 同上，但把失败原因带出来：末页/「计算总数」失败必须明示，不能静默当未知 */
-  async countQueryRowsDetailed(sql: string, database?: string, timeoutMs = 0): Promise<{ total: number | null; error?: string }> {
+  async countQueryRowsDetailed(
+    sql: string, database?: string, timeoutMs = 0, opts?: CountOptions
+  ): Promise<{ total: number | null; error?: string }> {
     if (!this.pagingDialect) {
       return { total: null, error: bi('该数据库类型不支持对查询结果计算总数', 'Counting rows is not supported for this database type') }
     }
@@ -343,13 +413,20 @@ export abstract class BaseAdapter {
       return { total: null, error: bi('该语句不可安全计算总数（锁读/INTO/副作用/多语句等），总页数未知', 'This statement cannot be counted safely (locking/INTO/side effects/multi-statement); total pages unknown') }
     }
     try {
-      const r = await this.query(plan.sql, database, { timeoutMs })
-      const row = (r.rows || [])[0] as Record<string, any> | undefined
-      if (!row || typeof row !== 'object') {
+      // meta 通道走共享池借连接（并行、不串库、单请求取消）；session 通道
+      // 保持旧语义在本会话串行。track 让 drain/空闲回收看得见在途 COUNT。
+      const raw = opts?.lane === 'meta'
+        ? await this.track(() => this.countQueryFresh(plan.sql, database, timeoutMs, opts.registerCancel))
+        : await (async () => {
+            const r = await this.query(plan.sql, database, { timeoutMs })
+            const row = (r.rows || [])[0] as Record<string, any> | undefined
+            if (!row || typeof row !== 'object') return undefined
+            const firstCol = r.columns?.[0]
+            return firstCol != null && firstCol in row ? row[firstCol] : Object.values(row)[0]
+          })()
+      if (raw === undefined) {
         return { total: null, error: bi('计算总数失败：COUNT 未返回结果', 'Failed to count rows: COUNT returned no result') }
       }
-      const firstCol = r.columns?.[0]
-      const raw = firstCol != null && firstCol in row ? row[firstCol] : Object.values(row)[0]
       const n = typeof raw === 'bigint' ? Number(raw) : Number(raw)
       if (!Number.isFinite(n) || n < 0) {
         return { total: null, error: bi('计算总数失败：COUNT 返回值不合法', 'Failed to count rows: invalid COUNT value') }
@@ -385,44 +462,44 @@ export abstract class BaseAdapter {
   }
 
   // DDL 包装：无论成功或中途失败都全清（多语句 DDL 可能已部分生效）
-  async createDatabase(name: string): Promise<void> { try { await this.createDatabaseFresh(name) } finally { this.invalidateMeta() } }
-  async dropDatabase(name: string): Promise<void> { try { await this.dropDatabaseFresh(name) } finally { this.invalidateMeta() } }
-  async createObject(database: string, kind: string, name: string): Promise<void> { try { await this.createObjectFresh(database, kind, name) } finally { this.invalidateMeta() } }
-  async dropObject(database: string, kind: string, name: string): Promise<void> { try { await this.dropObjectFresh(database, kind, name) } finally { this.invalidateMeta() } }
-  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> { try { await this.renameObjectFresh(database, kind, oldName, newName) } finally { this.invalidateMeta() } }
-  async truncateObject(database: string, kind: string, name: string): Promise<void> { try { await this.truncateObjectFresh(database, kind, name) } finally { this.invalidateMeta() } }
+  async createDatabase(name: string): Promise<void> { try { await this.track(() => this.createDatabaseFresh(name)) } finally { this.invalidateMeta() } }
+  async dropDatabase(name: string): Promise<void> { try { await this.track(() => this.dropDatabaseFresh(name)) } finally { this.invalidateMeta() } }
+  async createObject(database: string, kind: string, name: string): Promise<void> { try { await this.track(() => this.createObjectFresh(database, kind, name)) } finally { this.invalidateMeta() } }
+  async dropObject(database: string, kind: string, name: string): Promise<void> { try { await this.track(() => this.dropObjectFresh(database, kind, name)) } finally { this.invalidateMeta() } }
+  async renameObject(database: string, kind: string, oldName: string, newName: string): Promise<void> { try { await this.track(() => this.renameObjectFresh(database, kind, oldName, newName)) } finally { this.invalidateMeta() } }
+  async truncateObject(database: string, kind: string, name: string): Promise<void> { try { await this.track(() => this.truncateObjectFresh(database, kind, name)) } finally { this.invalidateMeta() } }
   async copyTable(database: string, table: string, newName: string, withData: boolean, targetDb?: string): Promise<string[]> {
-    try { return await this.copyTableFresh(database, table, newName, withData, targetDb) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.copyTableFresh(database, table, newName, withData, targetDb)) } finally { this.invalidateMeta() }
   }
   async maintainTable(database: string, table: string, op: string): Promise<MaintainResult> {
-    try { return await this.maintainTableFresh(database, table, op) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.maintainTableFresh(database, table, op)) } finally { this.invalidateMeta() }
   }
   async createTableWithColumns(database: string, table: string, columns: ColumnDef[]): Promise<string[]> {
-    try { return await this.createTableWithColumnsFresh(database, table, columns) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.createTableWithColumnsFresh(database, table, columns)) } finally { this.invalidateMeta() }
   }
   async alterTable(database: string, table: string, plan: TableDesignPlan): Promise<string[]> {
-    try { return await this.alterTableFresh(database, table, plan) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.alterTableFresh(database, table, plan)) } finally { this.invalidateMeta() }
   }
   async createIndex(database: string, table: string, index: IndexMeta): Promise<string> {
-    try { return await this.createIndexFresh(database, table, index) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.createIndexFresh(database, table, index)) } finally { this.invalidateMeta() }
   }
   async dropIndex(database: string, table: string, name: string): Promise<string> {
-    try { return await this.dropIndexFresh(database, table, name) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.dropIndexFresh(database, table, name)) } finally { this.invalidateMeta() }
   }
   async addCheck(database: string, table: string, name: string, expression: string): Promise<string> {
-    try { return await this.addCheckFresh(database, table, name, expression) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.addCheckFresh(database, table, name, expression)) } finally { this.invalidateMeta() }
   }
   async dropCheck(database: string, table: string, name: string): Promise<string> {
-    try { return await this.dropCheckFresh(database, table, name) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.dropCheckFresh(database, table, name)) } finally { this.invalidateMeta() }
   }
   async setPartition(database: string, table: string, sql: string): Promise<string> {
-    try { return await this.setPartitionFresh(database, table, sql) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.setPartitionFresh(database, table, sql)) } finally { this.invalidateMeta() }
   }
   async addForeignKey(database: string, table: string, fk: ForeignKeyMeta): Promise<string> {
-    try { return await this.addForeignKeyFresh(database, table, fk) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.addForeignKeyFresh(database, table, fk)) } finally { this.invalidateMeta() }
   }
   async dropForeignKey(database: string, table: string, name: string): Promise<string> {
-    try { return await this.dropForeignKeyFresh(database, table, name) } finally { this.invalidateMeta() }
+    try { return await this.track(() => this.dropForeignKeyFresh(database, table, name)) } finally { this.invalidateMeta() }
   }
 
   /** 标识符引用字符（MySQL 用反引号，其余用双引号） */

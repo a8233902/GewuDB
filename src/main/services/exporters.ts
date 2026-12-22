@@ -1,4 +1,4 @@
-import { writeFileSync, createWriteStream } from 'node:fs'
+import { writeFileSync, createWriteStream, existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { neutralizeSpreadsheetFormula, binaryText } from '../../shared/security'
 import { sqlLiteral, cellTextForWidth as cellText } from './valueLiteral'
@@ -65,9 +65,10 @@ function excelSerialOf(parts: { y: number; mo: number; d: number; h: number; mi:
  * 而不是纯文本——这样在 Excel 里能排序、筛选、按日期格式显示。
  * DATE 列用 yyyy-mm-dd，DATETIME 列用 yyyy-mm-dd hh:mm:ss；无法识别/带时区的值保持文本。
  */
-export function applyExcelTemporalCells(XLSX: any, ws: any, rows: Array<Record<string, any>>, columnTypes?: Record<string, string>, rowOffset = 0): void {
+export function applyExcelTemporalCells(XLSX: any, ws: any, rows: Array<Record<string, any>>, columnTypes?: Record<string, string>, rowOffset = 0, headerCols?: string[]): void {
   if (!columnTypes || !rows.length) return
-  const cols = Object.keys(rows[0] || {})
+  // 列序必须与表头一致：异构行取列名并集，分片建表时由调用方传全表并集
+  const cols = headerCols?.length ? headerCols : unionColumns(rows)
   cols.forEach((col, c) => {
     const kind = excelTemporalKind(columnTypes[col])
     if (!kind) return
@@ -120,7 +121,7 @@ export function writeRowsToFile(filePath: string, rows: Array<Record<string, any
 
 /** 列宽按内容自适应（中文按 2 个字符宽算），并给表头挂上筛选箭头 */
 function applyLayout(XLSX: any, ws: any, data: Array<Record<string, any>>): void {
-  const cols = Object.keys(data[0] || {})
+  const cols = unionColumns(data)
   if (!cols.length) return
   ws['!cols'] = cols.map(c => {
     let w = displayWidth(c)
@@ -215,8 +216,9 @@ function toMarkdown(rows: Array<Record<string, any>>, title: string): string {
  * 旧 writeRowsToFile 全同步：10 万行 xlsx 在主进程冻结数秒，期间所有 IPC 无响应。
  * 新路径：文本格式分片序列化 + createWriteStream 流式落盘，每片后 setImmediate
  * 让出事件循环；xlsx 分片建表，大表再把「建表+压缩写出」整体放进 worker_thread
- * （行数据分片 postMessage，避免一次性结构化克隆阻塞主进程），worker 不可用
- * （如 asar 内 require 失败）时自动回落分片建表 + 异步写文件。 */
+ * （行数据分片 postMessage，避免一次性结构化克隆阻塞主进程）。worker 失败
+ * 直接抛错让调用方明示，不再静默回落主进程同步写把界面卡死（P1-1）；
+ * 打包后 xlsx 经 asarUnpack 解包，worker 按解包路径 require。 */
 
 const EXPORT_CHUNK = 2000
 /** 超过该行数 xlsx 走 worker；小表 worker 启动/克隆开销不划算 */
@@ -282,13 +284,17 @@ async function* textChunks(rows: Array<Record<string, any>>, format: string, tab
 async function buildWorkbookChunked(XLSX: any, rows: Array<Record<string, any>>, tableName: string, columnTypes?: Record<string, string>): Promise<any> {
   const wb = XLSX.utils.book_new()
   const ws: any = {}
+  // 表头固定为全表列名并集：只按首行/首片定表头会丢掉后出现字段、错位后续片
+  const cols = unionColumns(rows)
   if (!rows.length) {
     XLSX.utils.sheet_add_json(ws, [], { cellDates: true })
   }
   for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
     const part = rows.slice(i, i + EXPORT_CHUNK)
-    XLSX.utils.sheet_add_json(ws, part, i === 0 ? { cellDates: true } : { cellDates: true, skipHeader: true, origin: i + 1 })
-    applyExcelTemporalCells(XLSX, ws, part, columnTypes, i)
+    XLSX.utils.sheet_add_json(ws, part, i === 0
+      ? { cellDates: true, header: cols }
+      : { cellDates: true, header: cols, skipHeader: true, origin: i + 1 })
+    applyExcelTemporalCells(XLSX, ws, part, columnTypes, i, cols)
     await yieldLoop()
   }
   applyLayout(XLSX, ws, rows)
@@ -298,8 +304,9 @@ async function buildWorkbookChunked(XLSX: any, rows: Array<Record<string, any>>,
 
 /**
  * worker 内执行的 xlsx 导出代码（eval 注入，避免打包后 worker 文件路径问题）。
- * 日期单元格转换逻辑与 applyExcelTemporalCells 等价（worker 无法 import 本模块，
- * 故内嵌一份精简实现；改时间列规则时两处同步）。
+ * worker 无法 import 本模块，unionColumns 与日期单元格转换都内嵌一份等价实现
+ * （改列并集/时间列规则时两处同步）；此前漏内嵌 unionColumns，worker 必失败
+ * 再静默回落主进程同步写（P1-1）。
  */
 const XLSX_WORKER_CODE = `
 const { parentPort, workerData } = require('node:worker_threads')
@@ -341,12 +348,22 @@ parentPort.on('message', m => {
       if (y > 1900 || (y === 1900 && mo >= 3)) serial += 1
       return serial
     }
+    const unionColumns = rs => {
+      const seen = new Set(); const out = []
+      for (const r of rs || []) {
+        if (!r || typeof r !== 'object') continue
+        for (const k of Object.keys(r)) if (!seen.has(k)) { seen.add(k); out.push(k) }
+      }
+      return out
+    }
     const cols = unionColumns(rows)
     const temporal = cols.map(c => workerData.columnTypes ? kindOf(workerData.columnTypes[c]) : null)
     if (!rows.length) XLSX.utils.sheet_add_json(ws, [], { cellDates: true })
     for (let i = 0; i < rows.length; i += CH) {
       const part = rows.slice(i, i + CH)
-      XLSX.utils.sheet_add_json(ws, part, i === 0 ? { cellDates: true } : { cellDates: true, skipHeader: true, origin: i + 1 })
+      XLSX.utils.sheet_add_json(ws, part, i === 0
+        ? { cellDates: true, header: cols }
+        : { cellDates: true, header: cols, skipHeader: true, origin: i + 1 })
       cols.forEach((c, ci) => {
         const kind = temporal[ci]; if (!kind) return
         const fmt = kind === 'date' ? 'yyyy-mm-dd' : 'yyyy-mm-dd hh:mm:ss'
@@ -369,6 +386,20 @@ parentPort.on('message', m => {
 })
 `
 
+/**
+ * 打包后 worker 里 require 的 xlsx 路径：worker_thread 读不了 asar 内的模块，
+ * xlsx 已在 package.json build.asarUnpack 解包，主进程 require.resolve 给出的
+ * app.asar 路径要换成 app.asar.unpacked 的真实文件路径；开发/测试环境无 asar
+ * 段或解包文件不存在时原样返回。
+ */
+export function unpackAsarPath(p: string, exists: (candidate: string) => boolean = existsSync): string {
+  const marker = `${p.includes('\\') ? '\\' : '/'}app.asar${p.includes('\\') ? '\\' : '/'}`
+  const at = p.indexOf(marker)
+  if (at < 0) return p
+  const candidate = p.slice(0, at) + marker.replace('app.asar', 'app.asar.unpacked') + p.slice(at + marker.length)
+  return exists(candidate) ? candidate : p
+}
+
 async function writeXlsxInWorker(filePath: string, rows: Array<Record<string, any>>, tableName: string, columnTypes?: Record<string, string>): Promise<void> {
   const { Worker } = await import('node:worker_threads')
   const XLSX = require('xlsx')
@@ -378,15 +409,19 @@ async function writeXlsxInWorker(filePath: string, rows: Array<Record<string, an
   const worker = new Worker(XLSX_WORKER_CODE, {
     eval: true,
     workerData: {
-      xlsxPath: require.resolve('xlsx'), filePath, sheet: sheetName(tableName),
+      xlsxPath: unpackAsarPath(require.resolve('xlsx')), filePath, sheet: sheetName(tableName),
       columnTypes: columnTypes || null, cols: probe['!cols'] || null, autofilter: probe['!autofilter'] || null
     }
   })
   try {
     const done = new Promise<void>((res, rej) => {
-      worker.once('message', (m: any) => m?.ok ? res() : rej(new Error(m?.error || 'xlsx worker failed')))
-      worker.once('error', rej)
-      worker.once('exit', code => { if (code !== 0) rej(new Error(`xlsx worker exit ${code}`)) })
+      let settled = false
+      const ok = () => { if (!settled) { settled = true; res() } }
+      const fail = (e: Error) => { if (!settled) { settled = true; rej(e) } }
+      worker.once('message', (m: any) => m?.ok ? ok() : fail(new Error(m?.error || 'xlsx worker failed')))
+      worker.once('error', fail)
+      // 没收到结果就退出（哪怕退出码 0）也是失败，不能让导出永远挂着
+      worker.once('exit', code => fail(new Error(`xlsx worker exit ${code}`)))
     })
     // 分片发送：一次性 postMessage 10 万行结构化克隆会阻塞主进程数百 ms
     for (let i = 0; i < rows.length; i += EXPORT_CHUNK) {
@@ -419,10 +454,16 @@ export async function writeRowsToFileAsync(filePath: string, rows: Array<Record<
     await streamTextChunks(filePath, textChunks(data, kind, tableName, dialect))
     return
   }
-  for (let i = 0; i < data.length; i++) data[i] = neutralizeRow(data[i])
+  for (let i = 0; i < data.length; i += EXPORT_CHUNK) {
+    const end = Math.min(data.length, i + EXPORT_CHUNK)
+    for (let j = i; j < end; j++) data[j] = neutralizeRow(data[j])
+    if (end < data.length) await yieldLoop()
+  }
   if (data.length >= XLSX_WORKER_MIN_ROWS) {
-    try { await writeXlsxInWorker(filePath, data, tableName, columnTypes); return }
-    catch { /* worker 不可用（如 asar 内 require 失败）回落进程内分片建表 */ }
+    // 大表只走 worker：失败直接抛错由调用方明示，不静默回落主进程
+    // 分片建表 + 同步压缩写出（10 万行冻结 1.6–1.9s，P1-1）
+    await writeXlsxInWorker(filePath, data, tableName, columnTypes)
+    return
   }
   const XLSX = require('xlsx')
   const wb = await buildWorkbookChunked(XLSX, data, tableName, columnTypes)

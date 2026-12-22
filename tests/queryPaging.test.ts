@@ -563,9 +563,12 @@ test('深分页延迟关联：单表有主键走内层扫主键，无主键/浅�
   assert.equal(parseSimpleTableSelect('SELECT * FROM t ORDER BY RAND()', 'mysql'), null)
 })
 
-test('契约：COUNT 独立连接并行、翻页队列分离、取页批量化', () => {
+test('契约：COUNT 共享池借连接并行、翻页队列分离、取页批量化', () => {
   const mainProc = read('src/main/index.ts')
-  assert.ok(mainProc.includes('ensureCountAdapter'), 'COUNT 应走独立适配器')
+  // P2-4：旧每连接一条 COUNT 适配器让多标签串行/串库，已改为共享元数据池逐请求借连接
+  assert.ok(!mainProc.includes('ensureCountAdapter'), '不得恢复每连接 COUNT 适配器')
+  assert.ok(mainProc.includes("lane: 'meta'"), 'COUNT 应走共享池 meta 通道借连接')
+  assert.ok(mainProc.includes('supersedeCount'), 'COUNT 应有每标签生成号取代/取消')
   assert.ok(mainProc.includes('countNeedsSession'), '依赖会话的 COUNT 应回落串行')
   assert.ok(mainProc.includes('countInflight'), '停止应一并取消独立 COUNT')
   assert.ok(mainProc.includes('noteSessionStatements'), '事务/临时表状态应被跟踪')

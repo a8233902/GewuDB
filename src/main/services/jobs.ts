@@ -12,7 +12,7 @@ import { bi } from '../../shared/i18n'
 import { applySequenceStarts, createContext, generateRows, loadForeignRefs, recommendAll } from './generators'
 import { compareStructures, foreignKeyStatements, indexStatements, tablePlan } from './structure'
 import { stripSqlComments } from './restore'
-import { readTableFile, tsvChunks, xmlChunks, assertImportFileSize } from './tabular'
+import { readTableFileAsync, tsvChunks, xmlChunks, assertImportFileSize } from './tabular'
 import { streamTextChunks, writeRowBatchesToFile } from './exporters'
 import { isNb3Name, readNb3Meta, writeNb3FromBodyFile, streamBackupLines, readBackupBodyStreaming, type Nb3Entry, type Nb3Meta } from './nb3'
 import { sqlLiteral as sqlLiteralShared, cellText } from './valueLiteral'
@@ -91,15 +91,39 @@ function columnTypeMap(meta: { columns: Array<{ name: string; type: string }> } 
   return m
 }
 
-/** 推断列类型（导入建表用） */
-function inferType(values: any[], type: DbType): string {
-  const nonNull = values.filter(v => v !== null && v !== undefined && v !== '')
-  if (!nonNull.length) return type === 'mssql' ? 'NVARCHAR(255)' : 'VARCHAR(255)'
-  if (nonNull.every(v => typeof v === 'number' && Number.isInteger(v))) return 'BIGINT'
-  if (nonNull.every(v => typeof v === 'number')) return 'DECIMAL(18,4)'
-  if (nonNull.every(v => v instanceof Date || /^\d{4}-\d{2}-\d{2}/.test(String(v)))) return type === 'mssql' ? 'DATETIME2' : 'DATETIME'
-  if (nonNull.every(v => String(v).length <= 255)) return type === 'mssql' ? 'NVARCHAR(255)' : 'VARCHAR(255)'
+/** 推断列类型（导入建表用，P2-2 分块版）：全量扫描语义不变，每 5 万行让出事件循环 */
+async function inferTypeAsync(rows: Array<Record<string, any>>, column: string, type: DbType): Promise<string> {
+  let seen = false
+  let allInt = true
+  let allNum = true
+  let allDate = true
+  let allShort = true
+  for (let i = 0; i < rows.length; i++) {
+    const v = rows[i][column]
+    if (v !== null && v !== undefined && v !== '') {
+      seen = true
+      if (!(typeof v === 'number' && Number.isInteger(v))) allInt = false
+      if (typeof v !== 'number') allNum = false
+      if (!(v instanceof Date || /^\d{4}-\d{2}-\d{2}/.test(String(v)))) allDate = false
+      if (String(v).length > 255) allShort = false
+    }
+    if (i > 0 && i % 50000 === 0) await new Promise(r => setImmediate(r))
+  }
+  if (!seen) return type === 'mssql' ? 'NVARCHAR(255)' : 'VARCHAR(255)'
+  if (allInt) return 'BIGINT'
+  if (allNum) return 'DECIMAL(18,4)'
+  if (allDate) return type === 'mssql' ? 'DATETIME2' : 'DATETIME'
+  if (allShort) return type === 'mssql' ? 'NVARCHAR(255)' : 'VARCHAR(255)'
   return 'TEXT'
+}
+
+interface RestoreState {
+  fkOff: boolean
+  tx: boolean
+  stopped: boolean
+  backups: Map<string, { bak: string; kind: string }>
+  defs: Array<{ kind: string; name: string; def: string }>
+  adapter: BaseAdapter | null
 }
 
 export class JobEngine {
@@ -121,6 +145,7 @@ export class JobEngine {
 
   /** 追加一行 信息日志（`[BAK] ...`）并立即推送 */
   private lg(id: string, line: string, extra?: { rows?: number }): void {
+    if (this.last.get(id)?.done) return
     const arr = this.logsById.get(id) || []
     arr.push(line)
     // 日志上限 2000 行，防止长作业内存与 IPC 膨胀
@@ -161,6 +186,7 @@ export class JobEngine {
   /** 立刻把暂停/停止标志推给 UI（作业要等到当前表处理完才真正停下） */
   private flag(id: string, patch: { paused?: boolean; cancelled?: boolean }): void {
     const prev = this.last.get(id)
+    if (prev?.done) return
     const j = this.jobs.get(id)
     if (!prev || !j) return
     const prog: JobProgress = { ...prev, ...patch, logs: [...(this.logsById.get(id) || [])], startedAt: j.startedAt }
@@ -242,6 +268,7 @@ export class JobEngine {
     const id = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     this.jobs.set(id, { config: cfg, cancelled: false, paused: false, startedAt: Date.now() })
     this.logsById.set(id, [])
+    this.p(id, bi('准备中', 'Preparing'), 0, 1, cfg.name || '')
     // 异步执行，不阻塞 IPC
     void this.dispatch(id, cfg, getAdapter)
     return id
@@ -269,10 +296,16 @@ export class JobEngine {
 
   cancel(id: string): void {
     const j = this.jobs.get(id)
-    if (!j) return
+    if (!j || this.last.get(id)?.done) return
     j.cancelled = true
     j.paused = false
     this.flag(id, { cancelled: true, paused: false })
+    // 底层 await 若永不返回（死连接/驱动挂起），取消不能变僵尸胶囊：
+    // 宽限期后强制终态；dispatch 后续收尾被 p() 的终态守卫挡住，不会复活。
+    const timer = setTimeout(() => {
+      if (!this.last.get(id)?.done) this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true)
+    }, 15000)
+    timer.unref?.()
   }
 
   private last = new Map<string, JobProgress>()
@@ -280,6 +313,8 @@ export class JobEngine {
   private p(id: string, phase: string, current: number, total: number, message: string, done = false, error?: string): void {
     const j = this.jobs.get(id)
     const prev = this.last.get(id)
+    // 终态只发一次：强制取消终态后，底层晚到的进度/完成不得覆盖或复活作业
+    if (prev?.done) return
     const prog: JobProgress = {
       jobId: id, kind: j?.config.kind || 'query', phase, current, total, message, done, error,
       logs: [...(this.logsById.get(id) || [])],
@@ -295,7 +330,7 @@ export class JobEngine {
   /** 更新「已处理记录」计数（备份/还原时逐步累加，供信息日志展示） */
   private setRows(id: string, rows: number): void {
     const prev = this.last.get(id)
-    if (!prev) return
+    if (!prev || prev.done) return
     const j = this.jobs.get(id)
     const prog: JobProgress = { ...prev, rows, logs: [...(this.logsById.get(id) || [])], startedAt: j?.startedAt }
     this.last.set(id, prog)
@@ -303,6 +338,27 @@ export class JobEngine {
   }
 
   private async dispatch(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): Promise<void> {
+    // 作业全程持有源/目标适配器租约：批次之间 inFlight 归零时断连/换适配器
+    // 不得把连接关掉（closed state 同根）；租约在终态后才释放。
+    const leased = [...new Set([cfg.sourceConnId, cfg.targetConnId].filter(Boolean) as string[])]
+      .map(cid => getAdapter(cid)).filter((a): a is BaseAdapter => !!a)
+    const run = async (): Promise<void> => { await this.dispatchInner(id, cfg, getAdapter) }
+    try {
+      let chain = run
+      for (const a of [...new Set(leased)].reverse()) {
+        const inner = chain
+        chain = () => a.withLease(inner)
+      }
+      await chain()
+    } catch (e: any) {
+      if (!this.last.get(id)?.done) {
+        if (this.isCancelled(id)) this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true)
+        else this.p(id, bi('失败', 'Failed'), 0, 1, '', true, e?.message || String(e))
+      }
+    }
+  }
+
+  private async dispatchInner(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): Promise<void> {
     try {
       switch (cfg.kind) {
         case 'import': await this.runImport(id, cfg, getAdapter); break
@@ -321,6 +377,11 @@ export class JobEngine {
       if (this.isCancelled(id)) this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true, undefined)
       else this.p(id, bi('失败', 'Failed'), 0, 1, '', true, e?.message || String(e))
     } finally {
+      // 终态兜底：任何 run* 提前 return 都必须有明确终态，不留 0% 僵尸
+      if (!this.last.get(id)?.done) {
+        if (this.isCancelled(id)) this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true)
+        else this.p(id, bi('失败', 'Failed'), 0, 1, '', true, bi('作业未正常结束', 'Job did not finish normally'))
+      }
       // M6：完成 10 分钟后清理记录/日志，长时间运行不无界增长
       const timer = setTimeout(() => {
         this.jobs.delete(id); this.logsById.delete(id); this.last.delete(id); this.backupWriters.delete(id)
@@ -345,7 +406,13 @@ export class JobEngine {
     const q = SQL_TYPES[type]
     this.p(id, bi('读取文件', 'Reading file'), 0, 1, cfg.filePath || '')
     assertImportFileSize(cfg.filePath!)
-    const rows: Record<string, any>[] = readTableFile(cfg.filePath!)
+    // P2-2：流式/worker 异步解析，大文件不冻结主进程；取消可中断解析
+    const rows: Record<string, any>[] = await readTableFileAsync(cfg.filePath!, {
+      isCancelled: () => this.isCancelled(id),
+      onRows: n => this.p(id, bi('读取文件', 'Reading file'), 0, 1,
+        bi(`已解析 ${n} 行`, `${n} row(s) parsed`))
+    })
+    if (this.isCancelled(id)) { this.p(id, bi('已取消', 'Cancelled'), 0, 1, '', true); return }
     if (!rows.length) throw new Error(bi('文件中没有数据行', 'No data rows in file'))
     const fileColumns = Object.keys(rows[0])
     // 字段映射：源列 → 目标列（可改名、可跳过、可指定类型）
@@ -367,11 +434,12 @@ export class JobEngine {
       if (type === 'mongodb') {
         await a.createObject(cfg.sourceDatabase, 'collection', st)
       } else {
-        const defs = columns.map(c => {
+        const defs: string[] = []
+        for (const c of columns) {
           const mp = mapOf.get(c)
-          const t = mp?.type && mp.type.trim() ? mapType(mp.type, type) : inferType(rows.map(r => r[c]), type)
-          return `${q(targetOf(c))} ${t}`
-        })
+          const t = mp?.type && mp.type.trim() ? mapType(mp.type, type) : await inferTypeAsync(rows, c, type)
+          defs.push(`${q(targetOf(c))} ${t}`)
+        }
         const create = type === 'mssql'
           ? `CREATE TABLE ${q(cfg.sourceDatabase)}.dbo.${q(st)} (${defs.join(', ')})`
           : `CREATE TABLE IF NOT EXISTS ${q(cfg.sourceDatabase)}.${q(st)} (${defs.join(', ')})`
@@ -1233,17 +1301,62 @@ export class JobEngine {
    *   [Msg] Finished successfully
    * 数据写入按「同表多行 INSERT」合并批量提交。
    */
+  /**
+   * 还原防丢状态：覆盖/清空前原表先改名备份（不直接删），逐表还原成功才删备份；
+   * 失败/停止/跳过时删半成品并把备份改回原名。视图/函数/事件存原定义，失败重建。
+   */
+  private restoreBackupName(name: string): string {
+    const suffix = `__gewu_bak_${Date.now().toString(36)}`
+    const room = Math.max(1, 64 - suffix.length - 1)
+    return `${name.slice(0, room)}${suffix}`
+  }
+
+  private async rollbackRestoreBackups(id: string, cfg: JobConfig, state: RestoreState): Promise<string[]> {
+    const a = state.adapter
+    const kept: string[] = []
+    if (!a) return [...state.backups.values()].map(b => b.bak)
+    for (const [name, b] of [...state.backups.entries()].reverse()) {
+      try {
+        await a.dropObject(cfg.sourceDatabase, b.kind, name).catch(() => { /* 半成品可能不存在 */ })
+        await a.renameObject(cfg.sourceDatabase, b.kind, b.bak, name)
+        state.backups.delete(name)
+        this.lg(id, bi(`[还原] 已恢复原对象：${name}`, `[Msg] Original object restored: ${name}`))
+      } catch (e: any) {
+        kept.push(b.bak)
+        log.warn('jobs', e)
+        this.lg(id, bi(`[错误] 原对象 ${name} 的备份保留为 ${b.bak}，请手动改回`, `[ERR] Backup of ${name} kept as ${b.bak}; rename it back manually`))
+      }
+    }
+    for (const d of [...state.defs].reverse()) {
+      try {
+        await a.dropObject(cfg.sourceDatabase, d.kind, d.name).catch(() => { /* ignore */ })
+        await a.query(d.def, cfg.sourceDatabase)
+        this.lg(id, bi(`[还原] 已恢复原对象：${d.name}`, `[Msg] Original object restored: ${d.name}`))
+      } catch (e) { log.warn('jobs', e) }
+    }
+    state.defs = []
+    return kept
+  }
+
   /** H3：还原无论成功/停止/抛错，都回滚未完成事务并恢复外键检查，不污染共享连接。 */
   private async runRestore(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null): Promise<void> {
-    const state = { fkOff: false, tx: false }
+    const state: RestoreState = { fkOff: false, tx: false, stopped: false, backups: new Map(), defs: [], adapter: null }
     let primary: any = null
     try {
       await this.runRestoreInner(id, cfg, getAdapter, state)
     } catch (e) {
       primary = e
     }
+    if (primary || state.stopped) {
+      const kept = await this.rollbackRestoreBackups(id, cfg, state)
+      if (kept.length && primary) {
+        primary = new Error(bi(
+          `${primary?.message || primary}；原表备份保留为 ${kept.join(', ')}，请手动改回`,
+          `${primary?.message || primary}; original table backup(s) kept as ${kept.join(', ')}; rename back manually`))
+      }
+    }
     if (state.tx || state.fkOff) {
-      const a = getAdapter(cfg.sourceConnId)
+      const a = state.adapter || getAdapter(cfg.sourceConnId)
       const conn = store.listConnections().find(c => c.id === cfg.sourceConnId)
       const mysqlLike = conn?.type === 'mysql' || conn?.type === 'mariadb'
       let cleanupError: any = null
@@ -1263,9 +1376,10 @@ export class JobEngine {
     if (primary) throw primary
   }
 
-  private async runRestoreInner(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null, state: { fkOff: boolean; tx: boolean }): Promise<void> {
+  private async runRestoreInner(id: string, cfg: JobConfig, getAdapter: (id: string) => BaseAdapter | null, state: RestoreState): Promise<void> {
     const a = getAdapter(cfg.sourceConnId)
     if (!a) throw new Error(bi('连接未建立', 'Not connected'))
+    state.adapter = a
     const db = cfg.sourceDatabase
     const file = cfg.filePath
     if (!file || !existsSync(file)) throw new Error(bi('备份文件不存在', 'Backup file does not exist'))
@@ -1283,9 +1397,8 @@ export class JobEngine {
     /** 停止：立刻收尾，不留半截数据（已提交的批次保留） */
     const stopIfNeeded = (): boolean => {
       if (!this.isCancelled(id)) return false
-      this.lg(id, bi('[还原] 已被用户停止', '[Msg] Stop by user'))
-      this.lg(id, '..................................................')
-      this.p(id, bi('已停止', 'Stopped'), 0, 1, '', true)
+      state.stopped = true
+      this.lg(id, bi('[还原] 已被用户停止，正在恢复原对象…', '[Msg] Stop by user; restoring original objects...'))
       return true
     }
 
@@ -1315,10 +1428,22 @@ export class JobEngine {
       let done = 0
       let objDone = 0
       if (opts.clearFirst || opts.overwriteTables) {
-        this.lg(id, bi('[还原] 正在删除已有对象以覆盖…', '[Msg] Dropping existing objects for overwrite...'))
+        // 防丢：原集合先改名备份，逐集合还原成功才删备份；失败/停止改回
+        this.lg(id, bi('[还原] 正在备份已有对象以覆盖…', '[Msg] Backing up existing objects for overwrite...'))
+        a.invalidateMeta()
+        const existing = new Set((await a.listObjects(db).catch(() => [] as DbObject[])).map(o => o.name))
         for (const coll of names) {
-          try { await a.dropObject(db, 'collection', coll); this.lg(id, bi(`[还原] 已删除对象：${coll}`, `[Msg] Collection dropped: ${coll}`)) } catch (e) { log.warn('jobs', e) }
+          if (!existing.has(coll)) continue
+          const bak = this.restoreBackupName(coll)
+          await a.renameObject(db, 'collection', coll, bak)
+          state.backups.set(coll, { bak, kind: 'collection' })
+          this.lg(id, bi(`[还原] 原集合已备份为：${bak}`, `[Msg] Original collection backed up as: ${bak}`))
         }
+      }
+      const completeColl = async (coll: string): Promise<void> => {
+        const b = state.backups.get(coll)
+        if (!b) return
+        try { await a.dropObject(db, 'collection', b.bak); state.backups.delete(coll) } catch (e) { log.warn('jobs', e) }
       }
       this.lg(id, bi('[还原] 正在创建对象…', '[Msg] Creating objects...'))
       for (const coll of names) {
@@ -1351,6 +1476,7 @@ export class JobEngine {
             if (!await flush()) return
             if (current && picked.has(current) && !finished.has(current)) {
               finished.add(current); objDone++
+              await completeColl(current)
               this.lg(id, bi(`[还原] 数据已还原：${current}`, `[Msg] Data restored: ${current}`))
             }
             current = String(doc._collection)
@@ -1364,12 +1490,14 @@ export class JobEngine {
         if (!await flush()) return
         if (current && picked.has(current) && !finished.has(current)) {
           objDone++
+          await completeColl(current)
           this.lg(id, bi(`[还原] 数据已还原：${current}`, `[Msg] Data restored: ${current}`))
         }
         // 空集合（只有标记、无文档）也计完成
-        for (const coll of names) if (!finished.has(coll) && coll !== current) objDone++
+        for (const coll of names) if (!finished.has(coll) && coll !== current) { objDone++; await completeColl(coll) }
       } else {
         objDone = names.length
+        for (const coll of names) await completeColl(coll)
       }
       this.lg(id, bi('[还原] 还原完成', '[Msg] Finished successfully'))
       this.lg(id, '..................................................')
@@ -1424,31 +1552,106 @@ export class JobEngine {
      * 直接建会报 Cannot add foreign key constraint。先关检查、最后统一打开。
      * 放在覆盖阶段之前开启，覆盖阶段不再重复。
      */
-    if (mysqlLike) { await execMisc('SET FOREIGN_KEY_CHECKS=0'); state.fkOff = true }
+    // 防丢预检：覆盖/清空是破坏性阶段，动手前先验写路径真的通。
+    // 旧版 SET FOREIGN_KEY_CHECKS 失败被 skipErrors 吞掉，随后池上删表成功、
+    // 会话上建表 closed state 失败，原表就没了。预检不过绝不删表。
+    if (opts.clearFirst || opts.overwriteTables || opts.emptyTables) {
+      try {
+        await a.query('SELECT 1', db)
+      } catch (e: any) {
+        throw new Error(bi(`还原预检失败，未删除任何对象：${e?.message || e}`, `Restore preflight failed; nothing was dropped: ${e?.message || e}`))
+      }
+    }
+    if (mysqlLike) {
+      try { await a.query('SET FOREIGN_KEY_CHECKS=0', db); state.fkOff = true } catch (e: any) {
+        if (opts.clearFirst || opts.overwriteTables || opts.emptyTables) {
+          throw new Error(bi(`还原预检失败，未删除任何对象：${e?.message || e}`, `Restore preflight failed; nothing was dropped: ${e?.message || e}`))
+        }
+        if (!opts.skipErrors) throw e
+      }
+    }
     if (conn.type === 'sqlite') { await execMisc('PRAGMA foreign_keys=OFF'); state.fkOff = true }
 
-    // ——— 1) 覆盖阶段：先删掉同名对象 ———
-    if (opts.clearFirst || opts.overwriteTables) {
-      this.lg(id, bi('[还原] 正在删除已有对象以覆盖…', '[Msg] Dropping existing objects for overwrite...'))
-      for (const t of tables) {
-        await this.gate(id)
-        if (stopIfNeeded()) return
-        try { await a.dropObject(db, 'table', t) } catch (e) { log.warn('jobs', e); /* 不存在或视图同名，忽略 */ }
-        this.lg(id, bi(`[还原] 已删除对象：${t}`, `[Msg] Table dropped: ${t}`))
+    // ——— 1) 覆盖阶段：原对象先改名备份，绝不先删后建（U-08 防丢） ———
+    const destructive = !!(opts.clearFirst || opts.overwriteTables || opts.emptyTables)
+    /** 逐表还原成功后才删原表备份；失败/跳过的表备份留给回滚 */
+    const completeBackup = async (t: string): Promise<void> => {
+      const b = state.backups.get(t)
+      if (!b) return
+      try {
+        await a.dropObject(db, b.kind, b.bak)
+        state.backups.delete(t)
+      } catch (e) { log.warn('jobs', e); this.lg(id, bi(`[还原] 原表备份保留为 ${b.bak}，可手动删除`, `[Msg] Original table backup kept as ${b.bak}; delete manually`)) }
+    }
+    const completeDef = (kind: string, name: string): void => {
+      state.defs = state.defs.filter(d => !(d.kind === kind && d.name === name))
+    }
+    if (destructive) {
+      a.invalidateMeta()
+      const existing = new Map((await a.listObjects(db).catch(() => [] as DbObject[])).map(o => [o.name, o.kind]))
+      // 被未选中表外键引用的表不能改名备份：改名会把子表 FK 改指备份表，
+      // 成功后删备份就断了子表 FK。这类表改走复制备份（原名不变，FK 指向不漂移）。
+      const inboundExternal = new Set<string>()
+      if (mysqlLike && tables.length) {
+        try {
+          const inList = tables.map(t => `'${t.replaceAll("'", "''")}'`).join(',')
+          const r = await a.query(
+            `SELECT DISTINCT TABLE_NAME AS src, REFERENCED_TABLE_NAME AS ref FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = '${db.replaceAll("'", "''")}' AND REFERENCED_TABLE_NAME IN (${inList})`, db)
+          for (const row of r.rows || []) {
+            if (!tableSet.has(String(row.src))) inboundExternal.add(String(row.ref))
+          }
+        } catch (e) { log.warn('jobs', e) }
       }
-      for (const v of views) {
-        try { await a.dropObject(db, 'view', v); this.lg(id, bi(`[还原] 已删除对象：${v}`, `[Msg] View dropped: ${v}`)) } catch (e) { log.warn('jobs', e); /* ignore */ }
+      const backupTable = async (t: string): Promise<void> => {
+        if (existing.get(t) !== 'table' || state.backups.has(t)) return
+        const bak = this.restoreBackupName(t)
+        if (inboundExternal.has(t)) {
+          await a.copyTable(db, t, bak, true)
+          state.backups.set(t, { bak, kind: 'table' })
+          await a.dropObject(db, 'table', t)
+        } else {
+          await a.renameObject(db, 'table', t, bak)
+          state.backups.set(t, { bak, kind: 'table' })
+        }
+        this.lg(id, bi(`[还原] 原表已备份为：${bak}`, `[Msg] Original table backed up as: ${bak}`))
       }
-      for (const f of funcs) {
-        try { await a.dropObject(db, 'function', f); this.lg(id, bi(`[还原] 已删除对象：${f}`, `[Msg] Function dropped: ${f}`)) } catch (e) { log.warn('jobs', e); /* ignore */ }
-      }
-      for (const ev of events) {
-        try { await a.dropObject(db, 'event', ev); this.lg(id, bi(`[还原] 已删除对象：${ev}`, `[Msg] Event dropped: ${ev}`)) } catch (e) { log.warn('jobs', e); /* ignore */ }
-      }
-    } else if (opts.emptyTables) {
-      this.lg(id, bi('[还原] 正在清空已有表…', '[Msg] Emptying existing tables...'))
-      for (const t of tables) {
-        try { await a.truncateObject(db, 'table', t) } catch (e) { log.warn('jobs', e); /* ignore */ }
+      if (opts.clearFirst || opts.overwriteTables) {
+        this.lg(id, bi('[还原] 正在备份已有对象以覆盖…', '[Msg] Backing up existing objects for overwrite...'))
+        for (const t of tables) {
+          await this.gate(id)
+          if (stopIfNeeded()) return
+          // 同名视图占位：存定义后删，失败可重建
+          if (existing.get(t) === 'view') {
+            const def = await a.objectDefinition(db, 'view', t).catch(() => '')
+            if (!def) throw new Error(bi(`无法读取视图 ${t} 的定义，已中止还原，未删除任何对象`, `Cannot read definition of view ${t}; restore aborted, nothing dropped`))
+            state.defs.push({ kind: 'view', name: t, def })
+            await a.dropObject(db, 'view', t)
+          } else {
+            await backupTable(t)
+          }
+        }
+        for (const [names, kind] of [[views, 'view'], [funcs, 'function'], [events, 'event']] as const) {
+          for (const n of names) {
+            if (!existing.has(n)) continue
+            const def = await a.objectDefinition(db, kind, n).catch(() => '')
+            if (!def) throw new Error(bi(`无法读取 ${n} 的定义，已中止还原`, `Cannot read definition of ${n}; restore aborted`))
+            state.defs.push({ kind, name: n, def })
+            await a.dropObject(db, kind, n)
+            this.lg(id, bi(`[还原] 已备份对象定义：${n}`, `[Msg] Object definition backed up: ${n}`))
+          }
+        }
+      } else if (opts.emptyTables) {
+        this.lg(id, bi('[还原] 正在备份并清空已有表…', '[Msg] Backing up and emptying existing tables...'))
+        for (const t of tables) {
+          await this.gate(id)
+          if (stopIfNeeded()) return
+          if (existing.get(t) !== 'table') continue
+          const def = await a.objectDefinition(db, 'table', t).catch(() => '')
+          if (!def) throw new Error(bi(`无法读取表 ${t} 的定义，已中止还原，未清空任何表`, `Cannot read definition of table ${t}; restore aborted, nothing emptied`))
+          await backupTable(t)
+          // 按原定义重建空表承接数据；失败由外层把备份改回
+          await a.query(def, db)
+        }
       }
     }
 
@@ -1472,6 +1675,7 @@ export class JobEngine {
         }
         if (failed) { objSkipped++; continue }
         builtTables.add(t.name)
+        if (!createRecords) await completeBackup(t.name)
         objDone++
         this.lg(id, bi(`[还原] 已创建对象：${t.name}`, `[Msg] Table created: ${t.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, t.name)
@@ -1486,6 +1690,7 @@ export class JobEngine {
           }
         }
         if (failed) { objSkipped++; continue }
+        completeDef('view', v.name)
         objDone++
         this.lg(id, bi(`[还原] 已创建对象：${v.name}`, `[Msg] View created: ${v.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, v.name)
@@ -1500,6 +1705,7 @@ export class JobEngine {
           }
         }
         if (failed) { objSkipped++; continue }
+        completeDef('function', f.name)
         objDone++
         this.lg(id, bi(`[还原] 已创建对象：${f.name}`, `[Msg] Function created: ${f.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, f.name)
@@ -1514,6 +1720,7 @@ export class JobEngine {
           }
         }
         if (failed) { objSkipped++; continue }
+        completeDef('event', ev.name)
         objDone++
         this.lg(id, bi(`[还原] 已创建对象：${ev.name}`, `[Msg] Event created: ${ev.name}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, ev.name)
@@ -1531,6 +1738,7 @@ export class JobEngine {
         await this.gate(id)
         if (stopIfNeeded()) return
         const rows = plan.data.get(t) || []
+        let tableFailed = false
         if (rows.length) {
           const batch = opts.extendedInsert === false ? 200 : 500
           for (const group of chunkInsertStatements(rows, batch, 512 * 1024)) {
@@ -1542,18 +1750,26 @@ export class JobEngine {
               if (!opts.skipErrors) {
                 throw new Error(bi(`还原 ${t} 数据失败：${e?.message || e}`, `Failed to restore data of ${t}: ${e?.message || e}`))
               }
-              // 跳过失败批次，继续后面的数据
+              tableFailed = true
+              // 跳过失败批次，继续后面的数据；原表备份保留，收尾时恢复原表
             }
             rowsDone += group.rows
             this.setRows(id, rowsDone)
             this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, bi(`${t}: ${rowsDone} / ${totalRows} 条记录`, `${t}: ${rowsDone} / ${totalRows} records`))
           }
         }
+        if (tableFailed) objSkipped++
+        else await completeBackup(t)
         if (!createTables) objDone++
         this.lg(id, bi(`[还原] 数据已还原：${t}`, `[Msg] Data restored: ${t}`))
         this.p(id, bi('还原中', 'Restoring'), objDone, objTotal, t)
       }
       if (mysqlLike && opts.useTransaction) { await execMisc('COMMIT'); state.tx = false }
+    }
+
+    // 跳过/失败对象的原表备份在此恢复；成功对象的备份已逐表删除
+    if (state.backups.size || state.defs.length) {
+      await this.rollbackRestoreBackups(id, cfg, state)
     }
 
     // 其它会话/收尾语句（SET FOREIGN_KEY_CHECKS、LOCK TABLES、COMMIT 等）在数据之后补执行，失败不致命。

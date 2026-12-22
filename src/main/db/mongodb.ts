@@ -38,6 +38,33 @@ export class MongoAdapter extends BaseAdapter {
   protected override onMetaInvalidated(): void { this.keysetCache.clear() }
 
   private client: MongoClient | null = null
+  /** client 是否借自 shared 适配器（P2-3：session 标签不复制 MongoClient 池，close 时不关借来的） */
+  private clientBorrowed = false
+  /** 借用本 client 的 session 标签数；shared 关闭时等借用者释放再真关 */
+  private borrowers = 0
+  private closePending = false
+
+  private async releaseBorrower(): Promise<void> {
+    this.borrowers = Math.max(0, this.borrowers - 1)
+    if (this.closePending && this.borrowers === 0 && this.client) {
+      const c = this.client
+      this.client = null
+      this.closePending = false
+      try { await c.close() } catch (e) { log.warn('mongodb', e); /* ignore */ }
+    }
+  }
+
+  /** shared 重建后借用指针跟随新 client，旧 client 等借用释放后关闭 */
+  override setMetaPeer(peer: BaseAdapter | null): void {
+    const old = this.metaPeer as MongoAdapter | null
+    super.setMetaPeer(peer)
+    if (this.clientBorrowed && old !== peer) {
+      if (old) void old.releaseBorrower()
+      const next = peer as MongoAdapter | null
+      if (next) next.borrowers++
+      this.client = next?.client || null
+    }
+  }
   private activeCursors = new Set<any>()
   private async drainCursor(cursor: any): Promise<any[]> {
     this.activeCursors.add(cursor)
@@ -45,6 +72,16 @@ export class MongoAdapter extends BaseAdapter {
   }
 
   async connect(): Promise<void> {
+    // Mongo 操作按 db(name) 逐次选库、无会话状态，session 标签直接
+    // 共享 shared 的 MongoClient（池 max 5 恒定），游标取消仍按适配器隔离
+    const peer = this.metaPeer as MongoAdapter | null
+    if (this.role === 'session' && peer?.client) {
+      this.client = peer.client
+      this.clientBorrowed = true
+      peer.borrowers++
+      await this.client.db('admin').command({ ping: 1 })
+      return
+    }
     const host = this.cfg.host.includes('://') ? this.cfg.host : `mongodb://${this.cfg.host}:${this.cfg.port || 27017}`
     const opts: any = {
       serverSelectionTimeoutMS: 15000,
@@ -77,6 +114,14 @@ export class MongoAdapter extends BaseAdapter {
   }
 
   async close(): Promise<void> {
+    if (this.clientBorrowed) {
+      const peer = this.metaPeer as MongoAdapter | null
+      this.client = null
+      this.clientBorrowed = false
+      if (peer) await peer.releaseBorrower()
+      return
+    }
+    if (this.borrowers > 0) { this.closePending = true; return }
     try { await this.client?.close() } catch (e) { log.warn('mongodb', e); /* ignore */ }
     this.client = null
   }

@@ -27,6 +27,7 @@ import {
 import type { TableMeta } from '@shared/types'
 import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/perf'
 import { typeAheadIndex } from '@shared/uxLayout'
+import { treeFetchSeq, treeDbsToRefresh } from '../refreshConsistency'
 
 type TreeNode = { key: string; kind: string; label: string; connId: string; db: string; obj?: DbObject; children?: TreeNode[]; color?: string }
 
@@ -105,6 +106,8 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
    */
   const [searchInput, setSearchInput] = useState('')
   const [search, setSearch] = useState('')
+  /** 搜索进行中镜像：refresh() 在 searching 派生之前定义，靠 ref 读当前值 */
+  const searchingRef = useRef(false)
   useEffect(() => {
     if (!searchInput) { setSearch(''); return }
     const id = window.setTimeout(() => setSearch(searchInput), TREE_SEARCH_DEBOUNCE_MS)
@@ -198,6 +201,17 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   }
   // 已拉取过对象的库（空库也要记住，避免每次点小三角都重新查一遍）
   const fetchedRef = useRef<Set<string>>(new Set())
+  /**
+   * 拉取并写回 tree 缓存的统一入口：同 key 只认最后发起的一趟。
+   * DDL 前发起、被主进程结构缓存喂了旧数据的那趟若后到，不许把
+   * DDL 后刷新写好的新列表覆盖回去（新建表后树显旧表、稍后才自愈）。
+   */
+  const loadTree = async (key: string, loader: () => Promise<DbObject[]>): Promise<DbObject[]> => {
+    const seq = treeFetchSeq.begin(key)
+    const list = await loader()
+    if (treeFetchSeq.isLatest(key, seq)) setTree(key, list)
+    return list
+  }
 
   // 对象列表窗格（ObjectListPanel）里的「设计 / 新建」按钮把请求派发到这里，
   // 由侧栏统一承载表设计器，避免两处各写一份。
@@ -287,6 +301,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
 
   /** 断开/删除连接时把该连接的「已拉取」「分类已加载」标记一起清掉，重连后小三角能正常出现 */
   const forgetConn = (connId: string) => {
+    treeFetchSeq.invalidatePrefix(`${connId}::`)
     for (const k of [...fetchedRef.current]) if (k.startsWith(`${connId}::`)) fetchedRef.current.delete(k)
     setCatLoaded(m => {
       const next = { ...m }
@@ -319,7 +334,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     for (const c of ids) {
       if (connected.includes(c.id)) {
         try {
-          setTree(metaKey(c.id, ''), (await window.api.meta.databases(c.id)).map((name: string) => ({ kind: 'database', name, container: '' })))
+          await loadTree(metaKey(c.id, ''), async () => (await window.api.meta.databases(c.id)).map((name: string) => ({ kind: 'database', name, container: '' })))
           setDbErr(prev => { if (!(c.id in prev)) return prev; const next = { ...prev }; delete next[c.id]; return next })
         } catch (e: any) {
           const msg = m(errMsg(e))
@@ -346,15 +361,15 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       }
     }
     setTreeLoading(false)
-    // 刷新时只重读「已经展开过分类」的库：既能让表/视图列表保持最新，
-    // 又不会把没展开的分类对象提前拉回来（那样小三角会提前消失）
-    for (const key of useStore.getState().openedDbs) {
-      const cid = key.split('::')[0]
-      const db = key.split('::').slice(1).join('::')
-      if (!db || !connected.includes(cid)) continue
-      const st = useStore.getState()
-      if ([...st.expanded].some(k => k.startsWith(`cat::${cid}::${db}::`))) await refreshDb(cid, db, true)
-    }
+    // 刷新覆盖全部已有 tree 缓存的库 + 已展开分类 / 搜索中的已打开库：
+    // 此前只重读展开分类的库，分类收起时缓存停在旧值，侧栏搜索过滤的
+    // 正是这份缓存——新建表搜不到、已删表还搜得到，与表列表不一致。
+    // 从未拉取、未打开的库仍不预拉，保持点小三角才加载。
+    const st = useStore.getState()
+    for (const { connId: cid, db } of treeDbsToRefresh({
+      cachedKeys: Object.keys(st.tree), openedDbs: st.openedDbs,
+      expanded: st.expanded, connectedIds: connected, searching: searchingRef.current
+    })) await refreshDb(cid, db, true)
     // 对象列表改为「点分类小三角才加载」，会话恢复时不再预拉，避免分类小三角提前消失
   }
 
@@ -382,8 +397,8 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       for (const id of added) {
         if (useStore.getState().tree[`${id}::`]?.length) continue
         try {
-          const list = await window.api.meta.databases(id)
-          setTree(metaKey(id, ''), list.map((name: string) => ({ kind: 'database', name, container: '' })))
+          await loadTree(metaKey(id, ''), async () =>
+            (await window.api.meta.databases(id)).map((name: string) => ({ kind: 'database', name, container: '' })))
         } catch { /* 连接可能已失效，忽略 */ }
       }
     })()
@@ -401,8 +416,8 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   /** 读取库列表失败后点一下就重试 */
   const retryDbs = async (id: string) => {
     try {
-      const list = await window.api.meta.databases(id)
-      setTree(metaKey(id, ''), list.map((name: string) => ({ kind: 'database', name, container: '' })))
+      await loadTree(metaKey(id, ''), async () =>
+        (await window.api.meta.databases(id)).map((name: string) => ({ kind: 'database', name, container: '' })))
       setDbErr(prev => { const next = { ...prev }; delete next[id]; return next })
       dbErrNotified.current.delete(id)
       useStore.setState(s => ({ expanded: new Set(s.expanded).add(`conn::${id}`) }))
@@ -472,7 +487,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     const k = metaKey(connId, db)
     if (!force && fetchedRef.current.has(k)) return
     try {
-      setTree(k, await window.api.meta.objects(connId, db))
+      await loadTree(k, () => window.api.meta.objects(connId, db))
       fetchedRef.current.add(k)
     } catch { /* 连接失效时忽略 */ }
   }
@@ -1278,7 +1293,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   }
   const refreshDb = async (connId: string, db: string, silent = false) => {
     try {
-      setTree(metaKey(connId, db), await window.api.meta.objects(connId, db))
+      await loadTree(metaKey(connId, db), () => window.api.meta.objects(connId, db))
       fetchedRef.current.add(metaKey(connId, db))
       if (!silent) toast(t('已刷新'), 'ok')
     } catch (e: any) { toast(t('加载对象失败：{msg}', { msg: m(e?.message) }), 'err') }
@@ -1620,6 +1635,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   // 命中路径自动展开，未命中的连接整条隐藏；空格分隔多个关键词时需全部命中。
   const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean)
   const searching = terms.length > 0
+  searchingRef.current = searching
   const hit = (s?: string) => {
     if (!searching) return true
     const v = (s || '').toLowerCase()

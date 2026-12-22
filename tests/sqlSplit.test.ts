@@ -49,7 +49,7 @@ test('buildWhere: 参数化占位符与 legacy contains', () => {
   assert.equal(r.sql, '`id` = ?')
   assert.deepEqual(r.params, ['7'])
   const legacy = buildWhere(undefined, d, { name: 'x' })
-  assert.equal(legacy.sql, "`name` LIKE ? ESCAPE '\\'")
+  assert.equal(legacy.sql, "`name` LIKE ? ESCAPE '!'") // U-05：MySQL 下 ESCAPE '\\' 是语法错误
   assert.deepEqual(legacy.params, ['%x%'])
   const pg = buildWhere(
     [{ field: 'a', op: '=', value: '1' }, { field: 'b', op: '=', value: '2' }],
@@ -75,6 +75,6 @@ test('makeResult: maxRows 截断与列名', () => {
 
 test('likePatternFor contains（L2：原 base.likePattern 死代码已删，统一走 batchM）', () => {
   assert.equal(likePatternFor('contains', 'abc'), '%abc%')
-  assert.equal(likePatternFor('contains', '%a%'), '%\\%a\\%%') // M9 通配符按字面转义
+  assert.equal(likePatternFor('contains', '%a%'), '%!%a!%%') // M9/U-05 通配符按字面转义（ESCAPE '!'）
   assert.equal(likePatternFor('contains', ''), '%%')
 })
