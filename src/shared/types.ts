@@ -684,6 +684,8 @@ export interface DataPageResult extends QueryResult {
   /** total 来自元数据估算（MySQL TABLE_ROWS / PG reltuples / MSSQL partitions / Mongo estimated）而非 COUNT(*)：
       界面必须标「约」，否则用户会把估算当精确行数对账（组D 15c） */
   totalEstimated?: boolean
+  /** Redis 键详情的剩余存活秒数（TTL 原值：-1 无过期、-2 键不存在）；其它类型缺省 */
+  ttl?: number
 }
 
 /** 主键定位（用于更新/删除行） */
@@ -796,7 +798,12 @@ export interface HistoryEntry {
   sql: string
   at: number
   durationMs: number
+  /** 兼容旧筛选/展示：恒等于 status==='success'（旧记录无 status 时即原值） */
   success: boolean
+  /** 整体状态：取消不再冒充成功；旧记录缺省，按 success 回退判定 */
+  status?: 'success' | 'failed' | 'cancelled'
+  /** 逐条语句状态（多语句/Redis 多命令/Mongo 多语句）：取消标 cancelled、未跑标 skipped */
+  statements?: Array<{ sql: string; status: 'ok' | 'error' | 'cancelled' | 'skipped'; error?: string }>
   rowCount: number
   error?: string
   /** 执行时选中的库（历史详情里显示「连接 / 库」） */

@@ -155,16 +155,17 @@ export class SqliteAdapter extends BaseAdapter {
   }
 
   /**
-   * 建议值采样：只扫前 5 万行取不同值（sql.js 同步执行无法超时中断，
-   * 全表 DISTINCT 大表会冻住主进程）；小表结果精确，大表为采样建议。
+   * 建议值（P3）：DISTINCT + LIMIT 取满 n 个不同值即停，不再只扫前 5 万行采样截断
+   * （采样会漏掉 5 万行之后才出现的值，且结果偏向表头）。无 ORDER BY 时 SQLite
+   * 凑满 n 个不同值就停扫；不同值很少时需扫全表确认，结果精确。排序在 JS 侧做。
    */
   override async distinctValuesFresh(_database: string, table: string, column: string, limit = 300): Promise<string[]> {
     const col = q(column)
     const n = Math.max(1, Math.min(1000, limit))
     const r = this.exec(
-      `SELECT DISTINCT v FROM (SELECT ${col} AS v FROM ${q(table)} WHERE ${col} IS NOT NULL LIMIT 50000) ORDER BY 1 LIMIT ${n}`
+      `SELECT DISTINCT ${col} AS v FROM ${q(table)} WHERE ${col} IS NOT NULL LIMIT ${n}`
     )
-    return r.rows.map((x: any) => String(x.v ?? '')).filter(v => v !== '' && v !== 'null')
+    return r.rows.map((x: any) => String(x.v ?? '')).filter(v => v !== '' && v !== 'null').sort()
   }
 
   async connect(): Promise<void> {

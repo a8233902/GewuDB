@@ -97,7 +97,8 @@ export function safePageWindow(page: unknown, pageSize: unknown): { page: number
 export function neutralizeSpreadsheetFormula(value: string): string {
   const s = String(value)
   if (/^[+-](?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s.trim())) return s
-  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s
+  // L1：前导空白后接公式符同样会被电子表格当公式（" =cmd" / "\t+cmd"），一并中和
+  return /^[\u0000-\u0020]*[=+\-@]/.test(s) || /^[\t\r]/.test(s) ? `'${s}` : s
 }
 
 /** H8：历史、命令回显、错误文本里的口令脱敏。只替换口令值，不改普通 SQL。 */

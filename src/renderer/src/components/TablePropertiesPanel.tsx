@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { copyToClipboard } from '../utils/clipboard'
@@ -56,6 +56,37 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
   const [entered, setEntered] = useState(false)
   const asideRef = useRef<HTMLElement>(null)
   const innerRef = useRef<HTMLDivElement>(null)
+  /**
+   * U-02：记住的宽度（如 1076）打开时不得把左侧网格挤成窄条、更不得让
+   * 内层比 aside 的 max-width 还宽而把「触发器」页签裁到右边缘外。
+   * 打开时按容器比例 clamp 初始显示（面板至多半个容器、网格至少留 420，
+   * 容器太窄时面板保底 300）；clamp 只改本次显示、不写回记忆宽度，
+   * 窗口变宽后重开仍能恢复大宽度。拖拽仍无人为最大宽度（见 startResize，
+   * 仅给网格留 200 兜底），爸爸可主动拉得比初始 clamp 更宽。
+   */
+  useLayoutEffect(() => {
+    const parent = asideRef.current?.parentElement
+    if (!parent) return
+    const clampInitial = (containerW: number) => {
+      if (!containerW) return
+      const limit = Math.max(300, Math.min(Math.floor(containerW * 0.5), containerW - 420))
+      setWidth(w => (w > limit ? limit : w))
+    }
+    clampInitial(parent.clientWidth)
+    // 打开后窗口/侧栏变窄：面板不得宽于容器-200，否则内层固定宽度会把
+    // 右侧页签推出 aside 的 overflow 隐藏区（点不到）。只收不放、不落盘。
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(entries => {
+      const containerW = entries[0]?.contentRect.width || parent.clientWidth
+      if (!containerW) return
+      const limit = Math.max(300, containerW - 200)
+      setWidth(w => (w > limit ? limit : w))
+    })
+    ro.observe(parent)
+    return () => ro.disconnect()
+    // 只在挂载时做初始 clamp；后续宽度归拖拽/键盘与上面的变窄兜底
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const startResize = (e: React.PointerEvent) => {
     e.preventDefault()
     const aside = asideRef.current
@@ -317,7 +348,8 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
       <div className="tprops-tabs" role="tablist">
         {tabs.map(x => (
           <button key={x.id} role="tab" aria-selected={tab === x.id}
-            className={`tprops-tab ${tab === x.id ? 'on' : ''}`} onClick={() => setTab(x.id)}>
+            className={`tprops-tab ${tab === x.id ? 'on' : ''}`}
+            onClick={e => { setTab(x.id); e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' }) }}>
             <Icon name={x.icon} size={12} /> {x.label}
           </button>
         ))}

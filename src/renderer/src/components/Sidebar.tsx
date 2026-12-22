@@ -25,7 +25,7 @@ import {
   type DataDictionaryFormat
 } from '@shared/data-dictionary'
 import type { TableMeta } from '@shared/types'
-import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS } from '@shared/perf'
+import { treeShownCount, TREE_CAT_STEP, TREE_SEARCH_DEBOUNCE_MS, lowerCached } from '@shared/perf'
 import { typeAheadIndex } from '@shared/uxLayout'
 import { treeFetchSeq, treeDbsToRefresh } from '../refreshConsistency'
 
@@ -528,8 +528,12 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       return
     }
     await toggleDbOpen(connId, db) // 未打开：打开数据库（内部会自动展开子项）
-    // 双击数据库 = 打开它并把主区「对象」窗格切到该库的表列表
-    openCategory(connId, db, 'table', t('表'))
+    // 双击数据库 = 打开它并把主区「对象」窗格切到该库的对象列表；
+    // U-16：按连接类型选默认分类，Redis 打开键列表、Mongo 打开集合列表，
+    // 不再一律打开通用「表列表」（0 个表/新建表）。
+    const connType = connections.find(c => c.id === connId)?.type
+    const defCat = connType === 'redis' ? 'key' : connType === 'mongodb' ? 'collection' : 'table'
+    openCategory(connId, db, defCat, catName(defCat))
   }
 
   /** 单击选中：只加载元数据并刷新信息窗格，不打开标签页 */
@@ -1638,14 +1642,14 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   searchingRef.current = searching
   const hit = (s?: string) => {
     if (!searching) return true
-    const v = (s || '').toLowerCase()
+    const v = lowerCached(s || '')
     return terms.every(t => v.includes(t))
   }
   /** 命中片段高亮（用首个关键词） */
   const hl = (s: string) => {
     if (!searching) return <>{s}</>
     const t = terms[0]
-    const i = s.toLowerCase().indexOf(t)
+    const i = lowerCached(s).indexOf(t)
     if (i < 0) return <>{s}</>
     return <>{s.slice(0, i)}<mark>{s.slice(i, i + t.length)}</mark>{s.slice(i + t.length)}</>
   }
@@ -1693,6 +1697,40 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   // 若整订阅 tabs，对象树会随每次同步整树重渲染（Top12 #4）
   const openKeys = useStore(useShallow(s => s.tabs.map(t => `${t.connId}::${t.database || ''}::${t.table || ''}`)))
   const openTables = new Set(openKeys.filter(k => !k.endsWith('::')) )
+
+  /**
+   * U-01：对象树高亮跟随当前激活页签。此前 selKey 只由树内点击写入，
+   * 切到查询页签后仍高亮另一张表，易误判当前对象。
+   * 只订阅派生字符串（页签类型/连接/库/对象/分类等），编辑 SQL 不触发；
+   * 树内单击选中不改变激活页签时不回抢高亮，下一次切页签再跟随。
+   * 查询页签无对应表：已保存查询高亮其查询节点，未保存的高亮其库（无库则连接）。
+   */
+  const activeTabSyncKey = useStore(s => {
+    const tab = s.tabs.find(x => x.id === s.activeTab)
+    if (!tab) return ''
+    const objKind = tab.kind === 'table' && tab.table
+      ? (s.tree[metaKey(tab.connId, tab.database || '')] || []).find(o => o.name === tab.table)?.kind || 'table'
+      : ''
+    return [tab.kind, tab.connId, tab.database || '', tab.table || '', tab.category || '',
+      tab.queryId || '', tab.file || '', objKind, tab.queryId ? tab.title : ''].join('\u001f')
+  })
+  useEffect(() => {
+    const [kind, connId, db, table, category, queryId, file, objKind, title] = activeTabSyncKey.split('\u001f')
+    if (!kind || !connId || kind === 'history') { setSelKey(''); setSelName(''); return }
+    const connName = connections.find(c => c.id === connId)?.name || connId
+    if (kind === 'table' && table && db) { select(`obj::${connId}::${db}::${objKind || 'table'}::${table}`, table); return }
+    if (kind === 'objects' && db) { select(`cat::${connId}::${db}::${category || 'table'}`, catName(category || 'table')); return }
+    if (kind === 'backup' && db) {
+      if (file) select(`bak::${connId}::${db}::${file}`, bkBase(file))
+      else select(`cat::${connId}::${db}::backup`, catName('backup'))
+      return
+    }
+    if (kind === 'query' && queryId && db) { select(`qry::${connId}::${db}::${queryId}`, title || queryId); return }
+    if (db) { select(`db::${connId}::${db}`, db); return }
+    select(`conn::${connId}`, connName)
+    // 只在激活页签的派生键变化时跟随；select/catName/connections 取当次渲染值即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTabSyncKey])
 
   // 按分组归集连接
   const groups = new Map<string, typeof connections>()
@@ -1830,7 +1868,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
                 return (
                   <div className="tree-node" key={c.id}>
                     <div {...rowProps(rootKey, c.name, 0, { expanded: isConnected ? connOpen : undefined, rename: () => setConnectionDialog({ open: true, cfg: c }), first: c.id === connections[0]?.id })}
-                      className={`tree-row conn-row ${isConnected ? 'connected' : 'disconnected'} ${selKey === rootKey ? 'sel' : ''} ${flashKey === rootKey ? 'flash' : ''}`}
+                      className={`tree-row conn-row ${isConnected ? 'connected' : 'disconnected'} ${c.color ? 'has-color' : ''} ${selKey === rootKey ? 'sel' : ''} ${flashKey === rootKey ? 'flash' : ''}`}
                       style={{ paddingLeft: IND.conn, '--conn-color': c.color || 'var(--fg)' } as React.CSSProperties}
                       title={`${c.name}\n${dbLabel[c.type] || c.type} · ${c.user}@${c.host}:${c.port} · ${isConnected ? t('已连接') : t('未连接')}\n${isConnected ? t('单击选中 · 双击展开/收起 · 右键更多操作') : t('单击选中 · 双击连接 · 右键更多操作')}`}
                       onContextMenu={e => openCtx(e, { type: 'connection', connId: c.id })}

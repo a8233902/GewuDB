@@ -18,7 +18,9 @@ import { treeFetchSeq } from '../refreshConsistency'
  * 对象」窗格：在树里点「表 / 视图 / 函数 / …」分类后，
  * 主区域显示该分类的对象列表。
  *
- * 列：名 / 表大小 / 注释 / 修改日期（大小与修改日期来自 listObjects 的元数据，取不到时显示 —）
+ * 列：关系型为名 / 表大小 / 注释 / 修改日期（大小与修改日期来自 listObjects 的元数据，取不到时显示 —）；
+ * Redis 键为名 / 类型 / TTL、Mongo 集合为名 / 类型（U-16：按类型显示已有数据，
+ * 无数据列隐藏，不再用表大小/注释/修改日期占位 —）
  * 动作：打开 / 设计 / 新建 / 删除 / 刷新，双击行 = 打开
  */
 
@@ -68,6 +70,10 @@ export function ObjectListPanel({ connId, database, category }: {
   const isRoutine = category === 'function' || category === 'procedure' || category === 'trigger' || category === 'event'
   /** Redis 的「键」没有设计器，也不支持在这里新建 */
   const isKey = category === 'key'
+  const isCollection = category === 'collection'
+  // Mongo 视图同样没有表大小/注释/修改日期元数据，不显示占位列
+  const connType = useStore(s => s.connections.find(c => c.id === connId)?.type)
+  const isMongoView = category === 'view' && connType === 'mongodb'
   /** 英文名词按数量变形：1 Table / 5 Tables（词条里英文写单数） */
   const nounOf = (n: number) => pluralize(lang, n, t(meta.noun))
 
@@ -125,6 +131,15 @@ export function ObjectListPanel({ connId, database, category }: {
   const sel = picked?.name || null
   const shownCount = treeShownCount(list.length, !!q.trim(), extra, sel ? list.findIndex(o => o.name === sel) : -1)
   const shownList = shownCount >= list.length ? list : list.slice(0, shownCount)
+  /**
+   * U-16 列呈现：键/集合只显示其已有元数据列，无数据列隐藏而非「—」占位。
+   * 类型列：Redis 键类型（string/hash/…）恒显示；Mongo 集合类型多为
+   * collection 本身、与分类重复，仅在出现 timeseries 等异类时才显示。
+   * TTL 列：有键带回 ttl 才显示（旧主进程未回 ttl 时整列隐藏）。
+   */
+  const showType = isKey || (isCollection && (objs || []).some(o => o.meta?.type && o.meta.type !== 'collection'))
+  const showTtl = isKey && (objs || []).some(o => o.meta?.ttl !== undefined && o.meta?.ttl !== null)
+  const showTableCols = !isKey && !isCollection && !isMongoView
 
   /** 表大小：MySQL/MariaDB 由 information_schema 汇总 data_length + index_length（见 listObjects） */
   const fmtSize = (o: DbObject) => {
@@ -146,6 +161,17 @@ export function ObjectListPanel({ connId, database, category }: {
     if (Number.isNaN(d.getTime())) return String(raw)
     const p = (n: number) => String(n).padStart(2, '0')
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  }
+
+  /** Redis TTL（秒）：-1 = 无过期（∞），-2/缺失 = 键已不存在或未取到（留空，不占位 —） */
+  const fmtTtl = (o: DbObject) => {
+    const n = Number(o.meta?.ttl)
+    if (o.meta?.ttl === undefined || o.meta?.ttl === null || !Number.isFinite(n) || n === -2) return ''
+    if (n < 0) return '∞'
+    if (n < 60) return `${n}s`
+    if (n < 3600) return `${Math.floor(n / 60)}m ${n % 60}s`
+    if (n < 86400) return `${Math.floor(n / 3600)}h ${Math.floor((n % 3600) / 60)}m`
+    return `${Math.floor(n / 86400)}d ${Math.floor((n % 86400) / 3600)}h`
   }
 
   const openObject = async (o: DbObject) => {
@@ -301,9 +327,11 @@ export function ObjectListPanel({ connId, database, category }: {
 
     <div className="objlist-head">
       <span className="ol-name">{t('名')}</span>
-      <span className="ol-size">{t('表大小')}</span>
-      <span className="ol-comment">{t('注释')}</span>
-      <span className="ol-mtime">{t('修改日期')}</span>
+      {showTableCols && <span className="ol-size">{t('表大小')}</span>}
+      {showType && <span className="ol-type">{t('类型')}</span>}
+      {showTtl && <span className="ol-ttl">TTL</span>}
+      {showTableCols && <span className="ol-comment">{t('注释')}</span>}
+      {showTableCols && <span className="ol-mtime">{t('修改日期')}</span>}
     </div>
     <div className="objlist-body" aria-busy={busy}>
       {objs === null && (slow
@@ -325,10 +353,11 @@ export function ObjectListPanel({ connId, database, category }: {
         onDoubleClick={() => void openObject(o)}
         title={`${o.name}${o.meta?.comment ? ' · ' + o.meta.comment : ''}\n${t('单击选中 · 双击打开 · 右键更多操作')}`}>
         <span className="ol-name" title={o.name}><Icon name={meta.icon} size={13} color={meta.color} /> {o.name}</span>
-        <span className="ol-size">{isRoutine || isKey ? '—' : fmtSize(o)}</span>
-        {/* Redis 键没有注释，类型（string/hash/…）放在注释位，避免丢信息 */}
-        <span className="ol-comment" title={o.kind === 'key' ? String(o.meta?.type || '') : (o.meta?.comment || '')}>{o.kind === 'key' ? String(o.meta?.type || '') + (o.meta?.truncated ? t('（仅显示前 {n} 个键）', { n: Number(o.meta?.scanLimit) || 500 }) : '') : (o.meta?.comment || '')}</span>
-        <span className="ol-mtime">{fmtMtime(o)}</span>
+        {showTableCols && <span className="ol-size">{isRoutine ? '—' : fmtSize(o)}</span>}
+        {showType && <span className="ol-type" title={String(o.meta?.type || '')}>{String(o.meta?.type || '') + (o.meta?.truncated ? t('（仅显示前 {n} 个键）', { n: Number(o.meta?.scanLimit) || 500 }) : '')}</span>}
+        {showTtl && <span className="ol-ttl">{fmtTtl(o)}</span>}
+        {showTableCols && <span className="ol-comment" title={o.meta?.comment || ''}>{o.meta?.comment || ''}</span>}
+        {showTableCols && <span className="ol-mtime">{fmtMtime(o)}</span>}
       </div>)}
       {shownCount < list.length && <div className="objlist-row" style={{ color: 'var(--accent-ink)', fontSize: 11, cursor: 'pointer' }}
         onClick={() => setExtra(v => v + TREE_CAT_STEP)}>

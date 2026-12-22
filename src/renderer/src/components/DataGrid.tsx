@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { useStore, tableKey } from '../store/useStore'
@@ -14,6 +14,8 @@ import type { SortKey } from '@shared/types'
 import { rememberExportFormat } from './ExportFormatMenu'
 import { EmptyState } from './EmptyState'
 import { tablePagingView } from '@shared/tablePaging'
+import { stretchColumnWidths, stagedDisplayCount, nextNewRowEditTarget } from '@shared/lowExpC'
+import { buildGridFindMatrix, gridFindHits, type GridHit } from '@shared/gridFind'
 
 type Props = {
   columns: string[]
@@ -177,11 +179,13 @@ function validateCellValue(value: any, type: string | undefined, t: (k: string, 
  * 文本放父组件 state 时，宽表每敲一个字符都要重绘整张网格（数千个单元格），打字会明显卡顿。
  * 回车 / 失焦提交、Esc 取消；只触发一次 —— 提交会卸载输入框，卸载又会带出一次 blur。
  */
-function CellEditor({ initial, onInput, onCommit, onCancel }: {
+function CellEditor({ initial, onInput, onCommit, onCancel, onTab }: {
   initial: string
   onInput: (v: string) => void
   onCommit: () => void
   onCancel: () => void
+  /** 新行编辑专用：Tab/Shift+Tab 提交本格并连续移到下一列/上一列（不传则 Tab 走浏览器默认焦点移动） */
+  onTab?: (dir: 1 | -1) => void
 }) {
   const [value, setValue] = useState(initial)
   const fired = useRef(false)
@@ -193,6 +197,7 @@ function CellEditor({ initial, onInput, onCommit, onCancel }: {
       onKeyDown={e => {
         if (e.key === 'Enter') { e.preventDefault(); once(onCommit) }
         else if (e.key === 'Escape') { e.preventDefault(); once(onCancel) }
+        else if (e.key === 'Tab' && onTab) { e.preventDefault(); once(() => onTab(e.shiftKey ? -1 : 1)) }
       }} />
   )
 }
@@ -209,6 +214,7 @@ type RowHandlers = {
   draftInput: (v: string) => void
   commit: () => void
   cancel: () => void
+  tabMove: (dir: 1 | -1) => void
 }
 
 type GridRowProps = {
@@ -291,7 +297,7 @@ const GridRow = React.memo(function GridRow(props: GridRowProps) {
           onContextMenu={e => handlers.cellContextMenu(absoluteIndex, c, e)}
           onDoubleClick={() => handlers.cellDoubleClick(absoluteIndex, c)}>
           {isEditing
-            ? <CellEditor initial={editingInitial} onInput={handlers.draftInput} onCommit={handlers.commit} onCancel={handlers.cancel} />
+            ? <CellEditor initial={editingInitial} onInput={handlers.draftInput} onCommit={handlers.commit} onCancel={handlers.cancel} onTab={isNew ? handlers.tabMove : undefined} />
             : d.text}
         </td>
       })}
@@ -320,7 +326,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const seamlessSwapRef = useRef<{ top: number; left: number; swapped: boolean; at: number } | null>(null)
   const rows = localRows
   /** 单元格文本（null 显示空串，对象转 JSON）—— 查找与导出都要用，定义在最前面避免 TDZ */
-  const cellText = (v: any) => (v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v))
+  const cellText = (v: unknown) => (v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v))
   const [pending, setPending] = useState<Record<string, { row: number; col: string; value: any }>>({})
   /** 暂存的新增行 / 删除行（查询结果集：＋ 加一行、− 删选中行，点 ✓ 一起写库） */
   const [newRows, setNewRows] = useState<number[]>([])
@@ -336,7 +342,6 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const newSet = useMemo(() => new Set(newRows), [newRows])
   const delSet = useMemo(() => new Set(delRows), [delRows])
   const pendingCount = Object.keys(pending).length + newRows.length + delRows.length
-  useEffect(() => { onPendingCount?.(pendingCount) }, [pendingCount, onPendingCount])
   /**
    * 外层行集变化分三类，只有真·新结果集才重置：
    * 1. 自己提交回写的那份（committedRowsRef 命中）：本地行已是提交后行集，
@@ -408,6 +413,15 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const [headerMenu, setHeaderMenu] = useState<{ x: number; y: number; col: string } | null>(null)
   const [editingDirty, setEditingDirty] = useState(false)
   useEffect(() => { onEditingDirty?.(editingDirty) }, [editingDirty, onEditingDirty])
+  /**
+   * 暂存显示计数（口径统一）：编辑中未确认的改动只在还没被算进去时 +1 ——
+   * 新增行已按行计、已暂存格已按格计，编辑中不再重复加（此前新行编辑中 2 处、回车后 1 处）。
+   * 上报外层的就是这个数，外层底栏不要再自己 +editingDirty。
+   */
+  const displayPendingCount = stagedDisplayCount({
+    pendingKeys: Object.keys(pending), newRows, delRows, editing, editingDirty
+  })
+  useEffect(() => { onPendingCount?.(displayPendingCount) }, [displayPendingCount, onPendingCount])
   const [range, setRange] = useState({ start: 0, end: 80 })
   const [rowH, setRowH] = useState(ROW_H)
   const [menu, setMenu] = useState<{ x: number; y: number; row: number; col: string } | null>(null)
@@ -589,6 +603,18 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     finalWidthsRef.current = finalWidthsRaw
     return finalWidthsRaw
   }, [finalWidthsRaw])
+  /** 网格容器宽（recomputeCols 量）：窄列铺满用，窗口/侧栏变化经 ResizeObserver 跟上 */
+  const [containerW, setContainerW] = useState(0)
+  /**
+   * 展示列宽：列宽总和小于容器时按比例铺满（手动列保持原宽、其余分摊，
+   * 全手动时末列弹性），右侧不再大片空白；宽表总和 ≥ 容器时与 finalWidths
+   * 同一引用，横向滚动不变。只算展示、不写 userWidthsCache，列宽记忆不被破坏。
+   */
+  const displayWidths = useMemo(
+    () => stretchColumnWidths(visibleColumns, finalWidths, new Set(Object.keys(userWidths)),
+      containerW - (showRowNumbers ? ROWNUM_W : 0)),
+    [visibleColumns, finalWidths, userWidths, containerW, showRowNumbers]
+  )
   /**
    * 拖拽列右边界调宽。
    * 只改这一列：其它列的宽度保持不动，表格总宽随之变化，超出容器就横向滚动。
@@ -596,7 +622,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const startResize = (col: string, e: React.MouseEvent) => {
     e.preventDefault(); e.stopPropagation()
     const startX = e.clientX
-    const startW = finalWidths[col] ?? 120
+    // 起点用展示宽（窄列铺满后的实际宽）：拖到哪手动宽就记到哪，其余列重新分摊铺满
+    const startW = displayWidths[col] ?? 120
     const onMove = (ev: MouseEvent) => {
       const w = Math.max(COL_MIN_W, Math.min(COL_MAX_W, Math.round(startW + ev.clientX - startX)))
       setUserWidths(prev => (prev[col] === w ? prev : { ...prev, [col]: w }))
@@ -773,12 +800,13 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const [colRange, setColRange] = useState({ start: 0, end: COL_VIRTUAL_THRESHOLD })
   const colOffsets = useMemo(() => {
     const o = [showRowNumbers ? ROWNUM_W : 0]
-    for (const c of visibleColumns) o.push(o[o.length - 1] + (finalWidths[c] ?? 120))
+    for (const c of visibleColumns) o.push(o[o.length - 1] + (displayWidths[c] ?? 120))
     return o
-  }, [visibleColumns, finalWidths, showRowNumbers])
+  }, [visibleColumns, displayWidths, showRowNumbers])
   const recomputeCols = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
+    setContainerW(prev => (prev === el.clientWidth ? prev : el.clientWidth))
     if (visibleColumns.length <= COL_VIRTUAL_THRESHOLD) {
       setColRange(prev => (prev.start === 0 && prev.end === visibleColumns.length ? prev : { start: 0, end: visibleColumns.length }))
       return
@@ -786,7 +814,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     const w = columnWindow(colOffsets, el.scrollLeft, el.clientWidth, COL_OVERSCAN_PX)
     setColRange(prev => (prev.start === w.start && prev.end === w.end ? prev : { start: w.start, end: w.end }))
   }, [visibleColumns.length, colOffsets])
-  useEffect(() => { recomputeCols() }, [recomputeCols])
+  // 布局阶段量容器宽：首帧就铺满，不先窄后宽闪一下
+  useLayoutEffect(() => { recomputeCols() }, [recomputeCols])
   // 容器尺寸变化（侧栏拖拽/窗口缩放/标签切回）后窗口要跟上，否则右侧露白或多渲染
   const recomputeColsRef = useRef(recomputeCols)
   recomputeColsRef.current = recomputeCols
@@ -1237,41 +1266,67 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     return () => window.removeEventListener('gewudb:grid-op', handler as EventListener)
   })
 
-  const commit = async () => {
+  /** 提交本格；返回是否落位成功（Tab 连续下一列靠它决定要不要前进，校验失败不前进） */
+  const commit = async (): Promise<boolean> => {
     const cell = editing
     setEditing(null)
     setEditingDirty(false)
-    if (!cell || !ctx || readOnly) return
+    if (!cell || !ctx || readOnly) return false
     const { row, col, initial } = cell
     const draft = draftRef.current
-    if (draft === initial) return
+    if (draft === initial) return true
     const value = draft === 'NULL' ? null : draft
     // ObjectId 是文档身份，`$set` 时会被主进程剔掉，暂存了也提交不了；直接说清楚，别让它进待应用队列
     if (/ObjectId/.test(columnTypes[col] || '')) {
       toast(t('_id 由数据库生成，不支持修改'), 'info')
-      return
+      return false
     }
     // 列类型校验：非法值不进暂存队列，避免写库时被数据库静默转换成 0 而界面还报成功
     const invalid = validateCellValue(value, columnTypes[col], t)
-    if (invalid) { toast(`${col}: ${invalid}`, 'err'); return }
+    if (invalid) { toast(`${col}: ${invalid}`, 'err'); return false }
     // 新增行无论哪种编辑模式都只在本地暂存：整行在点 ✓ 时拼成一条 INSERT
     if (isNewRow(row)) {
       setLocalRows(prev => prev.map((r, i) => i === row ? { ...r, [col]: value } : r))
-      return
+      return true
     }
     // 表数据 / 查询结果统一走「暂存 → 应用」模式：回车只标洋红，点 ✓ 才写库。
     // 不做 toast —— 反馈就是洋红单元格 + 底栏「已暂存 N 处」。
     if (stageEdits) {
       setPending(prev => ({ ...prev, [`${row}:${col}`]: { row, col, value } }))
       setLocalRows(prev => prev.map((r, i) => i === row ? { ...r, [col]: value } : r))
-      return
+      return true
     }
     const key: any = {}
     const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
     for (const k of pks) key[k] = sourceRows[row]?.[k]
     const res = await window.api.data.update(ctx.connId, ctx.database, ctx.table, key, { [col]: value })
-    if (res.ok) { toast(m(res.message), 'ok'); patchCellLocally(row, col, value) }
-    else toast(m(res.message), 'err')
+    if (res.ok) { toast(m(res.message), 'ok'); patchCellLocally(row, col, value); return true }
+    toast(m(res.message), 'err')
+    return false
+  }
+
+  /**
+   * 新行编辑 Tab / Shift+Tab：先提交本格，再连续进入下一列 / 上一列编辑
+   * （此前 Tab 焦点跳到「添加记录」按钮，填一行要反复双击）。
+   * 末列 Tab 去下一条新增行首列；没有下一条就提交后退出编辑、活动格留在末列，
+   * 不自动加行、不跳按钮。校验失败不前进（与回车一致，本格不落位）。
+   */
+  const tabMove = async (dir: 1 | -1) => {
+    const cell = editing
+    if (!cell) return
+    const target = nextNewRowEditTarget(visibleColumns, cell.col, dir, newRows, cell.row)
+    if (!(await commit())) return
+    if (target) {
+      // 虚拟滚动下目标行可能不在渲染窗口内：先滚过去，编辑框才挂得上、焦点才落得下
+      if (useVirtual && scrollRef.current) {
+        const el = scrollRef.current
+        const top = target.row * rowH
+        if (top < el.scrollTop || top > el.scrollTop + el.clientHeight - rowH * 2) {
+          el.scrollTop = Math.max(0, top - 60)
+        }
+      }
+      beginEdit(target.row, target.col)
+    }
   }
 
   /**
@@ -1284,7 +1339,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     const { row, col } = editing
     const draft = draftRef.current
     const value = draft === 'NULL' ? null : draft
-    const next = { ...pending, [`${row}:${col}`]: { row, col, value } }
+    // 新增行整行拼一条 INSERT、本格不单独进 pending（与 commit 一致）：
+    // 否则应用校验失败留下的 pending 会和新增行双计，暂存数又变 2 处
+    const next = isNewRow(row) ? pending : { ...pending, [`${row}:${col}`]: { row, col, value } }
     // 新增行也回写本地行；effectiveRows 是同步快照，apply 同 tick 读它组装 INSERT，
     // 不能读尚未生效的 localRows state，否则最后填的字段会丢
     const effectiveRows = localRows.map((r, i) => i === row ? { ...r, [col]: value } : r)
@@ -1432,7 +1489,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     if (!pendingCount && !editingDirty) return
     setPending({}); setNewRows([]); setDelRows([]); setEditing(null); setEditingDirty(false); setPastedAuto({})
     setLocalRows(sourceRows)
-    toast(t('已取消 {n} 处暂存修改', { n: pendingCount }), 'info')
+    toast(t('已取消 {n} 处暂存修改', { n: displayPendingCount }), 'info')
   }
 
   /**
@@ -1443,7 +1500,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     if (!pendingCount && !editingDirty) return true
     return await confirmOk({
       tone: 'warning',
-      message: t('有 {n} 处修改尚未应用，{action}会丢弃这些修改，继续吗？', { n: pendingCount + (editingDirty ? 1 : 0), action })
+      message: t('有 {n} 处修改尚未应用，{action}会丢弃这些修改，继续吗？', { n: displayPendingCount, action })
     })
   }
   /** 翻页 / 排序：先确认再走，避免暂存改动被新数据冲掉 */
@@ -1551,68 +1608,19 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
    */
   const addRow = () => { addStagedRow() }
 
-  /** 查找命中项（字段名 + 单元格值）：字段名命中记 row = -1，单元格命中记行号 + 列名。 */
+  /** 查找命中项（字段名 + 单元格值）：字段名命中记 row = -1，单元格命中记行号 + 列名。
+   *  匹配逻辑抽到 shared/gridFind（P3：文本矩阵打开查找时建一次，敲键只扫候选行） */
   const findQuery = findText.trim()
-  const hits = useMemo(() => {
-    if (!findQuery) return [] as Array<{ row: number; col: string }>
-    const q = findQuery.toLowerCase()
-    // 全字匹配的词边界：
-    // 1) 字母 / 数字 / 下划线（含中文等 Unicode 文字，\p{L}\p{N}）都算词内字符；
-    // 2) 连字符 / 斜杠 / 点 / 冒号 / @ / # 这类连接符，若另一侧还连着词内字符
-    //    （URL 路径 /2025/9/1/、日期 2025/9/1、UUID、小数、id-1、王兰-1），也算同一个词里。
-    // 这样搜「1」不会命中 URL / 日期 / 王兰1 里的 1，搜「王」不会命中 王兰 / 王继伟，
-    // 而 1、status=1、(1)、a 1 b、world. 这类独立成词的仍能命中。
-    const WORD = /[\p{L}\p{N}_]/u
-    const JOINER = '-/.:@#'
-    const wordBoundary = (raw: string, s: number, e: number) => {
-      const blocked = (i: number, dir: number) => {
-        const ch = raw[i]
-        if (ch === undefined) return false
-        if (WORD.test(ch)) return true
-        if (!JOINER.includes(ch)) return false
-        const next = raw[i + dir]
-        return next !== undefined && WORD.test(next)
-      }
-      return !blocked(s - 1, -1) && !blocked(e, 1)
-    }
-    let re: RegExp | null = null
-    let reG: RegExp | null = null
-    if (useRegex) {
-      // 正则用原始大小写（toLowerCase 会把 \D、[A-Z] 这类语义改掉），忽略大小写交给 i 标志
-      try {
-        re = new RegExp(findQuery, 'i')
-        if (wholeWord) reG = new RegExp(findQuery, 'gi')
-      } catch { return [] as Array<{ row: number; col: string }> }
-    }
-    const match = (raw: string) => {
-      if (re) {
-        if (!wholeWord) return re.test(raw)
-        // 正则 + 全字匹配：逐个命中检查整词边界
-        for (const m of raw.matchAll(reG!)) {
-          if (!m[0]) continue
-          if (wordBoundary(raw, m.index!, m.index! + m[0].length)) return true
-        }
-        return false
-      }
-      if (wholeWord) {
-        const low = raw.toLowerCase()
-        for (let from = 0; ;) {
-          const i = low.indexOf(q, from)
-          if (i < 0) return false
-          if (wordBoundary(raw, i, i + q.length)) return true
-          from = i + 1
-        }
-      }
-      return raw.toLowerCase().includes(q)
-    }
-    const out: Array<{ row: number; col: string }> = []
-    // 字段名（表头）也参与查找：命中排在前面，跳转时高亮表头
-    columns.forEach(c => { if (match(c)) out.push({ row: -1, col: c }) })
-    rows.forEach((r, ri) => columns.forEach(c => {
-      if (match(cellText(r[c]))) out.push({ row: ri, col: c })
-    }))
-    return out
-  }, [rows, columns, findQuery, useRegex, wholeWord])
+  const findMatrix = useMemo(
+    () => (findOpen ? buildGridFindMatrix(rows, columns, cellText) : null),
+    // cellText 是纯函数（无闭包状态），rows/columns 引用变化才重建矩阵
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [findOpen, rows, columns]
+  )
+  const hits = useMemo(
+    () => (findMatrix ? gridFindHits(findMatrix, columns, findQuery, { useRegex, wholeWord }) : [] as GridHit[]),
+    [findMatrix, columns, findQuery, useRegex, wholeWord]
+  )
   /** 命中按行分组：行 memo 只拿本行那份，查找变化不连带全部行重绘 */
   const hitByRow = useMemo(() => {
     const map = new Map<number, Set<string>>()
@@ -2135,7 +2143,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     cellDoubleClick: beginEdit,
     draftInput: onDraftInput,
     commit: () => void commit(),
-    cancel: cancelEditing
+    cancel: cancelEditing,
+    tabMove: dir => void tabMove(dir)
   }
   const rowHandlers = useMemo<RowHandlers>(() => ({
     clickRowNum: (i, e) => rowHandlersRef.current!.clickRowNum(i, e),
@@ -2146,7 +2155,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     cellDoubleClick: (r, c) => rowHandlersRef.current!.cellDoubleClick(r, c),
     draftInput: v => rowHandlersRef.current!.draftInput(v),
     commit: () => rowHandlersRef.current!.commit(),
-    cancel: () => rowHandlersRef.current!.cancel()
+    cancel: () => rowHandlersRef.current!.cancel(),
+    tabMove: dir => rowHandlersRef.current!.tabMove(dir)
   }), [])
 
   // M5：行 key 用主键值（排序/刷新后同一行不串编辑/选中态），重复主键加出现序
@@ -2165,7 +2175,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     return <GridRow key={rowKeys[absoluteIndex] ?? absoluteIndex}
       row={r} index={absoluteIndex}
       cols={windowCols} colStart={colWin.start}
-      widths={finalWidths} numCols={numCols}
+      widths={displayWidths} numCols={numCols}
       showRowNumbers={!!showRowNumbers} baseOffset={baseOffset}
       rowHl={selectedRows.length ? selectedRowSet.has(absoluteIndex) : selected === absoluteIndex}
       multisel={selectedRows.length > 1 && selectedRowSet.has(absoluteIndex)}
@@ -2212,7 +2222,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
                   onMouseEnter={e => showColTip(c, e.currentTarget)}
                   onMouseLeave={hideColTip}
                   onMouseDown={hideColTip}
-                  style={finalWidths[c] ? { width: finalWidths[c], minWidth: finalWidths[c], maxWidth: finalWidths[c] } : undefined}
+                  style={displayWidths[c] ? { width: displayWidths[c], minWidth: displayWidths[c], maxWidth: displayWidths[c] } : undefined}
                   onClick={e => clickHeader(c, e)}
                   onContextMenu={e => { e.preventDefault(); setHeaderMenu({ x: e.clientX, y: e.clientY, col: c }) }}>
                   {/* 两行表头：列名 + 类型 */}
@@ -2259,7 +2269,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         <span>{t('{n} 列', { n: visibleColumns.length })}</span>
         {durationMs != null && <><i>·</i><span>{durationMs} ms</span></>}
         <div className="spacer" />
-        {!readOnly && ctx && <span className="gs-hint">{pendingCount || editingDirty ? t('已暂存 {n} 处，点 ✓ 应用', { n: pendingCount + (editingDirty ? 1 : 0) }) : t('双击或 F2 编辑单元格，回车暂存，点 ✓ 应用')}</span>}
+        {!readOnly && ctx && <span className="gs-hint">{pendingCount || editingDirty ? t('已暂存 {n} 处，点 ✓ 应用', { n: displayPendingCount }) : t('双击或 F2 编辑单元格，回车暂存，点 ✓ 应用')}</span>}
         {readOnly && <span className="gs-hint">{t('右键单元格可复制为 JSON / INSERT')}</span>}
         {!readOnly && ctx && <>
           <button className="btn ghost icon" disabled={!pendingCount && !editingDirty} title={t('应用 ✓')} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()}><Icon name="check" size={17} color="var(--green)" /></button>
@@ -2273,7 +2283,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         {!readOnly && ctx && <>
           <button className="btn ghost icon" onClick={() => void addRow()} title={t('添加记录 ＋')}><Icon name="plus" size={17} /></button>
           <button className="btn ghost icon" onClick={() => { if (stageEdits) deleteStagedRow(); else void deleteSelected() }} disabled={selected == null && !activeCell} title={t('删除记录 −')}><Icon name="minusCircle" size={17} /></button>
-          {pendingCount + (editingDirty ? 1 : 0) > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: pendingCount + (editingDirty ? 1 : 0) })}</span>}
+          {displayPendingCount > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: displayPendingCount })}</span>}
           <button className="btn ghost icon" disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()} title={t('应用 ✓')}><Icon name="check" size={17} color="var(--green)" /></button>
           <button className="btn ghost icon" disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={cancelPending} title={t('取消 ✕')}><Icon name="close" size={16} /></button>
           <button className="btn ghost icon" onClick={async () => { if (await confirmDiscard(t('刷新'))) onChanged?.() }} title={t('刷新 ⟳')}><Icon name="refresh" size={17} /></button>

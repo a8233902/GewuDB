@@ -4,6 +4,7 @@ import { useStore } from '../store/useStore'
 import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
 import type { HistoryEntry } from '@shared/types'
+import { historyStatusOf } from '@shared/historyStatus'
 import { confirmOk } from './ConfirmDialog'
 import { copyToClipboard } from '../utils/clipboard'
 import { sqlErrorCode } from '../sqlHelp'
@@ -158,9 +159,10 @@ export function HistoryPanel({ active, onClose, onRestore }: {
       )}
       {list.map(h => {
         const cat = catOf(h)
-        return <div key={h.id} className={`hist-card ${h.success ? '' : 'failed'}`} onClick={() => setDetail(h)}>
+        const status = historyStatusOf(h)
+        return <div key={h.id} className={`hist-card ${status === 'success' ? '' : 'failed'}`} onClick={() => setDetail(h)}>
           <div className="hc-top">
-            <span className={`hc-tag ${h.success ? cat : 'fail'}`}>{h.success ? catLabel(cat) : t('失败')}</span>
+            <span className={`hc-tag ${status === 'success' ? cat : 'fail'}`}>{status === 'success' ? catLabel(cat) : status === 'cancelled' ? t('已取消执行') : t('失败')}</span>
             <span className="hc-op">{firstKeyword(h.sql) || '-'}</span>
             <div className="spacer" />
             <span className="hc-time">{shortTime(h.at)}</span>
@@ -170,8 +172,8 @@ export function HistoryPanel({ active, onClose, onRestore }: {
             <Icon name="server" size={11} color="var(--fg-3)" />
             <span className="hc-conn">{h.connName}{h.database ? ` / ${h.database}` : ''}</span>
             <div className="spacer" />
-            {!h.success && <span className="hc-fail" title={h.error || ''}>{t('失败')}{sqlErrorCode(h.error) ? ` · ${sqlErrorCode(h.error)}` : ''}</span>}
-            <span className={`hc-dur ${h.success ? durClass(h.durationMs) : 'slow'}`}>{h.durationMs} ms</span>
+            {status !== 'success' && <span className="hc-fail" title={h.error || ''}>{status === 'cancelled' ? t('已取消执行') : t('失败')}{status === 'failed' && sqlErrorCode(h.error) ? ` · ${sqlErrorCode(h.error)}` : ''}</span>}
+            <span className={`hc-dur ${status === 'success' ? durClass(h.durationMs) : 'slow'}`}>{h.durationMs} ms</span>
           </div>
         </div>
       })}
@@ -195,8 +197,16 @@ export function HistoryPanel({ active, onClose, onRestore }: {
           <div className="kv"><span className="k">{t('影响行数')}</span><span className="v">{detail.affectedRows ?? 0}</span></div>
           <div className="kv"><span className="k">{t('回滚')}</span><span className="v">{t('无回滚 SQL')}</span></div>
           <div className="kv"><span className="k">{t('状态')}</span><span className="v">
-            {detail.success ? t('成功') : <span className="hd-fail">{t('失败')}{sqlErrorCode(detail.error) ? ` · ${sqlErrorCode(detail.error)}` : ''}</span>}
+            {historyStatusOf(detail) === 'success' ? t('成功')
+              : historyStatusOf(detail) === 'cancelled' ? <span className="hd-fail">{t('已取消执行')}</span>
+              : <span className="hd-fail">{t('失败')}{sqlErrorCode(detail.error) ? ` · ${sqlErrorCode(detail.error)}` : ''}</span>}
           </span></div>
+          {(detail.statements?.length ?? 0) > 1 && detail.statements!.map((st, i) => (
+            <div className="kv" key={i}>
+              <span className="k">{i + 1}. {st.status === 'ok' ? t('成功') : st.status === 'cancelled' ? t('已取消（被停止）') : st.status === 'skipped' ? t('未执行') : t('失败')}</span>
+              <span className="v" title={st.error || st.sql}>{st.sql.replace(/\s+/g, ' ').trim()}</span>
+            </div>
+          ))}
 
           <div className="hd-sql-head">
             <span>SQL</span>

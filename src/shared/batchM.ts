@@ -21,6 +21,8 @@ export function likePatternFor(op: 'contains' | 'notContains' | 'startsWith' | '
 }
 
 const NUMERIC_TYPE = /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|money|smallmoney|bit|year)/i
+const INT_TYPE = /^(tinyint|smallint|mediumint|int|integer|bigint|bit|year)/i
+const DECIMAL_TYPE = /^(decimal|numeric|money|smallmoney)/i
 const BOOL_TYPE = /^(bool|boolean)/i
 
 /**
@@ -28,7 +30,7 @@ const BOOL_TYPE = /^(bool|boolean)/i
  * 避免 MSSQL 全 NVarChar 隐式转换走不了索引 / Mongo 字符串匹配不到数字。
  * 转不动（非数字文本）原样返回，交给数据库报错而不是悄悄变 0。
  */
-export function coerceTypedFilterValue(value: any, columnType?: string): any {
+export function coerceTypedFilterValue(value: unknown, columnType?: string): unknown {
   if (value === null || value === undefined || typeof value !== 'string') return value
   const t = String(columnType || '').trim()
   if (!t) return value
@@ -39,8 +41,16 @@ export function coerceTypedFilterValue(value: any, columnType?: string): any {
   }
   if (NUMERIC_TYPE.test(t)) {
     const s = value.trim()
-    if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(s)) return Number(s)
-    return value
+    if (!/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(s)) return value
+    // L2：超出 JS 安全整数的整数、定点小数一律保留原文字符串交给数据库精确比较，
+    // Number() 会把 9007199254740993 变成 ...992、1e999 变成 Infinity，筛错行比走索引重要
+    if (DECIMAL_TYPE.test(t)) return s
+    if (INT_TYPE.test(t) && /^-?\d+$/.test(s)) {
+      const n = Number(s)
+      return Number.isSafeInteger(n) ? n : s
+    }
+    const n = Number(s)
+    return Number.isFinite(n) ? n : s
   }
   return value
 }
@@ -49,10 +59,20 @@ export function coerceTypedFilterValue(value: any, columnType?: string): any {
  * Mongo 无模式筛选的等值变体（M9）：同一文本可能是字符串/数字/布尔字段，
  * 用 $in 同时匹配三种存法；纯文本只回自身，避免误匹配。
  */
-export function mongoFilterValues(value: string): any[] {
-  const out: any[] = [value]
+export function mongoFilterValues(value: string): unknown[] {
+  const out: unknown[] = [value]
   const s = String(value).trim()
-  if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(s)) out.push(Number(s))
+  if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(s)) {
+    // L2：大整数用 BigInt（驱动编码为 int64）精确匹配，不用丢精度的 Number；
+    // 超出 int64 的整数只留字符串形态，不误匹配相邻值
+    if (/^-?\d+$/.test(s) && !Number.isSafeInteger(Number(s))) {
+      const b = BigInt(s)
+      if (b >= -(2n ** 63n) && b <= 2n ** 63n - 1n) out.push(b)
+    } else {
+      const n = Number(s)
+      if (Number.isFinite(n)) out.push(n)
+    }
+  }
   if (/^(true|false)$/i.test(s)) out.push(s.toLowerCase() === 'true')
   return out
 }

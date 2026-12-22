@@ -3,7 +3,7 @@ import { createClient } from 'redis'
 import type { RedisClientType } from 'redis'
 import { BaseAdapter, makeResult } from './base'
 import { bi } from '../../shared/i18n'
-import { shapeRedisReply, sanitizeRedisReply } from '../../shared/redisReply'
+import { shapeRedisReply, sanitizeRedisReply, redisTtlText } from '../../shared/redisReply'
 import { safePageWindow } from '../../shared/security'
 import { parseRedisDbIndex, redisScanTruncated } from '../../shared/batchL'
 import type { QueryExecOptions } from './base'
@@ -226,13 +226,18 @@ export class RedisAdapter extends BaseAdapter {
     const truncated = dropped || redisScanTruncated(keys.length, KEY_SCAN_LIMIT, cursor === '0')
     if (truncated) log.warn('redis', `键列表超过 ${KEY_SCAN_LIMIT} 个，仅显示前 ${KEY_SCAN_LIMIT} 个`)
 
-    // TYPE 全量 pipeline：500 条命令一次 flush（node-redis 同 tick 写入即流水线），
-    // 原按 100 分批串行等回复，共 5 轮往返；现 1 轮（回复流式返回）。
-    const types = await Promise.all(keys.map(k => this.typeOf(c, k).catch(() => 'unknown')))
+    // TYPE + TTL 全量 pipeline：同 tick 写入即流水线，一次 flush（回复流式返回）。
+    // TTL 供键列表「TTL」列（U-16）；取不到时 meta 不带 ttl，UI 整列隐藏。
+    const [types, ttls] = await Promise.all([
+      Promise.all(keys.map(k => this.typeOf(c, k).catch(() => 'unknown'))),
+      Promise.all(keys.map(k => c.sendCommand(['TTL', k])
+        .then(v => (v === null || v === undefined ? undefined : Number(v)))
+        .catch(() => undefined)))
+    ])
     const objs = keys
-      .map((k, j) => ({ kind: 'key' as const, name: k, container: database, meta: { type: types[j] } as Record<string, any> }))
+      .map((k, j) => ({ kind: 'key' as const, name: k, container: database, meta: { type: types[j], ttl: ttls[j] } as Record<string, any> }))
       .sort((a, b) => a.name.localeCompare(b.name))
-    // 截断标记只挂首行注释列，避免 500 行重复同一提示
+    // 截断标记只挂首行类型列，避免 500 行重复同一提示
     if (truncated && objs.length) { objs[0].meta.truncated = true; objs[0].meta.scanLimit = KEY_SCAN_LIMIT }
     return objs
   }
@@ -495,9 +500,19 @@ export class RedisAdapter extends BaseAdapter {
     const c = await this.clientFor(db, 'meta')
     const type = await this.typeOf(c, opts.table)
     const { pageSize, offset: start } = safePageWindow(opts.page, opts.pageSize)
-    const { rows, total, note } = await this.pageOfKey(c, db, opts.table, type, start, pageSize)
-    const result = makeResult(rows, t0, { maxRows: this.maxRowsLimit, info: `${type} · ${total}${note ? ' · ' + note : ''}` })
-    return { ...result, total }
+    // TTL 与取页并行（所有类型一致，string 详情此前不显 TTL）；取不到不挡详情
+    const [page, ttlRaw] = await Promise.all([
+      this.pageOfKey(c, db, opts.table, type, start, pageSize),
+      c.sendCommand(['TTL', opts.table]).catch(() => null)
+    ])
+    const { rows, total, note } = page
+    const ttl = ttlRaw === null || ttlRaw === undefined ? undefined : Number(ttlRaw)
+    const ttlText = redisTtlText(ttl)
+    const info = `${type} · ${total}`
+      + (ttlText ? ' · ' + bi(ttlText.zh, ttlText.en) : '')
+      + (note ? ' · ' + note : '')
+    const result = makeResult(rows, t0, { maxRows: this.maxRowsLimit, info })
+    return { ...result, total, ...(ttl !== undefined && Number.isFinite(ttl) ? { ttl } : {}) }
   }
 
   async insertFresh(): Promise<{ ok: boolean; message: string }> {

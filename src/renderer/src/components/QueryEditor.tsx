@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { sql, PostgreSQL, MySQL, MSSQL } from '@codemirror/lang-sql'
-import { autocompletion, closeCompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
+import { acceptCompletion, autocompletion, closeCompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
 import { Prec, StateEffect, StateField } from '@codemirror/state'
 import { Decoration, EditorView, hoverTooltip, keymap } from '@codemirror/view'
 import { toggleComment } from '@codemirror/commands'
@@ -924,13 +924,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   // 换连接（或库列表刷新）后对象树是另一套，表 → 库的定位结果作废
   useEffect(() => { dbOfCache.current.clear(); idxRef.current = { connId: '', at: 0, list: null } }, [connId, dbs.length])
 
-  // 打开编辑器就预取一次全库表索引：第一次敲 `库名.` 或 FROM 后的表名列表能立刻出结果。
-  // 以前是并发拉 30 个库的对象列表，那 1~2 秒的负载会把编辑器首次输入拖慢。
-  useEffect(() => {
-    if (!connId) return
-    const id = window.setTimeout(() => { void getTableIndex() }, 200)
-    return () => window.clearTimeout(id)
-  }, [connId, getTableIndex])
+  // 补全数据懒加载（19）：打开编辑器不再预取全库表索引——只看不敲补全的
+  // 标签不付这份负载；第一次真正触发表名/字段补全时 getTableIndex 按需拉取并缓存。
 
   /**
    * 异步补全：库名. → 该库表（带中文注释）；表名. / 别名. → 字段；
@@ -1318,6 +1313,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // （对象名 | 「库.表  [类型]  -- 注释」），不再单开定宽注释列
       optionClass: (c: any) => `q-opt q-opt-${c.type || 'text'}`
     }),
+    // 补全菜单打开时 Tab 接受选中补全（与 Enter 一致）；没打开时 acceptCompletion
+    // 返回 false 放行，Tab 仍走 basicSetup 的缩进。Shift+Tab 不绑，保持反缩进。
+    Prec.highest(keymap.of([{ key: 'Tab', run: acceptCompletion }])),
     // 编辑器命令键位来自快捷键定义表（选项→快捷键可改绑/解绑，默认 Ctrl+Shift+Enter /
     // Ctrl+Enter / Ctrl+R / Ctrl+/ / Ctrl+Shift+U / Ctrl+Shift+L）。
     // 必须抢在 CodeMirror 默认 Mod-Enter（插入换行）之前，否则执行键会先塞空行；
@@ -1921,7 +1919,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const countFailed = !explainShownRef.current && activeSet?.countPhase === 'failed'
   /** 结果网格有暂存修改时，翻页/改页大小/切结果集会冲掉暂存，先确认 */
   const confirmDiscardPending = async (action: string) => {
-    const n = pendingCount + (editDirty ? 1 : 0)
+    const n = pendingCount
     if (!n) return true
     return await confirmOk({
       tone: 'warning',
@@ -2301,7 +2299,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       canPrev: showPaging ? paging.canPrev : undefined,
       canNext: showPaging ? paging.canNext : undefined,
       canLast: showPaging ? paging.canLast : undefined,
-      pending: pendingCount + (editDirty ? 1 : 0)
+      pending: pendingCount
     })
     // t 不放进依赖：i18n 的 t 每次渲染都是新函数，放进去会来回触发
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2570,7 +2568,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               </button>
               <button className={`ok${pendingCount || editDirty ? ' armed' : ''}`} disabled={!pendingCount && !editDirty}
                 onMouseDown={e => e.preventDefault()}
-                title={pendingCount || editDirty ? t('应用 {n} 处修改 ✓', { n: pendingCount + (editDirty ? 1 : 0) }) : t('没有待应用的修改')}
+                title={pendingCount || editDirty ? t('应用 {n} 处修改 ✓', { n: pendingCount }) : t('没有待应用的修改')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'applyPending' } }))}>
                 <Icon name="check" size={17} strokeWidth={3.2} />
               </button>

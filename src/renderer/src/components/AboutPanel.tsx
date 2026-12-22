@@ -56,7 +56,7 @@ export function AboutPanel() {
       <div className="about-hero-text">
         <div className="about-title">GewuDB</div>
         <div className="about-subtitle">{t('跨平台多数据库管理工作台')}</div>
-        <div className="about-version">{t('版本 {v}', { v: info?.version || '1.0.0' })} · MIT License</div>
+        <div className="about-version">{t('版本 {v}', { v: info?.version || '…' })} · MIT License</div>
       </div>
     </div>
 

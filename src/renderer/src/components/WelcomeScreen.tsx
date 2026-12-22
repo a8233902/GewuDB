@@ -4,6 +4,7 @@ import { useI18n } from '../i18n'
 import { useStore } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import type { ConnectionConfig, HistoryEntry } from '@shared/types'
+import { historyStatusOf } from '@shared/historyStatus'
 import { EmptyState } from './EmptyState'
 
 /**
@@ -111,7 +112,7 @@ export function WelcomeScreen({
               <Icon name="history" size={14} color="var(--fg-3)" />
               <span className="wc-conn-text">
                 <span className="wc-conn-name">{sqlTitle(h.sql)}</span>
-                <span className="wc-conn-sub">{h.connName || connName(h.connId)} · {fmtTime(h.at)}{h.error ? ' · ' + t('失败') : ''}</span>
+                <span className="wc-conn-sub">{h.connName || connName(h.connId)} · {fmtTime(h.at)}{historyStatusOf(h) === 'cancelled' ? ' · ' + t('已取消执行') : h.error ? ' · ' + t('失败') : ''}</span>
               </span>
               <span className="wc-hist-time">{h.durationMs != null ? `${h.durationMs} ms` : ''}</span>
             </button>)}

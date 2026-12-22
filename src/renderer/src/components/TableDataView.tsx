@@ -178,7 +178,6 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const [formDraft, setFormDraft] = useState<Record<string, string>>({})
   /** 网格暂存数（DataGrid 上报）：筛选/排序等绕过网格的操作前据此确认丢弃 */
   const [gridPending, setGridPending] = useState(0)
-  const [gridEditingDirty, setGridEditingDirty] = useState(false)
   /** 丢弃确认被取消时强制重渲染：排序下拉等受控控件的 DOM 值要回落到 state */
   const [, setGuardTick] = useState(0)
   // selector 化（性能组 11）：此前裸 useStore() 订阅整个 store，任意标签的
@@ -249,9 +248,12 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         ? ' ORDER BY ' + sorts.map(s => `${q(s.field)} ${s.order === 'desc' ? 'DESC' : 'ASC'}`).join(', ')
         : ''
       useStore.getState().setStatusInfo({ tabId,
-        // Redis 没有 SQL：状态栏显示「查看键 名称（dbN）」，避免出现假 SQL
+        // Redis 没有 SQL：状态栏显示「查看键 名称（dbN）· TTL …」，避免出现假 SQL；
+        // TTL 所有类型一致显示（-1 永不过期、-2 键已不存在不重复标注）
         sql: conn?.type === 'redis'
           ? tPlain('查看键 {name}（{db}）', { name: table, db: database || 'db0' })
+            + (typeof r.ttl === 'number' && r.ttl >= 0 ? ' · ' + tPlain('TTL {n} 秒', { n: Math.floor(r.ttl) })
+              : r.ttl === -1 ? ' · ' + tPlain('TTL 永不过期') : '')
           : 'SELECT * FROM ' + (database ? q(database) + '.' : '') + q(table) + whereSql + orderSql + ` LIMIT ${offset},${pageSize}`,
         durationMs: r.durationMs,
         rowCount: r.rowCount,
@@ -421,7 +423,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   const formDirtyCols = current
     ? columns.filter(c => !(isMongo && c === '_id') && formDraft[c] !== undefined && formDraft[c] !== oldTextOf(c))
     : []
-  const stagedCount = gridPending + (gridEditingDirty ? 1 : 0) + formDirtyCols.length
+  const stagedCount = gridPending + formDirtyCols.length // gridPending 已含网格编辑中改动，不再 +gridEditingDirty 双计
   const stagedRef = useRef(0)
   stagedRef.current = stagedCount
   /** 有暂存修改时，翻页/筛选/排序/切视图/刷新前先确认（默认取消，防白改一场） */
@@ -444,7 +446,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   }
   // 离开网格视图后 DataGrid 卸载、不再上报暂存数：清零避免残留计数误拦后续操作
   useEffect(() => {
-    if (view !== 'grid') { setGridPending(0); setGridEditingDirty(false) }
+    if (view !== 'grid') setGridPending(0)
   }, [view])
   const switchViewRef = useRef(switchViewGuarded)
   switchViewRef.current = switchViewGuarded
@@ -1407,7 +1409,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           view="grid" onView={v => setView(v)} bottomSlot={cellViewer}
           onActiveCell={c => setActive(c)}
           onExport={fmt => void exportTable(fmt)}
-          onPendingCount={setGridPending} onEditingDirty={setGridEditingDirty}
+          onPendingCount={setGridPending}
           onPage={p => { setPage(p); setFormRow(0) }} onSortsChange={next => { setSorts(next); setPage(1) }} onChanged={() => { setProvenEmptyPage(null); void load() }}
           onRowsCommitted={(rows, totalDelta) => { setProvenEmptyPage(null); setData(prev => prev
             ? { ...prev, rows, rowCount: rows.length, total: Math.max(0, prev.total + totalDelta) }

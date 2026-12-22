@@ -329,13 +329,16 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                 </div>)}
               </div>
               <div className="form-section-title">{t('新建索引')}</div>
-              <div className="row">
+              {/* 索引行专用布局（.designer-index-row）：输入框可收缩/换行，
+                  复选框与按钮按内容宽不被挤压——此前 flex:0 使其基准宽为 0，
+                  「创建索引」按钮压住列输入框、「唯一索引」被右边缘裁剪 */}
+              <div className="row designer-index-row">
                 <div className="field"><label>{t('索引名')}</label><input className="input" value={newIndex.name} placeholder="idx_name" onChange={e => setNewIndex(v => ({ ...v, name: e.target.value }))} /></div>
                 <div className="field"><label>{t('列（逗号分隔）')}</label><input className="input" value={newIndex.columns} placeholder="col_a, col_b" onChange={e => setNewIndex(v => ({ ...v, columns: e.target.value }))} /></div>
-                <div className="field" style={{ flex: 0 }}>
+                <div className="field designer-index-check">
                   <label className="checkbox" style={{ marginTop: 24 }}><input type="checkbox" checked={newIndex.unique} onChange={e => setNewIndex(v => ({ ...v, unique: e.target.checked }))} /> {t('唯一索引')}</label>
                 </div>
-                <div className="field" style={{ flex: 0, display: 'flex', alignItems: 'flex-end' }}>
+                <div className="field designer-index-action">
                   <AsyncButton className="btn primary" icon="plus" busyLabel={t('创建中…')} onClick={() => doIndex('create')}>{t('创建索引')}</AsyncButton>
                 </div>
               </div>

@@ -1,8 +1,9 @@
-﻿import { MongoClient, Db, ObjectId, Long, Binary, type Collection, type Filter, type Document } from 'mongodb'
+﻿import { MongoClient, Db, ObjectId, Long, Binary, Decimal128, type Collection, type Filter, type Document } from 'mongodb'
 import { log } from '../services/log'
 import { BaseAdapter, makeResult, sortKeys, isPlainBrowse, decodeBinaryValue, type QueryExecOptions } from './base'
 import { bi } from '../../shared/i18n'
 import { mongoFilterValues } from '../../shared/batchM'
+import { parseMongoStatement, parseMongoShellValue, splitMongoStatements, isMongoShellMarker, type MongoStatement } from '../../shared/mongoShell'
 import { mongoSampleSize, stableSortKeys } from '../../shared/batchL'
 import { buildFilterTree, treeToMongo, splitFilterList } from '../../shared/filters'
 import { safePageWindow } from '../../shared/security'
@@ -208,42 +209,145 @@ export class MongoAdapter extends BaseAdapter {
 
   async queryFresh(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
-    const db = this.db(database)
-    let text = sql.trim()
-    // 支持 mongosh 风格的 db.collection.method(...) 或纯 JSON filter / 聚合数组
-    let collection = ''
-    let method = 'find'
-    let arg: any = {}
-    const m = text.match(/^db\.([\w$]+)\.(\w+)\s*\(([\s\S]*)\)\s*;?\s*$/)
-    let argList: any[] = []
-    if (m) {
-      collection = m[1]; method = m[2]
-      // insertOne / updateOne 等方法有多个参数，按顶层逗号切分后再各自 JSON.parse
-      argList = splitMongoArgs(m[3] || '').map(part => {
-        const s = part.trim()
-        if (!s) return {}
-        try { return JSON.parse(s) } catch (e) { log.warn('mongodb', e); throw new Error(bi(`无法解析参数 JSON: ${s}`, `Cannot parse argument JSON: ${s}`)) }
-      })
-      arg = argList[0] ?? {}
-    } else if (text.startsWith('[')) {
-      try { arg = JSON.parse(text) } catch (e) { log.warn('mongodb', e); throw new Error(bi('无法解析聚合管道 JSON', 'Cannot parse aggregation pipeline JSON')) }
-    } else if (text.startsWith('{')) {
-      try { arg = JSON.parse(text) } catch (e) { log.warn('mongodb', e); throw new Error(bi('无法解析筛选 JSON', 'Cannot parse filter JSON')) }
-    } else {
+    const statements = splitMongoStatements(sql)
+    if (!statements.length) {
       throw new Error(bi('MongoDB 查询请传入 JSON 筛选、聚合管道数组，或 db.集合.方法(...) 形式', 'MongoDB query expects a JSON filter, an aggregation pipeline array, or db.collection.method(...) syntax'))
     }
-    if (!collection) {
-      // 从参数推断集合：聚合管道 $match 中不含集合名，要求显式指定
+    if (statements.length === 1) return this.queryOneFresh(statements[0], database, opts, t0)
+    // 多语句逐条执行：每条一个结果集 + 一行清单；遇错即停，剩余标未执行，
+    // 已执行的结果保留返回（不整段抛错把前面的结果吞掉）
+    const batches: NonNullable<QueryResult['batches']> = []
+    const resultSets: NonNullable<QueryResult['resultSets']> = []
+    let last: QueryResult | null = null
+    let error: string | undefined
+    for (let i = 0; i < statements.length; i++) {
+      const text = statements[i]
+      const c0 = Date.now()
+      try {
+        const r = await this.queryOneFresh(text, database, opts, c0)
+        last = r
+        resultSets.push({ sql: text, result: r })
+        batches.push({ sql: text, ok: true, status: 'ok', rowCount: r.rowCount, affectedRows: r.affectedRows, durationMs: Date.now() - c0 })
+      } catch (e: any) {
+        const msg = e?.message || String(e)
+        batches.push({ sql: text, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
+        for (const rest of statements.slice(i + 1)) {
+          batches.push({ sql: rest, ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
+        }
+        error = bi(`第 ${i + 1} 条语句执行失败：${msg}`, `Statement #${i + 1} failed: ${msg}`)
+        break
+      }
+    }
+    const done = batches.filter(b => b.status === 'ok').length
+    return {
+      columns: last?.columns || [],
+      rows: last?.rows || [],
+      rowCount: last?.rowCount || 0,
+      affectedRows: last?.affectedRows,
+      durationMs: Date.now() - t0,
+      truncated: resultSets.some(r => r.result.truncated),
+      info: error || bi(`已执行 ${done} 条语句`, `${done} statement(s) executed`),
+      statements: statements.length,
+      executed: batches.filter(b => b.status !== 'skipped').length,
+      batches,
+      resultSets,
+      ...(error ? { error } : {})
+    }
+  }
+
+  /** 解析标记/Extended JSON → 真 BSON 值（ObjectId/Date/Long/Decimal128/RegExp） */
+  private materialize(v: any): any {
+    if (Array.isArray(v)) return v.map(x => this.materialize(x))
+    if (isMongoShellMarker(v)) {
+      switch (v.__mongoType) {
+        case 'ObjectId':
+          if (!/^[0-9a-fA-F]{24}$/.test(v.value)) throw new Error(bi(`ObjectId 非法: ${v.value}`, `Invalid ObjectId: ${v.value}`))
+          return new ObjectId(v.value)
+        case 'ISODate': {
+          const d = v.value ? new Date(v.value) : new Date()
+          if (Number.isNaN(d.getTime())) throw new Error(bi(`ISODate 非法: ${v.value}`, `Invalid ISODate: ${v.value}`))
+          return d
+        }
+        case 'NumberLong': return Long.fromString(v.value)
+        case 'NumberInt': {
+          const n = Number(v.value)
+          if (!Number.isInteger(n)) throw new Error(bi(`NumberInt 非法: ${v.value}`, `Invalid NumberInt: ${v.value}`))
+          return n
+        }
+        case 'NumberDecimal': return Decimal128.fromString(v.value)
+        case 'RegExp': return new RegExp(v.value, (v.flags || '').replace('x', ''))
+      }
+    }
+    if (v && typeof v === 'object') {
+      const keys = Object.keys(v)
+      // Extended JSON 单键形式：{"$oid":…}/{"$date":…}/{"$numberLong":…} 等
+      if (keys.length === 1) {
+        const k = keys[0]
+        if (k === '$oid' && typeof v[k] === 'string') return this.materialize({ __mongoType: 'ObjectId', value: v[k] })
+        if (k === '$date') return this.materialize({ __mongoType: 'ISODate', value: typeof v[k] === 'string' ? v[k] : String(v[k]?.$numberLong ?? v[k]) })
+        if (k === '$numberLong') return Long.fromString(String(v[k]))
+        if (k === '$numberInt') return Number(v[k])
+        if (k === '$numberDecimal') return Decimal128.fromString(String(v[k]))
+        if (k === '$regularExpression' && v[k] && typeof v[k] === 'object') {
+          return new RegExp(String(v[k].pattern ?? ''), String(v[k].options ?? '').replace(/[^imsu]/g, ''))
+        }
+      }
+      const out: Record<string, any> = {}
+      for (const [k, val] of Object.entries(v)) out[k] = this.materialize(val)
+      return out
+    }
+    return v
+  }
+
+  private async queryOneFresh(text: string, database: string | undefined, opts: QueryExecOptions | undefined, t0: number): Promise<QueryResult> {
+    const db = this.db(database)
+    let stmt: MongoStatement
+    try {
+      stmt = parseMongoStatement(text)
+    } catch (e: any) {
+      log.warn('mongodb', e)
+      throw new Error(bi(`无法解析参数 JSON: ${e?.message || e}`, `Cannot parse argument JSON: ${e?.message || e}`))
+    }
+    if (stmt.bare !== undefined || !stmt.method) {
       throw new Error(bi('请使用 db.集合名.find({...}) 或 db.集合名.aggregate([...]) 形式指定集合', 'Specify the collection with db.collection.find({...}) or db.collection.aggregate([...])'))
+    }
+    const { collection, method } = stmt
+    const argList = stmt.args.map(a => this.materialize(a))
+    const arg = argList[0] ?? {}
+    if (method === 'dropDatabase') {
+      if (stmt.chain.length) throw new Error(bi(`暂不支持链式调用: ${stmt.chain[0].method}`, `Unsupported chained call: ${stmt.chain[0].method}`))
+      await db.dropDatabase()
+      return makeResult([{ dropped: db.databaseName }], t0, {
+        maxRows: this.maxRowsLimit,
+        info: bi(`已删除数据库 ${db.databaseName}`, `Database ${db.databaseName} dropped`)
+      })
+    }
+    if (!collection) {
+      throw new Error(bi(`暂不支持操作: ${method}`, `Unsupported operation: ${method}`))
     }
     const col = db.collection(collection)
     let docs: any[] = []
     let info = ''
+    let affected: number | undefined
+    const noChain = () => {
+      if (stmt.chain.length) throw new Error(bi(`暂不支持链式调用: ${stmt.chain[0].method}`, `Unsupported chained call: ${stmt.chain[0].method}`))
+    }
     switch (method) {
-      case 'find': {
+      case 'find': case 'findOne': {
         const cap = this.maxRowsLimit >= Number.MAX_SAFE_INTEGER - 1 ? 0 : this.maxRowsLimit + 1
-        let cursor: any = col.find(this.normalizeFilter(arg))
-        if (cap) cursor = cursor.limit(cap)
+        const projection = argList[1] && typeof argList[1] === 'object' && !Array.isArray(argList[1]) ? argList[1] : undefined
+        let cursor: any = col.find(this.normalizeFilter(arg), projection ? { projection } : undefined)
+        let limit = method === 'findOne' ? 1 : cap
+        for (const call of stmt.chain) {
+          const a0 = this.materialize(call.args[0])
+          if (call.method === 'sort') cursor = cursor.sort(a0)
+          else if (call.method === 'skip') cursor = cursor.skip(Math.max(0, Math.floor(Number(a0) || 0)))
+          else if (call.method === 'limit') {
+            const n = Math.max(0, Math.floor(Number(a0) || 0))
+            limit = cap ? Math.min(n, cap) : n
+          } else throw new Error(bi(`暂不支持链式调用: ${call.method}`, `Unsupported chained call: ${call.method}`))
+        }
+        if (limit) cursor = cursor.limit(limit)
         const timeoutMs = this.timeoutOf(opts)
         if (timeoutMs) cursor = cursor.maxTimeMS(timeoutMs)
         docs = await this.drainCursor(cursor)
@@ -251,6 +355,7 @@ export class MongoAdapter extends BaseAdapter {
         break
       }
       case 'aggregate': {
+        noChain()
         if (!Array.isArray(arg)) throw new Error(bi('aggregate 需要数组管道', 'aggregate requires an array pipeline'))
         const hasWriteStage = arg.some((st: any) => st && typeof st === 'object' && ('$out' in st || '$merge' in st))
         const cap = this.maxRowsLimit >= Number.MAX_SAFE_INTEGER - 1 ? 0 : this.maxRowsLimit + 1
@@ -260,16 +365,26 @@ export class MongoAdapter extends BaseAdapter {
         break
       }
       case 'count': case 'countDocuments': {
+        noChain()
         const n = await col.countDocuments(this.normalizeFilter(arg), this.timeoutOf(opts) ? { maxTimeMS: this.timeoutOf(opts) } : undefined)
         docs = [{ count: n }]; info = `count: ${n}`
         break
       }
+      case 'estimatedDocumentCount': {
+        noChain()
+        const n = await col.estimatedDocumentCount()
+        docs = [{ count: n }]; info = `count: ${n}`
+        break
+      }
       case 'distinct': {
-        const a = Array.isArray(arg) ? arg : []
-        const key = String(a[0] || '')
+        noChain()
+        // distinct('字段', {筛选}) 或 distinct(['字段', {筛选}])
+        const pair = Array.isArray(arg) ? arg : argList
+        const key = String(pair[0] || '')
+        if (!key) throw new Error(bi('distinct 需要字段名', 'distinct requires a field name'))
         const cap = this.maxRowsLimit >= Number.MAX_SAFE_INTEGER - 1 ? 1000000 : this.maxRowsLimit + 1
         const vals = (await this.drainCursor(col.aggregate([
-          { $match: this.normalizeFilter(a[1] || {}) },
+          { $match: this.normalizeFilter(pair[1] || {}) },
           { $group: { _id: `$${key}` } },
           { $sort: { _id: 1 } },
           { $limit: cap }
@@ -278,41 +393,54 @@ export class MongoAdapter extends BaseAdapter {
         break
       }
       case 'insertOne': {
+        noChain()
         const r = await col.insertOne(arg || {})
         docs = [{ insertedId: String(r.insertedId) }]
+        affected = 1
         info = bi(`插入 1 个文档`, `Inserted 1 document`)
         break
       }
       case 'insertMany': {
-        const list = Array.isArray(argList[0]) ? argList[0] : Array.isArray(arg) ? arg : []
+        noChain()
+        const list = Array.isArray(argList[0]) ? argList[0] : []
         if (!list.length) throw new Error(bi('insertMany 需要文档数组', 'insertMany requires an array of documents'))
-        const r = await col.insertMany(list, { ordered: !!argList[1]?.ordered })
+        const r = await col.insertMany(list, { ordered: argList[1]?.ordered !== false })
         docs = [{ insertedCount: r.insertedCount }]
+        affected = r.insertedCount
         info = bi(`插入 ${r.insertedCount} 个文档`, `Inserted ${r.insertedCount} document(s)`)
         break
       }
       case 'updateOne': case 'updateMany': case 'replaceOne': {
+        noChain()
         const filter = this.normalizeFilter(argList[0] || {})
         const update = argList[1] || {}
+        const upsert = !!argList[2]?.upsert
         if (method === 'replaceOne') {
-          const r = await col.replaceOne(filter, update)
+          const r = await col.replaceOne(filter, update, { upsert })
           docs = [{ matched: r.matchedCount, modified: r.modifiedCount }]
+          affected = r.modifiedCount
           info = bi(`替换：匹配 ${r.matchedCount}，修改 ${r.modifiedCount}`, `Replaced: matched ${r.matchedCount}, modified ${r.modifiedCount}`)
         } else {
-          const r = method === 'updateOne' ? await col.updateOne(filter, update) : await col.updateMany(filter, update)
+          const r = method === 'updateOne'
+            ? await col.updateOne(filter, update, { upsert })
+            : await col.updateMany(filter, update, { upsert })
           docs = [{ matched: r.matchedCount, modified: r.modifiedCount }]
+          affected = r.modifiedCount
           info = bi(`更新：匹配 ${r.matchedCount}，修改 ${r.modifiedCount}`, `Updated: matched ${r.matchedCount}, modified ${r.modifiedCount}`)
         }
         break
       }
       case 'deleteOne': case 'deleteMany': {
+        noChain()
         const filter = this.normalizeFilter(arg || {})
         const r = method === 'deleteOne' ? await col.deleteOne(filter) : await col.deleteMany(filter)
         docs = [{ deleted: r.deletedCount }]
+        affected = r.deletedCount
         info = bi(`删除 ${r.deletedCount} 个文档`, `Deleted ${r.deletedCount} document(s)`)
         break
       }
       case 'drop': {
+        noChain()
         await col.drop()
         docs = [{ dropped: collection }]
         info = bi(`已删除集合 ${collection}`, `Collection ${collection} dropped`)
@@ -320,7 +448,7 @@ export class MongoAdapter extends BaseAdapter {
       }
       default: throw new Error(bi(`暂不支持操作: ${method}`, `Unsupported operation: ${method}`))
     }
-    return makeResult(docs, t0, { maxRows: this.maxRowsLimit, info })
+    return makeResult(docs, t0, { maxRows: this.maxRowsLimit, info, affectedRows: affected })
   }
 
   async pageFresh(opts: DataQueryOptions): Promise<DataPageResult> {
@@ -328,7 +456,7 @@ export class MongoAdapter extends BaseAdapter {
     const col = this.db(opts.database).collection(opts.table)
     let filter: Filter<Document> = {}
     if (opts.mongoFilter?.trim()) {
-      try { filter = this.normalizeFilter(JSON.parse(opts.mongoFilter)) }
+      try { filter = this.normalizeFilter(this.materialize(parseMongoShellValue(opts.mongoFilter))) }
       catch (e) { log.warn('mongodb', e); throw new Error(bi('筛选 JSON 格式错误', 'Invalid filter JSON')) }
     } else if (opts.conditions?.length || Object.keys(opts.filters || {}).length) {
       // 筛选面板准则 → Mongo 过滤器；and/or 与括号用 $and / $or 递归表达
@@ -590,14 +718,18 @@ export class MongoAdapter extends BaseAdapter {
   async explain(sqlText: string, database?: string, timeoutMs = 0): Promise<QueryResult> {
     const t0 = Date.now()
     const text = sqlText.trim()
-    const m = text.match(/^db\.([A-Za-z0-9_$-]+)\.(find|findOne|aggregate)\(([\s\S]*)\)\s*;?$/)
-    if (!m) throw new Error(bi('执行计划仅支持 db.集合.find(...) / .aggregate(...) 形式', 'Explain supports db.collection.find(...) / .aggregate(...) only'))
-    const coll = m[1]
-    const op = m[2]
-    const argText = m[3].trim()
+    let stmt: MongoStatement
+    try { stmt = parseMongoStatement(splitMongoStatements(text)[0] || text) } catch (e: any) {
+      throw new Error(bi(`执行计划失败：${e?.message || e}`, `Explain failed: ${e?.message || e}`))
+    }
+    if (!stmt.collection || !['find', 'findOne', 'aggregate'].includes(stmt.method)) {
+      throw new Error(bi('执行计划仅支持 db.集合.find(...) / .aggregate(...) 形式', 'Explain supports db.collection.find(...) / .aggregate(...) only'))
+    }
+    const coll = stmt.collection
+    const op = stmt.method
     const db = this.db(database)
     try {
-      const parsed: any = argText ? JSON.parse(argText) : {}
+      const parsed: any = this.materialize(stmt.args[0] ?? {})
       const cmd: any = op === 'aggregate'
         ? { aggregate: coll, pipeline: Array.isArray(parsed) ? parsed : [], cursor: {}, explain: true }
         : { explain: { find: coll, filter: parsed || {} }, verbosity: 'executionStats' }
@@ -618,11 +750,22 @@ export class MongoAdapter extends BaseAdapter {
         if (v && typeof v === 'object' && !Array.isArray(v)) {
           if (typeof (v as any).toHexString === 'function') { out._id = v; continue }
           if (!Object.keys(v).length) continue
+          // {_id: {$in: ['24位hex', …]}} 里的字符串同样转 ObjectId
+          const conv = (x: any) => typeof x === 'string' && /^[0-9a-fA-F]{24}$/.test(x) ? new ObjectId(x) : x
+          const ops: any = {}
+          for (const [op, ov] of Object.entries(v)) ops[op] = Array.isArray(ov) ? ov.map(conv) : conv(ov)
+          out._id = ops
+          continue
         }
         out._id = v
         continue
       }
-      if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = this.normalizeFilter(v)
+      if (Array.isArray(v)) {
+        // $and/$or 数组内的子筛选同样归一（_id 字符串转 ObjectId）
+        out[k] = v.map(x => x && typeof x === 'object' && !Array.isArray(x)
+          && (Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null)
+          ? this.normalizeFilter(x) : x)
+      } else if (v && typeof v === 'object' && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)) out[k] = this.normalizeFilter(v)
       else out[k] = v
     }
     return out
@@ -645,28 +788,4 @@ export class MongoAdapter extends BaseAdapter {
 
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-/** 按顶层逗号切分方法参数：忽略花括号/方括号/字符串内部的分隔符 */
-function splitMongoArgs(src: string): string[] {
-  const out: string[] = []
-  let cur = ''
-  let depth = 0
-  let quote: string | null = null
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i]
-    if (quote) {
-      cur += ch
-      if (ch === '\\') { cur += src[i + 1] ?? ''; i++ }
-      else if (ch === quote) quote = null
-      continue
-    }
-    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue }
-    if (ch === '{' || ch === '[' || ch === '(') depth++
-    if (ch === '}' || ch === ']' || ch === ')') depth--
-    if (ch === ',' && depth === 0) { out.push(cur); cur = ''; continue }
-    cur += ch
-  }
-  if (cur.trim()) out.push(cur)
-  return out
 }

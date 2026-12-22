@@ -1,10 +1,10 @@
 ﻿import os from 'node:os'
 import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol, session } from 'electron'
 import { log, logFile } from './services/log'
-import { join, extname, resolve as resolvePath, relative, isAbsolute, sep } from 'node:path'
+import { join, extname, isAbsolute } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createAdapter, type BaseAdapter, type AdapterRole } from './db'
 import { store, dataDir, takeStoreNotices } from './services/store'
@@ -32,9 +32,11 @@ import { packResult } from '../shared/resultWire'
 import { clampMaxRowsSetting, MAX_ROWS_REV, countNeedsSession, type PagingDialect } from '../shared/queryPaging'
 import { normalizeResultPageSize, RESULT_PAGE_SIZES } from '../shared/resultPaging'
 import { validateDataPageOptions, normalizeQueryTimeoutSec, queryTimeoutMs } from '../shared/security'
+import { deriveHistoryOutcome, type HistoryOutcome } from '../shared/historyStatus'
 import { checkUpdate } from './services/updater'
 import { startUpdateDownload, cancelUpdateDownload, downloadState, isDownloadedFile } from './services/downloader'
 import { installUpdate } from './services/installer'
+import { PathGuard, insideDir } from './services/safePath'
 
 /**
  * IPC 出口的列式打包：QueryResult 过 IPC 前把 rows 拍平成列数组（见 shared/resultWire.ts），
@@ -198,33 +200,11 @@ function getAdapter(connId: string): BaseAdapter | null {
   return adapters.get(connId) || null
 }
 
-// ---------- 安全：文件白名单----------
-/** 用户通过 file:openPath / file:savePath 显式授权过的文件路径 */
-const grantedPaths = new Set<string>()
-function grantPath(p: string): string {
-  // 文件还不存在时 realpath 必然失败，属正常回落，不写日志（否则每次新建备份都刷一条）
-  try { grantedPaths.add(resolvePath(realpathSync(p))) } catch { grantedPaths.add(resolvePath(p)) }
-  // M6：授权路径上限 500，淘汰最旧（重新选取文件即可再授权）
-  while (grantedPaths.size > 500) {
-    const first = grantedPaths.values().next()
-    if (first.done) break
-    grantedPaths.delete(first.value)
-  }
-  return p
-}
-function insideDir(target: string, dir: string): boolean {
-  const rel = relative(resolvePath(dir), resolvePath(target))
-  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
-}
+// ---------- 安全：文件白名单（实现抽到 services/safePath.ts，L3 符号链接规范化）----------
+const pathGuard = new PathGuard(() => dataDir())
+const grantPath = (p: string): string => pathGuard.grant(p)
 /** 只接受「用户选取过的文件」或「应用数据目录内的文件」，拒绝任意绝对路径 */
-function safePath(filePath: string): string {
-  if (typeof filePath !== 'string' || !filePath.trim()) throw new Error('无效的文件路径')
-  let abs: string
-  // 目标文件可能尚未创建，realpath 失败时回落到字面路径，不写日志
-  try { abs = resolvePath(realpathSync(filePath)) } catch { abs = resolvePath(filePath) }
-  if (grantedPaths.has(abs) || insideDir(abs, dataDir())) return abs
-  throw new Error('禁止访问未授权的文件路径')
-}
+const safePath = (filePath: string): string => pathGuard.check(filePath)
 
 /** IPC 来源校验：只接受本应用渲染进程 */
 function ownSender(e: Electron.IpcMainInvokeEvent): boolean {
@@ -819,14 +799,23 @@ function registerIpc(): void {
         if (!e.sender.isDestroyed()) e.sender.send('query:queued', { connId: id, runId: runId || '', position: ahead })
       } catch (e) { log.warn('index', e); /* 窗口已关闭 */ }
     }
-    const writeHistory = (ok: boolean, rowCount: number, durationMs: number, error?: string, affectedRows?: number) => {
+    const writeHistory = (ok: boolean, rowCount: number, durationMs: number, error?: string, affectedRows?: number, outcome?: HistoryOutcome) => {
       // 「保存历史」关掉后不再落盘
       if (store.settings().historyEnabled === false) return
+      // 取消不再写 success=true：status/statements 记真实状态，
+      // success 恒为 status==='success' 兼容旧筛选
+      const status = outcome?.status ?? (ok ? 'success' : 'failed')
       store.addHistory({
         id: randomUUID(), connId: id, connName: cfg?.name || id, sql, at: Date.now(),
-        durationMs, success: ok, rowCount, error, database, affectedRows
+        durationMs, success: status === 'success', status,
+        ...(outcome?.statements?.length ? { statements: outcome.statements } : {}),
+        rowCount, error, database, affectedRows
       } as HistoryEntry)
     }
+    /** 由结果（逐条清单/停止标记/错误）汇总历史状态，单条取消与多语句取消同一口径 */
+    const outcomeOf = (r: QueryResult) => deriveHistoryOutcome({
+      batches: r.batches, stopped: r.stopped, partial: r.partial, error: r.error
+    })
     // 实时进度：边取行边推给渲染端（运行时间 / 已取行数），停止时主进程仍会返回半截结果
     const onProgress = (p: { rows: number; elapsedMs: number; columns: string[] }) => {
       try {
@@ -883,7 +872,7 @@ function registerIpc(): void {
       // 多语句：按引号感知切分后顺序执行（粘贴脚本、备份还原脚本常用）
       if (cfg?.type === 'mongodb') {
         const result = await a.query(sql, database, { timeoutMs, capRows: true })
-        writeHistory(true, result.rowCount, result.durationMs, undefined, result.affectedRows)
+        writeHistory(!result.error && !result.stopped, result.rowCount, result.durationMs, result.error, result.affectedRows, outcomeOf(result))
         return result
       }
       // 按方言切分：MySQL 认 DELIMITER（存储过程/触发器）、SQL Server 认独占一行的 GO；
@@ -910,13 +899,21 @@ function registerIpc(): void {
         // 回填 totalRowsExact / 总页数，计数中状态栏显示「共 … 条」。
         // 同步 COUNT 会让大表/复杂查询的首屏被一次慢 COUNT 挡住；
         // 依赖 USE/#temp/@变量/事务上下文的语句由 query:count 回落同会话串行。
-        writeHistory(!result.error, result.rowCount, result.durationMs, result.error, result.affectedRows)
+        const singleOutcome = outcomeOf(result)
+        if (!singleOutcome.statements && singleOutcome.status !== 'success') {
+          singleOutcome.statements = [{
+            sql: statements[0] ?? sql,
+            status: singleOutcome.status === 'cancelled' ? 'cancelled' : 'error',
+            ...(result.error ? { error: result.error } : {})
+          }]
+        }
+        writeHistory(singleOutcome.success, result.rowCount, result.durationMs, result.error, result.affectedRows, singleOutcome)
         // 单条语句也带一行清单：对单条 DELETE/UPDATE/INSERT 同样在「信息」页签
         // 记一行 `Affected rows: N`，DDL 记 `OK`。默认停在哪个页签由渲染进程按有无结果集决定
         const one = {
           sql: statements[0] ?? sql,
-          ok: true,
-          status: 'ok' as const,
+          ok: singleOutcome.status === 'success',
+          status: (singleOutcome.status === 'cancelled' ? 'cancelled' : singleOutcome.status === 'failed' ? 'error' : 'ok') as 'ok' | 'error' | 'cancelled',
           rowCount: result.rowCount,
           affectedRows: result.affectedRows,
           durationMs: result.durationMs ?? (Date.now() - started)
@@ -988,9 +985,10 @@ function registerIpc(): void {
           ...(opts.error ? { error: opts.error } : {})
         }
       }
+      let stoppedAtTop = false
       for (let i = 0; i < statements.length; i++) {
         // 用户点了「停止」：当前语句已被 adapter 收尾，后面的不再发往服务器
-        if (aborted()) { markSkipped(i); break }
+        if (aborted()) { markSkipped(i); stoppedAtTop = true; break }
         const st = statements[i]
         const t0 = Date.now()
         // 先告诉渲染端「正在跑这一条」，界面上就能看到逐条推进，而不是一直空着
@@ -1014,10 +1012,10 @@ function registerIpc(): void {
             resendBatch(batches.length - 1)
             markSkipped(i + 1)
             const partial = sumUp({ stopped: true })
-            writeHistory(true, partial.rowCount, partial.durationMs, undefined, partial.affectedRows)
+            writeHistory(false, partial.rowCount, partial.durationMs, undefined, partial.affectedRows, outcomeOf(partial))
             return partial
           }
-          if (aborted()) { markSkipped(i + 1); const stopped = sumUp({ stopped: true }); writeHistory(true, stopped.rowCount, stopped.durationMs, undefined, stopped.affectedRows); return stopped }
+          if (aborted()) { markSkipped(i + 1); const stopped = sumUp({ stopped: true }); writeHistory(false, stopped.rowCount, stopped.durationMs, undefined, stopped.affectedRows, outcomeOf(stopped)); return stopped }
         } catch (err: any) {
           const msg = err?.message || String(err)
           // 停止导致连接断开（SQL Server / PG / Mongo 会直接断连）：这一条记「已取消」，
@@ -1026,7 +1024,7 @@ function registerIpc(): void {
             pushBatch({ sql: st, ok: false, status: 'cancelled', rowCount: 0, durationMs: Date.now() - t0 })
             markSkipped(i + 1)
             const stopped = sumUp({ stopped: true })
-            writeHistory(true, stopped.rowCount, stopped.durationMs, undefined, stopped.affectedRows)
+            writeHistory(false, stopped.rowCount, stopped.durationMs, undefined, stopped.affectedRows, outcomeOf(stopped))
             return stopped
           }
           pushBatch({ sql: st, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - t0, error: msg })
@@ -1040,21 +1038,24 @@ function registerIpc(): void {
           // 剩下的语句补成「未执行」行，用户一眼能看出脚本停在第几条、后面还有几条没跑
           markSkipped(i + 1)
           const partial = sumUp({ error: bi(`第 ${i + 1} 条语句执行失败：${msg}`, `Statement #${i + 1} failed: ${msg}`) })
-          writeHistory(false, partial.rowCount, partial.durationMs, partial.error, partial.affectedRows)
+          writeHistory(false, partial.rowCount, partial.durationMs, partial.error, partial.affectedRows, outcomeOf(partial))
           return partial
         }
       }
       // 遇错继续模式：有失败就汇总成一条红条（信息表里仍有逐条错误），但结果/后续语句照常返回
-      const result = sumUp(failedCount
-        ? { failed: failedCount, error: bi(`${firstError}；共 ${failedCount} 条失败已跳过`, `${firstError}; ${failedCount} statement(s) failed and skipped`) }
-        : {})
-      writeHistory(failedCount === 0, result.rowCount, result.durationMs, result.error, result.affectedRows)
+      const result = sumUp(stoppedAtTop
+        ? { stopped: true }
+        : failedCount
+          ? { failed: failedCount, error: bi(`${firstError}；共 ${failedCount} 条失败已跳过`, `${firstError}; ${failedCount} statement(s) failed and skipped`) }
+          : {})
+      const finalOutcome = outcomeOf(result)
+      writeHistory(finalOutcome.success, result.rowCount, result.durationMs, result.error, result.affectedRows, finalOutcome)
       return result
     } catch (err: any) {
       let msg = err?.message || String(err)
       // 停止导致连接断开（非流式适配器）：不是 SQL 错误，按「已停止」返回
       if (runId && cancelledRuns.has(runId)) {
-        writeHistory(true, 0, Date.now() - started, undefined, 0)
+        writeHistory(false, 0, Date.now() - started, undefined, 0, { success: false, status: 'cancelled' })
         return {
           columns: [], rows: [], rowCount: 0, affectedRows: 0, durationMs: Date.now() - started,
           truncated: false, stopped: true, partial: true,
@@ -1087,8 +1088,17 @@ function registerIpc(): void {
     requireOwn(e)
     const owner = runId ? runOwners.get(runId) : null
     if (runId && owner && owner.connId !== id) return
-    // 打上「已停止」标记：多语句循环下一步会看到它，不再把剩余语句发往服务器
-    if (runId) cancelledRuns.add(runId)
+    // 打上「已停止」标记：多语句循环下一步会看到它，不再把剩余语句发往服务器。
+    // P3：只给在跑的 run 打标记——已结束/不存在的 runId 打了永远没人删（finally 已过），
+    // 长期运行会小泄漏；再加 500 上限淘汰最旧兜底。
+    if (runId && runOwners.has(runId)) {
+      cancelledRuns.add(runId)
+      while (cancelledRuns.size > 500) {
+        const first = cancelledRuns.values().next()
+        if (first.done) break
+        cancelledRuns.delete(first.value)
+      }
+    }
     // 优先取消该标签的专属会话（无 runId 的强制停止也要命中标签会话）；
     // 老调用既没 runId 也没 tabId 时才回落到共享适配器
     const sid = tabId || owner?.tabId || ''
@@ -1769,8 +1779,7 @@ function registerRendererProtocol(rootDir: string): void {
       const rel = pathname.replace(/^\/+/, '') || 'index.html'
       // 防目录穿越：用相对路径判断，避免 root-evil 前缀绕过
       const full = join(rootDir, rel)
-      const relCheck = relative(resolvePath(rootDir), resolvePath(full))
-      if (relCheck === '..' || relCheck.startsWith('..' + sep) || isAbsolute(relCheck)) {
+      if (!insideDir(full, rootDir)) {
         return new Response('Forbidden', { status: 403 })
       }
       const buf = await readFile(full)

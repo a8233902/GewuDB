@@ -59,7 +59,7 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
       <div className="modal-body" style={{ textAlign: 'center' }}>
         <div style={{ width: 54, height: 54, borderRadius: 14, background: 'linear-gradient(135deg, var(--accent-fill-strong), color-mix(in srgb, var(--accent-fill-strong) 72%, #000))', display: 'grid', placeItems: 'center', margin: '8px auto 14px', color: 'white', fontSize: 22, fontWeight: 800 }}>DB</div>
         <h2 style={{ margin: '0 0 4px' }}>GewuDB</h2>
-        <div style={{ color: 'var(--fg-3)' }}>{t('版本 {v} · 多数据库管理工作台', { v: version || '1.0.0' })}</div>
+        <div style={{ color: 'var(--fg-3)' }}>{t('版本 {v} · 多数据库管理工作台', { v: version || '…' })}</div>
         <div className="msg ok" style={{ textAlign: 'left', marginTop: 18 }}>
           <b>{t('支持：')}</b>MySQL / MariaDB、SQL Server、MongoDB<br />
           <b>{t('功能：')}</b>{t('连接管理、对象浏览、SQL 查询、数据编辑、导入导出、备份还原、数据传输与同步')}<br />

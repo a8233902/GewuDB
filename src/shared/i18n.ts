@@ -336,6 +336,8 @@ export const DICT: Record<string, { zh: string; en: string
   '键': { zh: '键', en: 'Key' },
   '查看键': { zh: '查看键', en: 'View key' },
   '查看键 {name}（{db}）': { zh: '查看键 {name}（{db}）', en: 'View key {name} ({db})' },
+  'TTL {n} 秒': { zh: 'TTL {n} 秒', en: 'TTL {n}s' },
+  'TTL 永不过期': { zh: 'TTL 永不过期', en: 'TTL no expiry' },
   '删除键': { zh: '删除键', en: 'Delete key' },
   '导入/导出': { zh: '导入/导出', en: 'Import / Export' },
   '导入 Navicat NCX': { zh: '导入 Navicat NCX', en: 'Import Navicat NCX' },

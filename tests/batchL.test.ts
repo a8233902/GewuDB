@@ -128,7 +128,7 @@ test('L1/L2/L5 配置与死代码清理落位', () => {
   }
   const pkg = JSON.parse(src('package.json'))
   assert.equal(pkg.scripts.lint, 'node scripts/lint.mjs')
-  assert.equal(pkg.version, '1.0.0') // 本批次不改版本号
+  assert.equal(pkg.version, '1.0.2') // 17：VM 版本号已同步爸爸本地 1.0.2
   const all = ['src/main/db/base.ts', 'src/main/services/backup.ts', 'src/main/services/nb3.ts',
     'src/main/services/store.ts', 'src/main/services/jobs.ts', 'src/main/db/redis.ts']
     .map(src).join('\n')

@@ -1007,6 +1007,14 @@ body.col-resizing .sb-resizer::after { left: 2.5px; width: 3px; background: var(
 :root[data-theme='light'] .conn-row.connected:not(.sel) .label:not([data-nocolor]) {
   color: oklch(from var(--conn-color, var(--fg)) min(l, 0.42) min(c, 0.14) h);
 }
+/* 离线配色仍可见：有自定义色的连接离线时名称保留色相（彩度略降与在线区分，
+   明度钳制同在线保可读），不再被离线灰盖掉；离线状态靠字重/色条透明度区分 */
+.conn-row.disconnected.has-color:not(.sel) .label {
+  color: oklch(from var(--conn-color, var(--fg)) max(l, 0.78) min(c, 0.11) h);
+}
+:root[data-theme='light'] .conn-row.disconnected.has-color:not(.sel) .label {
+  color: oklch(from var(--conn-color, var(--fg)) min(l, 0.42) min(c, 0.11) h);
+}
 /* 连接类型：品牌图标+ 右下状态点 */
 .conn-type-line {
   display: inline-flex; align-items: center; justify-content: center;
@@ -1520,6 +1528,15 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .field .hint { color: var(--fg-3); font-size: 11px; }
 .row { display: flex; gap: 10px; }
 .row > * { flex: 1; min-width: 0; }
+/* 设计器「新建索引」行：窄对话框时输入框收缩/换行，复选框与按钮按内容宽
+   不收缩、不重叠、不被右边缘裁剪（此前 flex:0 基准宽 0 导致重叠/裁剪） */
+.designer-index-row { flex-wrap: wrap; }
+.designer-index-row > .field { flex: 1 1 170px; min-width: 0; }
+.designer-index-row > .designer-index-check,
+.designer-index-row > .designer-index-action { flex: 0 0 auto; }
+.designer-index-check .checkbox { white-space: nowrap; }
+.designer-index-action { display: flex; align-items: flex-end; }
+.designer-index-action .btn { white-space: nowrap; }
 .checkbox { display: flex; align-items: center; gap: 7px; color: var(--fg-2); font-size: 12.5px; cursor: pointer; }
 .checkbox input[type='checkbox'] { width: 15px; height: 15px; }
 
@@ -2814,10 +2831,14 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .objlist-row { display: flex; align-items: center; height: 28px; padding: 0 14px 0 10px; font-size: 12.5px; color: var(--fg-2); cursor: default; transition: background var(--dur) var(--ease); }
 .objlist-row:hover { background: var(--hover); }
 .objlist-row.selected { background: var(--sel-bg); color: var(--sel-fg); box-shadow: inset 2px 0 0 var(--sel-bar); }
-.objlist-row.selected .ol-size, .objlist-row.selected .ol-comment, .objlist-row.selected .ol-mtime { color: inherit; opacity: .78; }
+.objlist-row.selected .ol-size, .objlist-row.selected .ol-comment, .objlist-row.selected .ol-mtime,
+.objlist-row.selected .ol-type, .objlist-row.selected .ol-ttl { color: inherit; opacity: .78; }
 .ol-name { flex: 1; min-width: 160px; display: flex; align-items: center; gap: 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); padding-right: 12px; }
 .ol-size { width: 86px; flex-shrink: 0; text-align: right; color: var(--fg-3); font-family: var(--mono); font-size: 11px; padding-left: 12px; }
 .ol-comment { flex: 1 1 260px; min-width: 120px; color: var(--fg-3); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 14px; }
+/* Redis 键 / Mongo 集合列（U-16）：类型 + TTL，无表大小/注释/修改日期占位 */
+.ol-type { flex: 0 1 220px; min-width: 90px; color: var(--fg-3); font-size: 11px; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 14px; }
+.ol-ttl { width: 104px; flex-shrink: 0; color: var(--fg-3); font-size: 11px; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; padding-left: 12px; }
 /* 修改日期：等宽数字 + 右留白，长度固定不抖动 */
 .ol-mtime { width: 148px; flex-shrink: 0; color: var(--fg-3); font-size: 11px; font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: left; padding-left: 12px; white-space: nowrap; }
 .objlist-empty { padding: 26px; text-align: center; color: var(--fg-3); font-size: 12.5px; }
@@ -3848,6 +3869,14 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   background: oklch(from var(--conn-color, var(--green)) clamp(0.35, l, 0.6) min(c, 0.16) h);
 }
 .conn-row.disconnected::before { background: var(--fg-3); opacity: .55; }
+/* 离线有配色：左侧色条保留颜色、仅降透明度与在线区分 */
+.conn-row.disconnected.has-color:not(.sel)::before {
+  background: oklch(from var(--conn-color, var(--green)) clamp(0.55, l, 0.85) min(c, 0.16) h);
+  opacity: .65;
+}
+:root[data-theme='light'] .conn-row.disconnected.has-color:not(.sel)::before {
+  background: oklch(from var(--conn-color, var(--green)) clamp(0.35, l, 0.6) min(c, 0.16) h);
+}
 .conn-row.sel::before { background: var(--sel-fg); }
 
 /* ============================================================
@@ -4059,8 +4088,9 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   display: flex; align-items: center; gap: 6px; padding: 6px 8px;
   border-bottom: 1px solid var(--line); flex-shrink: 0; color: var(--fg-2);
 }
-.tprops-title { font-size: 13.5px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tprops-title { flex: 0 1 auto; min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tprops-head-btn {
+  flex: none;
   display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; padding: 3px 8px; min-height: var(--hit);
   background: transparent; border: 1px solid var(--line); border-radius: var(--radius-sm);
   color: var(--fg-2); cursor: pointer; white-space: nowrap;
@@ -4069,7 +4099,10 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .tprops-tabs { display: flex; border-bottom: 1px solid var(--line); flex-shrink: 0; overflow-x: auto; scrollbar-width: none; }
 .tprops-tabs::-webkit-scrollbar { height: 0; }
 .tprops-tab {
-  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  /* 不收缩：面板窄时页签栏横向滚动（.tprops-tabs overflow-x:auto），
+     「触发器」等末尾页签不被裁剪；宽时 flex-grow 均分 */
+  flex: 1 0 auto; min-width: max-content;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   padding: 7px 4px; font-size: 12.5px; background: transparent; border: none;
   border-bottom: 2px solid transparent; color: var(--fg-3); cursor: pointer; white-space: nowrap;
 }

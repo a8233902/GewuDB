@@ -120,24 +120,35 @@ export function buildDataDictionaryHtml(input: DataDictionaryInput): string {
   return out.join('\n')
 }
 
-/** Excel 版扁平行：一行一列，索引/外键汇总进表级列，喂给现有 writeData(xlsx) */
+const indexText = (i: NonNullable<TableMeta['indexes']>[number]): string =>
+  `${i.name}(${(i.columns || []).join(', ')})${i.unique ? ' 唯一' : ''}${i.primary ? ' 主键' : ''}`
+
+/**
+ * Excel 版扁平行：一行一列，喂给现有 writeData(xlsx)。
+ * 「索引」只写该列实际参与的索引（复合索引在每个参与列行各出现一次），
+ * 不再把整表索引汇总重复到每一列行（非主键列也挂 PRIMARY 易误读）；
+ * 无列信息的表保留一行整表索引汇总。外键仍为表级汇总。
+ * Markdown/HTML 版索引是独立小节表，无此重复问题。
+ */
 export function dataDictionaryRows(input: DataDictionaryInput): Array<Record<string, any>> {
   const rows: Array<Record<string, any>> = []
   for (const t of input.tables) {
-    const idxText = (t.indexes || [])
-      .map(i => `${i.name}(${(i.columns || []).join(', ')})${i.unique ? ' 唯一' : ''}${i.primary ? ' 主键' : ''}`)
-      .join('; ')
+    const indexes = t.indexes || []
     const fkStr = fkText(t).map(f => `${f.name}: ${f.text}`).join('; ')
     const cols = t.columns || []
     if (!cols.length) {
       rows.push({
         '数据库': input.database, '表名': t.name, '对象类型': kindLabel(t.kind), '表注释': t.comment || '',
         '列名': '', '类型': '', '可空': '', '默认值': '', '主键': '', '自增': '', '列注释': '',
-        '索引': idxText, '外键': fkStr
+        '索引': indexes.map(indexText).join('; '), '外键': fkStr
       })
       continue
     }
     for (const c of cols) {
+      const idxText = indexes
+        .filter(i => (i.columns || []).includes(c.name))
+        .map(indexText)
+        .join('; ')
       rows.push({
         '数据库': input.database, '表名': t.name, '对象类型': kindLabel(t.kind), '表注释': t.comment || '',
         '列名': c.name, '类型': c.type, '可空': c.nullable ? '是' : '否',

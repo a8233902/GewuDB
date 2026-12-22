@@ -65,6 +65,19 @@ export function sanitizeRedisReply(v: any): any {
   return typeof v === 'bigint' ? v.toString() : v
 }
 
+/**
+ * Redis TTL 原值 → 详情文案（与既有 info 风格一致：`共 N 项`/`键不存在或已过期`）。
+ * >=0 剩余秒数；-1 无过期；-2 键不存在；其它/非数返回 null（不显示）。
+ */
+export function redisTtlText(ttl: unknown): { zh: string; en: string } | null {
+  const n = typeof ttl === 'number' ? ttl : Number(ttl)
+  if (!Number.isFinite(n)) return null
+  if (n >= 0) return { zh: `TTL ${Math.floor(n)} 秒`, en: `TTL ${Math.floor(n)}s` }
+  if (n === -1) return { zh: 'TTL 永不过期', en: 'TTL no expiry' }
+  if (n === -2) return { zh: '键不存在或已过期', en: 'Key does not exist or has expired' }
+  return null
+}
+
 const isBinaryValue = (v: any): boolean => !!v && typeof v === 'object' && !Array.isArray(v) && v.__binary === true
 const isPlainRow = (v: any): boolean => !!v && typeof v === 'object' && !Array.isArray(v) && !isBinaryValue(v)
 /** 扁平配对数组的元素：标量或二进制值（field/value、member/score 都是这类） */

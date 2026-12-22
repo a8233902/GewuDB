@@ -4,6 +4,7 @@ import { useI18n } from '../i18n'
 import { useEscClose } from '../utils/useEscClose'
 import { useStore } from '../store/useStore'
 import type { UpdateCheckResult, UpdateDownloadState } from '@shared/types'
+import { currentVersionDisplay } from '@shared/lowExpC'
 
 /**
  * 更新中心（更新清单地址内置，无需配置）：
@@ -20,6 +21,9 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
   // selector 化（性能组 11）：裸 useStore() 会让任意 store 变化（toast/状态栏/标签）都重渲染本弹窗
   const setSettings = useStore(s => s.setSettings)
   const [state, setState] = useState<UpdateCheckResult | null>(initial ?? null)
+  // 真实当前版本（主进程 app.getVersion()，即 package 版本）：打开即取，
+  // 检查结果回来前也直接显示它，不再拿写死的 1.0.0 顶替闪一下旧号
+  const [appVersion, setAppVersion] = useState(initial?.current || '')
   const [loading, setLoading] = useState(!initial)
   const [dl, setDl] = useState<UpdateDownloadState>({ status: 'idle' })
   const [dlReady, setDlReady] = useState(false)
@@ -39,6 +43,7 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
   }
 
   useEffect(() => {
+    void window.api.app.version().then(v => { if (v) setAppVersion(String(v)) }).catch(() => {})
     // 启动自动检查发现新版本时会传入 initial：直接展示，不再重复请求接口
     if (initial) return
     void runCheck()
@@ -126,7 +131,7 @@ export function UpdateDialog({ onClose, initial }: { onClose: () => void; initia
           <div className="update-hero-icon"><Icon name={hasUpdate ? 'cloudDownload' : 'check'} size={30} strokeWidth={1.6} color={hasUpdate ? 'var(--accent-ink)' : 'var(--green)'} /></div>
           <div className="update-hero-text">
             <div className="update-hero-title">{loading ? t('正在检查更新…') : hasUpdate ? t('发现新版本') : state?.error ? t('检查失败') : isIgnored ? t('已忽略此版本') : t('已是最新版本')}</div>
-            <div className="update-hero-sub">{t('当前版本')} <code>v{state?.current || '1.0.0'}</code>{state?.latest ? <> · {t('最新版本')} <code>v{state.latest}</code></> : null}</div>
+            <div className="update-hero-sub">{t('当前版本')} <code>{currentVersionDisplay(state?.current, appVersion) ? `v${currentVersionDisplay(state?.current, appVersion)}` : '…'}</code>{state?.latest ? <> · {t('最新版本')} <code>v{state.latest}</code></> : null}</div>
           </div>
         </div>
 

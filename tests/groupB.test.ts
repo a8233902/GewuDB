@@ -154,7 +154,9 @@ test('数据字典 Excel 行：一行一列，索引/外键汇总', () => {
   assert.equal(rows[0]['表名'], 'orders')
   assert.equal(rows[0]['主键'], '✓')
   assert.ok(String(rows[0]['外键']).includes('fk_user'))
-  assert.ok(String(rows[0]['索引']).includes('idx_user'))
+  // 索引只写参与列行：idx_user 在 user_id 行，id 行不重复挂
+  assert.ok(String(rows[1]['索引']).includes('idx_user'))
+  assert.ok(!String(rows[0]['索引']).includes('idx_user'))
 })
 
 test('数据字典空库：不崩且说明无对象', () => {

@@ -170,3 +170,18 @@ export function completionStillValid(initial: string, text: string): boolean {
 export const COMPLETION_POOL_LIMIT = 1000
 /** 非 validFor（注释搜索）模式的候选上限，与此前一致 */
 export const COMPLETION_RANK_LIMIT = 60
+
+/* —— 对象树过滤小写缓存（P3）——
+ * 搜索时 hit() 对每个连接/库/对象名反复 toLowerCase，同一名字一帧内被
+ * connHasHit/dbLeafHit/分类过滤问多次、每帧重问。按字符串缓存小写形式，
+ * 上限封顶整表清空（名字集合有限，清掉重建成本低）。 */
+const lowerStringCache = new Map<string, string>()
+export function lowerCached(s: string): string {
+  let v = lowerStringCache.get(s)
+  if (v === undefined) {
+    if (lowerStringCache.size > 20000) lowerStringCache.clear()
+    v = s.toLowerCase()
+    lowerStringCache.set(s, v)
+  }
+  return v
+}
