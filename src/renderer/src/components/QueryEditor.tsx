@@ -736,11 +736,10 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (!st.connectedIds.includes(nextId)) st.setConnectedIds([...st.connectedIds, nextId])
     const target = connections.find(c => c.id === nextId)
     const db = target?.type === 'sqlite' ? (target?.database || '') : ''
-    // 标题跟着连接变，否则切了连接标签还写着旧名字
+    // 标题不再拼「@ 连接」（按用户要求去掉描述）；切换结果由 toast 提示
     updateTab(tabId, {
       connId: nextId,
-      database: db,
-      title: `${t('查询')} @ ${target?.name || ''}`.trim()
+      database: db
     })
     setDbs([])
     setDbErr('')

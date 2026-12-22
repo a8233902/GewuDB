@@ -15,10 +15,11 @@ import type { JobProgress } from '@shared/types'
 import { adoptResult } from '../resultWire'
 import { getFocusArea, setFocusArea } from '../utils/uiFocus'
 import { TextViewDialog } from './TextViewDialog'
-import type { DbObject, ConnectionConfig, BackupFile, SavedQuery, QueryResult, MaintainOp } from '@shared/types'
+import type { DbObject, ConnectionConfig, BackupFile, SavedQuery, QueryResult } from '@shared/types'
 import type { WizardKind } from './JobWizard'
 import { confirmOk } from './ConfirmDialog'
-import { getBackupClipboard, setBackupClipboard, onBackupClipboardChange } from '../backupClipboard'
+import { getBackupClipboard, setBackupClipboard } from '../backupClipboard'
+
 import { copyToClipboard } from '../utils/clipboard'
 import {
   buildDataDictionaryHtml, buildDataDictionaryMarkdown, dataDictionaryRows,
@@ -144,6 +145,8 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
    */
   const objClip = useRef<{ connId: string; db: string; kind: string; name: string } | null>(null)
   const pasteClipRef = useRef<() => void>(() => {})
+  /** 备份剪贴板粘贴动作（目标数据库）：Ctrl+V 在「备份」分类 / 备份文件 / 数据库行上触发 */
+  const pasteBkRef = useRef<(connId: string, db: string) => void>(() => {})
   /** 从树节点 key 里取对象信息：obj::connId::db::kind::name */
   const selObjOf = (key: string) => {
     const p = key.split('::')
@@ -162,9 +165,6 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   const [bkList, setBkList] = useState<Record<string, BackupFile[] | 'loading'>>({})
   // 树里备份文件的内联重命名（与备份面板一致：回车提交、Esc 取消）
   const [bkRename, setBkRename] = useState<{ key: string; connId: string; db: string; name: string; value: string } | null>(null)
-  // 备份剪贴板（与备份窗口共享）：决定「粘贴」菜单是否可用
-  const [bkClip, setBkClip] = useState(getBackupClipboard())
-  useEffect(() => onBackupClipboardChange(setBkClip), [])
   // 备份窗格里创建副本/删除等操作后同步树上的备份节点（只重读列表，不再派发事件避免回环）
   useEffect(() => {
     const h = (ev: Event) => {
@@ -262,6 +262,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   const copyTextOf = (_key: string, name: string): string => name
 
   // 树里选中表 Ctrl+C → 选中数据库 Ctrl+V 粘出一张新表（结构 + 数据）
+  // 备份文件 Ctrl+C → 另一数据库的「备份」分类 / 备份文件 / 数据库行 Ctrl+V 复制过去
   // 连接/库/分类节点 Ctrl+C 仍是「复制限定名」；编辑器/输入框内一律不拦截，不影响正常文本操作
   useEffect(() => {
     const editable = (el: EventTarget | null) => {
@@ -280,6 +281,19 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
 
       if (k === 'c') {
         if (!selName || window.getSelection()?.toString()) return
+        // 选中的是备份文件：放入备份剪贴板（与备份窗口共用），供跨库/跨连接粘贴
+        if (selKey.startsWith('bak::')) {
+          e.preventDefault()
+          const p = selKey.split('::')
+          const connId = p[1]
+          const db = p[2]
+          const name = p.slice(3).join('::')
+          const connName = useStore.getState().connections.find(c => c.id === connId)?.name
+          objClip.current = null
+          setBackupClipboard({ connId, db, name, connName })
+          toast(t('已复制备份，可在其他数据库的备份节点按 Ctrl+V 粘贴'), 'ok')
+          return
+        }
         e.preventDefault()
         const obj = selObjOf(selKey)
         const copyable = !!obj && (obj.kind === 'table' || obj.kind === 'collection')
@@ -287,6 +301,18 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         void copyToClipboard(copyTextOf(selKey, selName), copyable
           ? t('已复制 {name}，可在数据库上按 Ctrl+V 粘贴', { name: selName })
           : t('已复制到剪贴板'))
+        return
+      }
+
+      // —— Ctrl+V：备份文件优先粘到当前选中的「备份」分类 / 备份文件所在库 / 空剪贴板的数据库行 ——
+      const bp = selKey.split('::')
+      const bk = getBackupClipboard()
+      const targetDb = bp[2]
+      const backupNode = bp[0] === 'cat' && bp[3] === 'backup'
+      const backupFile = bp[0] === 'bak'
+      if (bk && targetDb && (backupNode || backupFile || (bp[0] === 'db' && !objClip.current))) {
+        e.preventDefault()
+        pasteBkRef.current(bp[1], targetDb)
         return
       }
 
@@ -373,7 +399,26 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     // 对象列表改为「点分类小三角才加载」，会话恢复时不再预拉，避免分类小三角提前消失
   }
 
+  /**
+   * 局部失效刷新（DDL 广播带 scope 时用）：只刷受影响的库对象列表；
+   * 该库尚未加载过就跳过（用户展开时会自己拉最新），库级 DDL 走全量 refresh。
+   */
+  const refreshScope = async (scope: { connId: string; db?: string }) => {
+    const { connId, db } = scope
+    if (!db) { await refresh(); return }
+    const key = metaKey(connId, db)
+    if (!useStore.getState().tree[key] && !fetchedRef.current.has(key)) return
+    await refreshDb(connId, db, true)
+  }
+
   useEffect(() => {
+    const scope = useStore.getState().treeRefreshScope
+    if (scope?.connId) {
+      // DDL 局部失效：只刷新受影响的库（db 为空=库级 DDL，退回全量刷新），
+      // 不再每次 DDL 都全量重拉所有连接和库——那是重命名后「假死一段才更新」的根源
+      void refreshScope(scope)
+      return
+    }
     void refresh()
     // 保存查询后会 refreshTree：把已经读过的「查询」分类重读一遍，树上立刻能看到新查询
     for (const key of Object.keys(qryListRef.current)) {
@@ -612,18 +657,22 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       if (actual) database = actual
     }
     const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
-    const connCfg = useStore.getState().connections.find(c => c.id === connId)
-    const isFile = connCfg?.type === 'sqlite'
-    // 标题带连接来源（组D 13c）：多个连接并存时一眼看出这个查询打到哪个连接/库
-    addTab({ id, kind: 'query', title: `${t('查询')} @ ${connCfg?.name || connId}${!isFile && database ? ' / ' + database : ''}`, connId, database, sql: '' })
+    // 标签标题不带连接/库描述（按用户要求去掉），连接与库在下方工具栏里选
+    addTab({ id, kind: 'query', title: t('查询'), connId, database, sql: '' })
   }
 
 
-  const runDdl = async (p: Promise<{ ok: boolean; message: string }>, okText?: string, important?: boolean) => {
+  const runDdl = async (
+    p: Promise<{ ok: boolean; message: string }>, okText?: string, important?: boolean,
+    scope?: { connId: string; db: string }
+  ) => {
     const r = await p
     if (!r.ok) { toast(t('操作失败：{msg}', { msg: m(r.message) }), 'err'); return false }
     toast(okText || t('操作成功'), 'ok', important ? { important: true } : undefined)
-    await refresh()
+    // 单库 DDL 只刷新所属库的对象列表：全量 refresh 会串行重拉所有连接/库，
+    // 连接与库一多时侧栏要等很久才更新（重命名后要过几秒才看到新表名）
+    if (scope) await refreshDb(scope.connId, scope.db, true)
+    else await refresh()
     return true
   }
 
@@ -856,7 +905,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   }
 
   const dataDictionaryMenu = (connId: string, db: string, table?: string): ContextMenuItem => ({
-    id: 'dataDictionary', label: t('导出数据字典'), hint: t('表结构说明文档'), icon: 'book', children: [
+    id: 'dataDictionary', label: t('导出数据字典'), icon: 'book', children: [
       { id: 'dd.md', label: 'Markdown (.md)', onClick: () => void exportDataDictionary(connId, db, 'markdown', table) },
       { id: 'dd.html', label: 'HTML (.html)', onClick: () => void exportDataDictionary(connId, db, 'html', table) },
       { id: 'dd.xlsx', label: t('Excel 工作簿 (.xlsx)'), onClick: () => void exportDataDictionary(connId, db, 'xlsx', table) }
@@ -931,12 +980,28 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   }
   pasteClipRef.current = () => { void pasteClipboard() }
 
+  /** Ctrl+V：把备份剪贴板里的备份复制到目标库的备份目录（跨库/跨连接均可） */
+  const pasteBackupTo = async (connId: string, db: string) => {
+    const c = getBackupClipboard()
+    if (!c) return
+    try {
+      const nn = await window.api.backup.paste(c.connId, c.db, c.name, connId, db)
+      toast(t('已粘贴备份'), 'ok')
+      // 确保目标库的「备份」分类处于展开并已加载状态，粘贴后的新备份立即可见
+      const loadKey = `${connId}::${db}::backup`
+      setCatLoaded(m => ({ ...m, [loadKey]: true }))
+      useStore.setState(s => ({ expanded: new Set(s.expanded).add(`cat::${connId}::${db}::backup`) }))
+      await refreshBkTree(connId, db, nn)
+    } catch (e: any) { toast(t('粘贴失败：{msg}', { msg: m(e?.message) }), 'err') }
+  }
+  pasteBkRef.current = (connId, db) => { void pasteBackupTo(connId, db) }
+
   /** 清空表（DELETE 全部记录，与「截断表」区分） */
   const clearTable = async (connId: string, db: string, table: string) => {
     if (!(await confirmOk({ tone: 'warning', message: (t('确定清空表「{name}」的全部记录吗？此操作不可撤销。', { name: table })) }))) return
     const type = connections.find(c => c.id === connId)?.type
     if (type === 'mongodb') {
-      await runDdl(window.api.object.truncateObject(connId, db, 'collection', table), t('已清空数据'), true)
+      await runDdl(window.api.object.truncateObject(connId, db, 'collection', table), t('已清空数据'), true, { connId, db })
       return
     }
     const r = adoptResult<QueryResult>(await window.api.query.run(connId, `DELETE FROM ${qname(connId, db)}.${qname(connId, table)}`, db))
@@ -948,20 +1013,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   /** 截断表（TRUNCATE，重置自增） */
   const truncateTable = async (connId: string, db: string, table: string) => {
     if (!(await confirmOk({ tone: 'warning', message: (t('确定截断表「{name}」吗？自增值将重置，此操作不可撤销。', { name: table })) }))) return
-    await runDdl(window.api.object.truncateObject(connId, db, 'table', table), t('已截断表'), true)
-  }
-
-  /** 表维护（检查/优化/分析/修复）：优化与修复先危险确认，结果逐行展示 */
-  const maintainTable = async (connId: string, db: string, table: string, op: MaintainOp) => {
-    const label = op === 'check' ? t('检查表') : op === 'optimize' ? t('优化表') : op === 'analyze' ? t('分析表') : t('修复表')
-    if ((op === 'optimize' || op === 'repair')
-      && !(await confirmOk({ tone: 'warning', message: t('确定对表「{name}」执行「{op}」吗？该操作可能锁表，请避开业务高峰。', { name: table, op: label }) }))) return
-    try {
-      const r = await window.api.object.maintainTable(connId, db, table, op)
-      if (!r.ok) { toast(t('操作失败：{msg}', { msg: m(r.message) }), 'err'); return }
-      toast(m(r.message), 'ok')
-      setTextDlg({ title: `${label} · ${table}`, text: [...(r.sql || []), '', ...(r.lines || [])].join('\n') })
-    } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
+    await runDdl(window.api.object.truncateObject(connId, db, 'table', table), t('已截断表'), true, { connId, db })
   }
 
   /** 新建对象（表 → 设计器；其他 → 输入名称） */
@@ -973,7 +1025,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       const c = connections.find(x => x.id === target.connId)
       if (!c) return []
       const on = connectedIds.includes(c.id)
-      // （按用户要求移除「复制连接名 / 服务器监控 / 用户与角色」）
+      // （按用户要求移除「复制连接名 / 服务器监控 / 用户与角色 / 在数据库或模式中查找」）
       return [
         { id: 'toggle', label: on ? t('关闭连接') : t('打开连接'), icon: 'server', onClick: () => void toggleConnect(c.id) },
         { kind: 'sep' },
@@ -982,7 +1034,6 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         { kind: 'sep' },
         { id: 'newDb', label: t('新建数据库…'), icon: 'database', onClick: () => void newDatabase(c.id) },
         { id: 'newQuery', label: t('新建查询'), icon: 'plus', onClick: () => openQuery(c.id, '') },
-        { id: 'find', label: t('在数据库或模式中查找'), icon: 'search', onClick: () => { const el = document.getElementById('tree-search-input') as HTMLInputElement | null; if (el) { el.focus(); el.select() } } },
         { kind: 'sep' },
         { id: 'color', label: t('颜色'), icon: 'palette', children: connColorItems(c), onClick: () => {} },
         { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refresh() }
@@ -999,7 +1050,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         { id: 'newDb', label: t('新建数据库…'), icon: 'database', onClick: () => void newDatabase(connId) },
         { id: 'drop', label: t('删除数据库'), icon: 'trash', danger: true, onClick: () => void dropDatabase(connId, db) },
         { kind: 'sep' },
-        { id: 'dump', label: t('转储 SQL 文件'), hint: t('结构与数据导出为 SQL 脚本'), icon: 'download', children: [
+        { id: 'dump', label: t('转储 SQL 文件'), icon: 'download', children: [
           { id: 'dump.struct', label: t('仅结构'), onClick: () => void dumpTable(connId, db, '', 'structure', true) },
           { id: 'dump.all', label: t('结构和数据'), onClick: () => void dumpTable(connId, db, '', 'all', true) }
         ] },
@@ -1010,21 +1061,17 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     }
     if (target.type === 'category') {
       const { connId, db, category } = target
-      const findInDb = () => { const el = document.getElementById('tree-search-input') as HTMLInputElement | null; if (el) { el.focus(); el.select() } }
       if (category === 'table') {
-        // 新建表 / 导入向导 / 导出向导 / 数据生成 / 执行 SQL 文件 / 在数据库中查找 / 新建组 / 粘贴 / 刷新
+        // 新建表 / 导入向导 / 导出向导 / 数据生成 / 执行 SQL 文件 / 刷新（按用户要求移除「在数据库中查找」「粘贴」）
         return [
           { id: 'new', label: t('新建表…'), icon: 'table', onClick: () => newObj(connId, db, 'table') },
           { kind: 'sep' },
-          { id: 'import', label: t('导入向导…'), hint: t('文件导入到表'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db }) },
-          { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+          { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db }) },
+          { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
           { id: 'datagen', label: t('数据生成…'), icon: 'sparkles', onClick: () => onWizard?.('datagen', { conn: connId, db }) },
           dataDictionaryMenu(connId, db),
           { kind: 'sep' },
           { id: 'runSql', label: t('执行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
-          { id: 'find', label: t('在数据库中查找'), icon: 'search', onClick: findInDb },
-          { kind: 'sep' },
-          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
           { kind: 'sep' },
           { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
         ]
@@ -1032,9 +1079,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       if (category === 'view') {
         return [
           { id: 'new', label: t('新建视图'), icon: 'view', onClick: () => newObj(connId, db, 'view') },
-          { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
-          { kind: 'sep' },
-          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
+          { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
           { kind: 'sep' },
           { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
         ]
@@ -1042,8 +1087,6 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       if (category === 'function' || category === 'procedure') {
         return [
           { id: 'new', label: t('新建函数'), icon: 'function', onClick: () => newObj(connId, db, 'function') },
-          { kind: 'sep' },
-          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
           { kind: 'sep' },
           { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
         ]
@@ -1053,18 +1096,15 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         return [
           { id: 'new', label: t(isTrig ? '新建触发器' : '新建事件'), icon: 'plus', onClick: () => newTrigger(connId, db, category) },
           { kind: 'sep' },
-          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
-          { kind: 'sep' },
           { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
         ]
       }
       if (category === 'query') {
-        // 查询分类右键：新建查询 ┃ 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… / 打开外部查询… ┃ 刷新
+        // 查询分类右键：新建查询 ┃ 新建组 ┃ 打开所在的文件夹… / 打开外部查询… ┃ 刷新（按用户要求移除「粘贴」）
         return [
           { id: 'new', label: t('新建查询'), icon: 'query', onClick: () => openQuery(connId, db) },
           { kind: 'sep' },
           { id: 'newGroup', label: t('新建组'), icon: 'folder', onClick: () => void newGroup(connId, db) },
-          { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: true, onClick: () => {} },
           { kind: 'sep' },
           { id: 'openExt', label: t('打开外部查询…'), icon: 'code', onClick: () => toast(t('请用「文件 → 打开外部文件」加载 .sql'), 'info') },
           // 「查询」分类整体就是一个真实目录：<数据根>/queries/<连接名>/<库名>
@@ -1073,13 +1113,12 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
           { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => { void loadQueries(connId, db) } }
         ]
       }
-      // 备份分类：新建备份 ┃ 从文件还原备份… / 从备份文件提取 SQL… / 新建组 / 粘贴(灰) ┃ 打开所在的文件夹… ┃ 刷新
+      // 备份分类：新建备份 ┃ 从文件还原备份… / 从备份文件提取 SQL… ┃ 打开所在的文件夹… ┃ 刷新（按用户要求去掉小字描述与「粘贴」）
       return [
-        { id: 'newBackup', label: t('新建备份…'), hint: t('生成可还原的备份文件'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
+        { id: 'newBackup', label: t('新建备份…'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
         { kind: 'sep' },
-        { id: 'restore', label: t('从文件还原备份…'), hint: t('从备份文件还原到数据库'), icon: 'history', onClick: () => onWizard?.('restore', { conn: connId, db }) },
-        { id: 'extract', label: t('从备份文件提取 SQL…'), hint: t('生成 SQL 脚本'), icon: 'code', onClick: () => void window.api.backup.extractAny() },
-        { id: 'paste', label: t('粘贴'), icon: 'copy', disabled: !bkClip, onClick: () => void pasteBk(connId, db) },
+        { id: 'restore', label: t('从文件还原备份…'), icon: 'history', onClick: () => onWizard?.('restore', { conn: connId, db }) },
+        { id: 'extract', label: t('从备份文件提取 SQL…'), icon: 'code', onClick: () => void window.api.backup.extractAny() },
         { kind: 'sep' },
         { id: 'openFolder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.backup.reveal(connId, db) },
         { kind: 'sep' },
@@ -1097,7 +1136,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         { id: 'new', label: t('新建查询'), icon: 'plus', onClick: () => openQuery(connId, db) },
         { id: 'del', label: t('删除查询'), icon: 'trash', danger: true, onClick: () => void removeQuery(q) },
         { kind: 'sep' },
-        { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
+        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db }) },
         { kind: 'sep' },
         { id: 'group', label: t('管理组'), icon: 'folder', children: qGroupMenu(q, connId, db) },
         { id: 'copy', label: t('复制'), icon: 'copy', onClick: () => void copyQuery(q) },
@@ -1124,20 +1163,17 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       ]
     }
 
-    // ——— 备份文件（树里右键备份文件与备份面板行内右键同一套 9 项） ———
+    // ——— 备份文件（按用户要求移除「查看备份内容 / 管理组 / 复制」） ———
     if (target.type === 'backup') {
       const { connId, db, name, path } = target
       return [
         { id: 'restore', label: t('还原备份'), icon: 'history', onClick: () => onRestoreFile?.(connId, db, path) },
-        { id: 'new', label: t('新建备份…'), hint: t('生成可还原的备份文件'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
+        { id: 'new', label: t('新建备份…'), icon: 'backup', onClick: () => { if (onNewBackup) onNewBackup(connId, db); else onOpenBackup?.(connId, db) } },
         { id: 'del', label: t('删除备份'), icon: 'trash', onClick: () => void deleteBk(connId, db, name) },
         { kind: 'sep' },
         { id: 'extract', label: t('提取 SQL'), icon: 'code', onClick: () => void extractBk(connId, db, name) },
-        { id: 'view', label: t('查看备份内容'), icon: 'book', onClick: () => void viewBk(connId, db, name) },
         { id: 'duplicate', label: t('创建副本'), icon: 'copy', onClick: () => void duplicateBk(connId, db, name) },
         { kind: 'sep' },
-        { id: 'group', label: t('管理组'), icon: 'folder', children: bkGroupMenu() },
-        { id: 'copy', label: t('复制'), icon: 'copy', onClick: () => void copyBk(connId, db, name) },
         { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => { select(`bak::${connId}::${db}::${name}`, bkBase(name)); setBkRename({ key: `bak::${connId}::${db}::${name}`, connId, db, name, value: bkBase(name) }) } },
         { kind: 'sep' },
         { id: 'folder', label: t('打开所在的文件夹…'), icon: 'folder', onClick: () => void window.api.backup.reveal(connId, db, name) },
@@ -1176,28 +1212,20 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         { id: 'clear', label: t('清空表'), icon: 'warning', danger: true, onClick: () => void clearTable(connId, db, obj.name) },
         { id: 'truncate', label: t('截断表'), icon: 'warning', danger: true, onClick: () => void truncateTable(connId, db, obj.name) },
         { kind: 'sep' },
-        { id: 'maintain', label: t('维护'), icon: 'settings', children: [
-          { id: 'm.check', label: t('检查表'), onClick: () => void maintainTable(connId, db, obj.name, 'check') },
-          { id: 'm.optimize', label: t('优化表'), onClick: () => void maintainTable(connId, db, obj.name, 'optimize') },
-          { id: 'm.analyze', label: t('分析表'), onClick: () => void maintainTable(connId, db, obj.name, 'analyze') },
-          { id: 'm.repair', label: t('修复表'), onClick: () => void maintainTable(connId, db, obj.name, 'repair') }
-        ] },
-        { kind: 'sep' },
-        { id: 'import', label: t('导入向导…'), hint: t('文件导入到表'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
-        { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+        { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
+        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
         { id: 'datagen', label: t('数据生成…'), icon: 'sparkles', onClick: () => onWizard?.('datagen', { conn: connId, db, table: obj.name }) },
         { kind: 'sep' },
         { id: 'sync', label: t('数据同步…'), icon: 'sync', onClick: () => onWizard?.('sync', { conn: connId, db, table: obj.name }) },
         { kind: 'sep' },
         {
-          id: 'dump', label: t('转储 SQL 文件'), hint: t('结构与数据导出为 SQL 脚本'), icon: 'download', children: [
+          id: 'dump', label: t('转储 SQL 文件'), icon: 'download', children: [
             { id: 'dump.struct', label: t('仅结构'), onClick: () => void dumpTable(connId, db, obj.name, 'structure') },
             { id: 'dump.all', label: t('结构和数据'), onClick: () => void dumpTable(connId, db, obj.name, 'all') }
           ]
         },
         dataDictionaryMenu(connId, db, obj.name),
         { id: 'runSqlFile', label: t('执行 SQL 文件…'), icon: 'play', onClick: () => void runSqlFile(connId, db) },
-        { id: 'copyName', label: t('复制'), icon: 'copy', onClick: () => void copyName(obj.name) },
         { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => void renameObject(connId, db, obj) },
         { kind: 'sep' },
         { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
@@ -1213,7 +1241,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         { id: 'drop', label: t('删除视图'), icon: 'trash', danger: true, onClick: () => void dropObject(connId, db, obj) },
         { kind: 'sep' },
         { id: 'definition', label: t('查看定义'), icon: 'code', onClick: () => void openDefinition(connId, db, obj) },
-        { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+        { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
         { kind: 'sep' },
         { id: 'copyName', label: t('复制'), icon: 'copy', onClick: () => void copyName(obj.name) },
         { id: 'refresh', label: t('刷新'), icon: 'refresh', onClick: () => void refreshDb(connId, db) }
@@ -1257,8 +1285,8 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       { id: 'clear', label: t('清空集合'), icon: 'warning', danger: true, onClick: () => void clearTable(connId, db, obj.name) },
       { id: 'copyColl', label: t('复制集合'), icon: 'copy', onClick: () => void copyTable(connId, db, obj.name) },
       { kind: 'sep' },
-      { id: 'export', label: t('导出向导…'), hint: t('整表或多表导出到文件'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
-      { id: 'import', label: t('导入向导…'), hint: t('文件导入到表'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
+      { id: 'export', label: t('导出向导…'), icon: 'download', onClick: () => onWizard?.('export', { conn: connId, db, table: obj.name }) },
+      { id: 'import', label: t('导入向导…'), icon: 'upload', onClick: () => onWizard?.('import', { conn: connId, db, table: obj.name }) },
       { kind: 'sep' },
       { id: 'copyName', label: t('复制名称'), icon: 'copy', onClick: () => void copyName(obj.name) },
       { id: 'rename', label: t('重命名'), icon: 'edit', onClick: () => void renameObject(connId, db, obj) },
@@ -1274,7 +1302,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     if (kind === 'table') { setDesigner({ connId, db }); return }
     const name = await askInput(t('输入新集合名称'))
     if (!name?.trim()) return
-    await runDdl(window.api.object.createObject(connId, db, kind, name.trim()), t('已新建对象'))
+    await runDdl(window.api.object.createObject(connId, db, kind, name.trim()), t('已新建对象'), undefined, { connId, db })
   }
   const dropDatabase = async (connId: string, db: string) => {
     if (!(await confirmOk({ tone: 'warning', message: (t('确定删除数据库「{name}」吗？此操作不可撤销。', { name: db })) }))) return
@@ -1282,12 +1310,20 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   }
   const dropObject = async (connId: string, db: string, obj: DbObject) => {
     if (!(await confirmOk({ tone: 'warning', message: (t('确定删除「{name}」吗？此操作不可撤销。', { name: obj.name })) }))) return
-    await runDdl(window.api.object.dropObject(connId, db, obj.kind, obj.name), t('已删除对象'), true)
+    await runDdl(window.api.object.dropObject(connId, db, obj.kind, obj.name), t('已删除对象'), true, { connId, db })
   }
   const renameObject = async (connId: string, db: string, obj: DbObject) => {
     const name = await askInput(t('输入新名称'), obj.name)
-    if (!name?.trim() || name.trim() === obj.name) return
-    await runDdl(window.api.object.renameObject(connId, db, obj.kind, obj.name, name.trim()), t('已重命名'))
+    const next = name?.trim()
+    if (!next || next === obj.name) return
+    // 乐观更新：先在本地树缓存里把旧名换掉，重命名一确认就显示新名，
+    // 不用等后端重读整库对象列表往返
+    const key = metaKey(connId, db)
+    const cur = useStore.getState().tree[key]
+    if (cur) setTree(key, cur.map(o => (o.kind === obj.kind && o.name === obj.name ? { ...o, name: next } : o)))
+    const ok = await runDdl(window.api.object.renameObject(connId, db, obj.kind, obj.name, next), t('已重命名'), undefined, { connId, db })
+    // 重命名失败：冲掉乐观更新的本地树，回读服务器真实列表
+    if (!ok) await refreshDb(connId, db, true)
   }
   const deleteConnection = async (id: string, name: string) => {
     if (!(await confirmOk({ tone: 'warning', message: (t('确定删除连接「{name}」吗？此操作不可撤销。', { name })) }))) return
@@ -1561,27 +1597,6 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     } catch (e: any) { toast(t('删除失败：{msg}', { msg: m(e?.message) }), 'err') }
   }
 
-  /**
-   * 树里「复制备份」：放入备份剪贴板。
-   * 粘贴时才真正写文件，所以同一份备份可以贴到同库、其他库，甚至另一个连接下的库。
-   */
-  const copyBk = (connId: string, db: string, name: string) => {
-    const c = connections.find(x => x.id === connId)
-    setBackupClipboard({ connId, db, name, connName: c?.name })
-    toast(t('已复制备份，可到其他数据库的备份窗口粘贴'), 'ok')
-  }
-
-  /** 树里「粘贴备份」：把剪贴板里的备份复制到当前库，并选中新文件 */
-  const pasteBk = async (connId: string, db: string) => {
-    const c = getBackupClipboard()
-    if (!c) return
-    try {
-      const nn = await window.api.backup.paste(c.connId, c.db, c.name, connId, db)
-      toast(t('已粘贴备份'), 'ok')
-      await refreshBkTree(connId, db, nn)
-    } catch (e: any) { toast(t('粘贴失败：{msg}', { msg: m(e?.message) }), 'err') }
-  }
-
   /** 树里「提取 SQL」：把该备份导出成 .sql */
   const extractBk = async (connId: string, db: string, name: string) => {
     try {
@@ -1596,15 +1611,6 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       const nn = await window.api.backup.duplicate(connId, db, name)
       toast(t('已创建副本'), 'ok')
       await refreshBkTree(connId, db, nn)
-    } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
-  }
-
-  /** 树里「查看备份内容」：读备份正文（nb3 解包后的 SQL）只读展示，大文件截断提示 */
-  const viewBk = async (connId: string, db: string, name: string) => {
-    try {
-      const text = await window.api.backup.read(connId, db, name)
-      const LIMIT = 512 * 1024
-      setTextDlg({ title: bkBase(name), text: text.length > LIMIT ? text.slice(0, LIMIT) + '\n\n' + t('（内容过大，仅显示前 512 KB；完整内容请用「提取 SQL」导出）') : text })
     } catch (e: any) { toast(t('操作失败：{msg}', { msg: m(e?.message) }), 'err') }
   }
 
@@ -1629,11 +1635,6 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       { id: 'g.exclude', label: t('从组中排除'), disabled: !q.group, onClick: () => void moveToGroup(q, '') }
     ]
   }
-
-  const bkGroupMenu = (): ContextMenuItem[] => [
-    { id: 'g.move', label: t('移动到'), disabled: true, onClick: () => {} },
-    { id: 'g.exclude', label: t('从组中排除'), disabled: true, onClick: () => {} }
-  ]
 
   // ——— 筛选 ———  // 底部搜索框对「连接 / 数据库 / 表 / 视图 / 函数 / 备份…」统一做包含匹配，
   // 命中路径自动展开，未命中的连接整条隐藏；空格分隔多个关键词时需全部命中。

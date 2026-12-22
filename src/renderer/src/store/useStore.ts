@@ -95,6 +95,8 @@ type State = {
   findBarOpen: boolean
   alwaysOnTop: boolean
   treeRefreshToken: number
+  /** 最近一次 refreshTree 的范围：有值表示只失效某个库（db 为空则只刷该连接的库列表） */
+  treeRefreshScope: { connId: string; db?: string } | null
   connectionDialog: { open: boolean; cfg?: ConnectionConfig } | null
   /** 状态栏信息（非标签页的全局落点；查询/表数据标签走 statusByTab 隔离） */
   statusInfo: StatusInfo
@@ -164,7 +166,7 @@ type State = {
   setFindHits: (where: 'grid' | 'editor', n: number) => void
   closeFind: () => void
   setAlwaysOnTop: (flag: boolean) => void
-  refreshTree: () => void
+  refreshTree: (scope?: { connId: string; db?: string } | null) => void
   setConnectionDialog: (v: State['connectionDialog']) => void
   closeAllTabs: () => void
   toast: (text: string, kind?: 'ok' | 'err' | 'info', opts?: { detail?: string; important?: boolean }) => void
@@ -205,6 +207,7 @@ export const useStore = create<State>((set) => ({
   findBarOpen: false,
   alwaysOnTop: false,
   treeRefreshToken: 0,
+  treeRefreshScope: null,
   connectionDialog: null,
   notice: null,
   backgroundJobs: [],
@@ -337,7 +340,7 @@ export const useStore = create<State>((set) => ({
   setFindHits: (where, n) => set(s => (s.find[where] === n ? s : { find: { ...s.find, [where]: n } })),
   closeFind: () => set({ find: { query: '', seq: 0, grid: 0, editor: 0 } }),
   setAlwaysOnTop: alwaysOnTop => set({ alwaysOnTop }),
-  refreshTree: () => set(s => ({ treeRefreshToken: s.treeRefreshToken + 1 })),
+  refreshTree: scope => set(s => ({ treeRefreshToken: s.treeRefreshToken + 1, treeRefreshScope: scope ?? null })),
   setConnectionDialog: connectionDialog => set({ connectionDialog }),
   // 关闭全部：清空所有页签（含「表列表」），回到启动首页
   closeAllTabs: () => set(() => ({ tabs: [], activeTab: null, statusByTab: {}, statusInfo: {} })),

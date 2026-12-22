@@ -12,7 +12,6 @@ import { getFocusArea, setFocusArea } from '../utils/uiFocus'
 import { copyToClipboard } from '../utils/clipboard'
 import type { SortKey } from '@shared/types'
 import { rememberExportFormat } from './ExportFormatMenu'
-import { EmptyState } from './EmptyState'
 import { tablePagingView } from '@shared/tablePaging'
 import { stretchColumnWidths, stagedDisplayCount, nextNewRowEditTarget } from '@shared/lowExpC'
 import { buildGridFindMatrix, gridFindHits, type GridHit } from '@shared/gridFind'
@@ -2252,12 +2251,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
             {useVirtual && range.end < rows.length && <tr style={{ height: (rows.length - range.end) * rowH }} aria-hidden><td colSpan={colSpan} style={{ padding: 0, border: 'none' }} /></tr>}
             {/* 不再渲染底部星号空行：结果集有几条就显示几行。
                 新增记录走工具栏 ＋／快捷键，粘贴时落点自动落到末尾之后的暂存行 */}
-            {rows.length === 0 && !useVirtual && <tr><td colSpan={colSpan} style={{ padding: '10px' }}>
-              <EmptyState compact icon="table" title={t('暂无数据')}
-                hint={!readOnly && ctx ? t('这张表还没有记录，可新建一行或导入数据') : t('当前查询/筛选没有返回记录，可调整条件后重试')}
-                actionLabel={!readOnly && ctx ? t('新建行') : onRefresh ? t('刷新') : undefined}
-                onAction={!readOnly && ctx ? () => void addRow() : onRefresh} />
-            </td></tr>}
+            {/* 空结果时不渲染占位块（按用户要求移除），表头照常保留 */}
           </tbody>
         </table>
       </div>
@@ -2320,7 +2314,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
             <div className="col-tip-name">{c}</div>
             {type && <div className="col-tip-type">{type}</div>}
             {comment && <div className="col-tip-comment">
-              <span className="col-tip-label">{t('备注')}</span>
+              {/* 按用户要求去掉「备注」标签，直接展示列注释 */}
               <span className="col-tip-text">{comment}</span>
             </div>}
             {!type && !comment && <div className="col-tip-hint">{t('点击选择整列，右键排序')}</div>}

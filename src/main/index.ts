@@ -256,8 +256,12 @@ function guardArgTypeError(channel: string, err: any): any {
 
 /** 会改变对象结构的 channel：成功后广播 tree:invalidated 让渲染层刷新侧栏（P2-2） */
 const DDL_CHANNEL = /^(object:(createDatabase|dropDatabase|alterDatabase|createObject|dropObject|renameObject|truncateObject|createTable|alterTable|createIndex|dropIndex|addForeignKey|dropForeignKey|addCheck|dropCheck)|query:run)$/
-/** 单纯读操作/失败不算结构变更：只在这些返回 ok 时刷新，避免误刷 */
-function notifyTreeInvalidated(e: Electron.IpcMainInvokeEvent, channel: string, result: any): void {
+/**
+ * 单纯读操作/失败不算结构变更：只在这些返回 ok 时刷新，避免误刷。
+ * 事件带上受影响的连接/库（scope），渲染层就能只刷新那一个库，
+ * 不再每次 DDL 全量重拉所有连接和库（连接多时重命名后要等好几秒才更新）。
+ */
+function notifyTreeInvalidated(e: Electron.IpcMainInvokeEvent, channel: string, result: any, args: any[]): void {
   if (!DDL_CHANNEL.test(channel)) return
   if (result && typeof result === 'object' && 'ok' in result && result.ok === false) return
   // query:run 只有真正跑了 DDL 语句才刷新，避免每次 SELECT 都重读整棵树
@@ -265,7 +269,19 @@ function notifyTreeInvalidated(e: Electron.IpcMainInvokeEvent, channel: string, 
     const stmts: string[] = (result?.batches || []).map((b: any) => b?.sql || '')
     if (!stmts.some(s => /^\s*(create|alter|drop|truncate|rename)\b/i.test(s))) return
   }
-  try { if (!e.sender.isDestroyed()) e.sender.send('tree:invalidated') } catch (e) { log.warn('index', e) }
+  let connId: string | undefined
+  let db: string | undefined
+  if (channel === 'query:run') {
+    connId = typeof args[0] === 'string' ? args[0] : undefined
+    db = typeof args[2] === 'string' ? args[2] : ''
+  } else {
+    connId = typeof args[0] === 'string' ? args[0] : undefined
+    // 库级 DDL（建库/删库/改库）没有父库：db 置空，渲染层据此刷新该连接的库列表
+    db = /^object:(create|drop|alter)Database$/.test(channel)
+      ? ''
+      : (typeof args[1] === 'string' ? args[1] : '')
+  }
+  try { if (!e.sender.isDestroyed()) e.sender.send('tree:invalidated', { connId, db }) } catch (e) { log.warn('index', e) }
 }
 
 function handle(channel: string, listener: (e: Electron.IpcMainInvokeEvent, ...args: any[]) => any): void {
@@ -273,7 +289,7 @@ function handle(channel: string, listener: (e: Electron.IpcMainInvokeEvent, ...a
     requireOwn(e)
     try {
       const result = await listener(e, ...args)
-      notifyTreeInvalidated(e, channel, result)
+      notifyTreeInvalidated(e, channel, result, args)
       return result
     } catch (err: any) {
       // 统一记录：handler 抛错写入日志，避免界面闪一下就无从排查

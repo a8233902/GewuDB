@@ -117,11 +117,11 @@ export default function App() {
   const [updateInitial, setUpdateInitial] = useState<UpdateCheckResult | null>(null)
   /** 本次运行已自动提醒过的版本：避免同一版本反复弹窗 */
   const updateNotifiedRef = useRef<Set<string>>(new Set())
-  /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新 */
-  useEffect(() => window.api.onTreeInvalidated(() => {
+  /** DDL 成功后主进程广播失效：自动刷新对象树/列表，免去手动点刷新（带受影响库，只刷那一个库） */
+  useEffect(() => window.api.onTreeInvalidated(scope => {
     // M3：DDL 成功后同时失效表元数据缓存，网格/设计器不再拿旧结构
     useStore.getState().clearTableMeta()
-    useStore.getState().refreshTree()
+    useStore.getState().refreshTree(scope?.connId ? { connId: scope.connId, db: scope.db } : null)
   }), [])
   // 后台任务进度统一进 store，状态栏胶囊实时更新（UX-19）
   useEffect(() => window.api.onJobProgress(p => useStore.getState().updateBackgroundJobProgress(p)), [])
@@ -402,10 +402,9 @@ export default function App() {
     // 于是每条查询都要手动选库。这里补一层连接配置默认库的兜底。
     const baseConn = connections.find(c => c.id === connId)
     const database = (selConn && sel ? sel.db : '') || baseConn?.database || ''
-    // 连接来源必须显式可见（组D 13c）：新查询会继承树选中/首个已连接的连接，
-    // 标题带上连接与库、再 toast 一句，避免没察觉继承了 Redis 等连接就执行
+    // 标签标题不带连接/库描述（按用户要求去掉）；下面的 toast 仍会提示继承到哪个连接
     const srcLabel = `${baseConn?.name || connId}${database ? ' / ' + database : ''}`
-    addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: `${t('新建查询')} @ ${srcLabel}`, connId, database, sql: '' })
+    addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: t('新建查询'), connId, database, sql: '' })
     toast(t('新查询已连接到 {target}，可在查询工具栏切换', { target: srcLabel }), 'info')
   }
 
@@ -421,7 +420,7 @@ export default function App() {
     const db = c.database || ''
     addTab({
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query',
-      title: db ? `${t('查询')} · ${db}` : t('查询'), connId: c.id, database: db, sql: ''
+      title: t('查询'), connId: c.id, database: db, sql: ''
     })
   }
 
@@ -1383,7 +1382,11 @@ export default function App() {
       </ErrorBoundary>}
       {backupNew && <ErrorBoundary label={t('备份')} onReset={() => setBackupNew(null)}>
         <ModalLazy><BackupDialog connId={backupNew.conn} db={backupNew.db}
-          onClose={() => setBackupNew(null)} onDone={() => setBackupDoneToken(n => n + 1)} /></ModalLazy>
+          onClose={() => setBackupNew(null)} onDone={() => {
+            setBackupDoneToken(n => n + 1)
+            // 同步刷新左侧对象树的「备份」列表（此前只刷新了备份标签页）
+            window.dispatchEvent(new CustomEvent('gewudb:backup-changed', { detail: { connId: backupNew.conn, db: backupNew.db } }))
+          }} /></ModalLazy>
       </ErrorBoundary>}
       {monitor && <ErrorBoundary label={t('监视器')} onReset={() => setMonitor(null)}>
         <ModalLazy><MonitorDialog initialConn={monitor.conn} initialTab={monitor.tab} onClose={() => setMonitor(null)} /></ModalLazy>

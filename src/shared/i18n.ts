@@ -1027,6 +1027,7 @@ export const DICT: Record<string, { zh: string; en: string
   '没有匹配的备份': { zh: '没有匹配的备份', en: 'No matching backups' },
   '已复制备份': { zh: '已复制备份', en: 'Backup copied' },
   '已复制备份，可到其他数据库的备份窗口粘贴': { zh: '已复制备份，可到其他数据库的备份窗口粘贴', en: 'Backup copied — paste it in another database’s Backup window' },
+  '已复制备份，可在其他数据库的备份节点按 Ctrl+V 粘贴': { zh: '已复制备份，可在其他数据库的备份节点按 Ctrl+V 粘贴', en: 'Backup copied — press Ctrl+V on another database’s Backup node to paste' },
   '已粘贴备份': { zh: '已粘贴备份', en: 'Backup pasted' },
   '已粘贴 {n} 行': { zh: '已粘贴 {n} 行', en: 'Pasted {n} row(s)' },
   '已覆盖 {n} 行': { zh: '已覆盖 {n} 行', en: 'Overwrote {n} row(s)' },

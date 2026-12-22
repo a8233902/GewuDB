@@ -1323,5 +1323,5 @@ mapping: {
   /** 更新包下载进度 / 状态推送，返回取消订阅函数 */
   onUpdateDownloadProgress(cb: (s: UpdateDownloadState) => void): () => void
   /** DDL 成功后主进程广播的对象树失效通知，渲染层据此刷新侧栏，返回取消订阅函数 */
-  onTreeInvalidated(cb: () => void): () => void
+  onTreeInvalidated(cb: (scope?: { connId?: string; db?: string } | null) => void): () => void
 }

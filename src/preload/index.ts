@@ -374,7 +374,7 @@ const api: IpcApi = {
     return on('update:download-progress', listener)
   },
   onTreeInvalidated(cb) {
-    const listener = () => cb()
+    const listener = (_e: unknown, p: unknown) => cb((p || null) as { connId?: string; db?: string } | null)
     return on('tree:invalidated', listener)
   }
 }

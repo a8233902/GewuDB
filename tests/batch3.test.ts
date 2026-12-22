@@ -141,7 +141,7 @@ test('UX-21 空状态三段式：图标+原因+动作，「无」改暂无{对�
   assert.match(empty, /en-title/)
   assert.match(empty, /en-hint/)
   assert.match(empty, /en-action/)
-  for (const f of ['DataGrid.tsx', 'DocTreeView.tsx', 'HistoryPanel.tsx', 'ObjectListPanel.tsx',
+  for (const f of ['DocTreeView.tsx', 'HistoryPanel.tsx', 'ObjectListPanel.tsx',
     'WelcomeScreen.tsx', 'BackupPanel.tsx', 'RestoreDialog.tsx', 'MonitorDialog.tsx',
     'TableDesigner.tsx', 'TableDataView.tsx', 'TablePropertiesPanel.tsx', 'Sidebar.tsx']) {
     assert.match(comp(f), /EmptyState/, f)
@@ -149,7 +149,8 @@ test('UX-21 空状态三段式：图标+原因+动作，「无」改暂无{对�
   assert.match(comp('TablePropertiesPanel.tsx'), /暂无\{对象\}/)
   assert.doesNotMatch(comp('TablePropertiesPanel.tsx'), />\{t\('无'\)\}</)
   assert.match(comp('HistoryPanel.tsx'), /清除筛选/)
-  assert.match(comp('DataGrid.tsx'), /新建行/)
+  // 按用户要求：DataGrid 空结果不再渲染「暂无数据」占位块
+  assert.doesNotMatch(comp('DataGrid.tsx'), /EmptyState/)
 })
 
 test('UX-22 copy-toast 无独立大卡，复制反馈走状态栏一行', () => {

@@ -74,8 +74,10 @@ test('UX-24 导出四路副标题区分（结果集/整表向导/转储/备份�
   assert.match(main, /label: t\('备份数据库…'\), hint: t\('生成可还原的备份文件'\)/)
   assert.match(main, /label: t\('还原备份…'\), hint: t\('从备份文件还原到数据库'\)/)
   const sidebar = comp('Sidebar.tsx')
-  assert.match(sidebar, /label: t\('转储 SQL 文件'\), hint: t\('结构与数据导出为 SQL 脚本'\)/)
-  assert.match(sidebar, /hint: t\('整表或多表导出到文件'\)/)
+  // 按用户要求：右键菜单「转储 SQL 文件」不再带副标题描述
+  assert.ok(!sidebar.includes("hint: t('结构与数据导出为 SQL 脚本')"))
+  // 按用户要求：侧栏右键菜单不再带「整表或多表导出到文件」副标题
+  assert.ok(!sidebar.includes("hint: t('整表或多表导出到文件')"))
   assert.match(comp('DataGrid.tsx'), /id: 'export', label: t\('导出为'\), icon: 'download'/)
   assert.ok(!comp('DataGrid.tsx').includes("hint: t('当前结果集导出到文件')"))
   // 菜单组件真的渲染 hint（主菜单 + 右键菜单）
@@ -176,4 +178,16 @@ test('连接配置移到顶部原新建连接位置，新建连接合并进菜�
   // 快捷键与欢迎页入口不受影响
   assert.match(main, /file\.newConnection.*Ctrl\+Shift\+N/)
   assert.match(main, /onNewConnection=\{newConnection\}/)
+})
+
+test('备份完成刷新对象树 + 备份文件可 Ctrl+C / Ctrl+V 跨库复制', () => {
+  const main = read('src/renderer/src/main.tsx')
+  const sidebar = comp('Sidebar.tsx')
+  // 备份对话框完成回调要通知对象树刷新「备份」分类（此前只刷新了备份标签页）
+  assert.match(main, /gewudb:backup-changed', \{ detail: \{ connId: backupNew\.conn, db: backupNew\.db \} \}/)
+  // 备份文件 Ctrl+C 写入备份剪贴板、Ctrl+V 粘到目标库备份目录
+  assert.match(sidebar, /selKey\.startsWith\('bak::'\)/)
+  assert.match(sidebar, /setBackupClipboard\(\{ connId, db, name, connName \}\)/)
+  assert.match(sidebar, /window\.api\.backup\.paste\(c\.connId, c\.db, c\.name, connId, db\)/)
+  assert.match(sidebar, /pasteBkRef\.current\(bp\[1\], targetDb\)/)
 })
