@@ -134,13 +134,6 @@ const COL_OVERSCAN_PX = 600
 /** 行号列宽，与 styles.css --grid-rownum-w 一致（列偏移计算用） */
 const ROWNUM_W = 44
 
-function display(v: any, t: (k: string, p?: Record<string, string | number>) => string): { text: string; isNull: boolean } {
-  if (v === null || v === undefined) return { text: 'NULL', isNull: true }
-  if (v && typeof v === 'object' && (v as any).__binary) return { text: t('[二进制 {n} B]', { n: (v as any).size }), isNull: false }
-  if (typeof v === 'object') return { text: JSON.stringify(v), isNull: false }
-  return { text: String(v), isNull: false }
-}
-
 /**
  * 按列类型校验用户输入的单元格值。
  * 数据库（尤其 MySQL 非严格模式）会把 'abc' 塞进 DECIMAL 悄悄变成 0.00，
@@ -252,6 +245,18 @@ type GridRowProps = {
   handlers: RowHandlers
 }
 
+/** 每份列宽对象只生成一次单元格 style（宽表一屏上千格，每格新建对象纯属浪费） */
+const cellStyleCache = new WeakMap<Record<string, number>, Record<string, React.CSSProperties>>()
+function cellStylesOf(widths: Record<string, number>): Record<string, React.CSSProperties> {
+  let m = cellStyleCache.get(widths)
+  if (!m) {
+    m = {}
+    for (const k in widths) if (widths[k]) m[k] = { maxWidth: widths[k] }
+    cellStyleCache.set(widths, m)
+  }
+  return m
+}
+
 /**
  * 网格行 memo（性能组 4）：此前 renderRow 是父组件内联函数，父组件任何
  * 状态变化（滚动窗口、选区、编辑、查找、暂存）都重绘全部可见行 × 全部列。
@@ -263,11 +268,19 @@ const GridRow = React.memo(function GridRow(props: GridRowProps) {
     baseOffset, rowHl, multisel, inBand, isNew, isDel, sparse, sparseCols, cellRange,
     activeCol, editingCol, editingInitial, dirtyCols, selectedColSet, hitCols,
     currentHitCol, leftPad, rightPad, handlers } = props
+  const cellStyles = cellStylesOf(widths)
   const padCell = (w: number) => w > 0
     ? <td aria-hidden style={{ width: w, minWidth: w, maxWidth: w, padding: 0, border: 'none' }} />
     : null
+  // className 用字符串拼接代替数组 + filter + join：宽表一屏上千个单元格，这一步会建上万临时数组
+  let rowCls = ''
+  if (rowHl) rowCls += ' selected'
+  if (multisel) rowCls += ' multisel'
+  if (inBand) rowCls += ' cell-band'
+  if (isNew) rowCls += ' row-new'
+  if (isDel) rowCls += ' row-del'
   return (
-    <tr data-row={absoluteIndex} className={[rowHl ? 'selected' : '', multisel ? 'multisel' : '', inBand ? 'cell-band' : '', isNew ? 'row-new' : '', isDel ? 'row-del' : ''].filter(Boolean).join(' ')}>
+    <tr data-row={absoluteIndex} className={rowCls.trim()}>
       {showRowNumbers && <td className="rownum" title={tPlain('点击选中整行，Ctrl 加选、Shift 连选')}
         onClick={e => { e.stopPropagation(); handlers.clickRowNum(absoluteIndex, e) }}
         onContextMenu={e => { e.stopPropagation(); handlers.rowNumContextMenu(absoluteIndex, e) }}>
@@ -276,28 +289,55 @@ const GridRow = React.memo(function GridRow(props: GridRowProps) {
       </td>}
       {padCell(leftPad)}
       {cols.map((c, k) => {
-        // 新增行：空值直接留白，其余与普通行一致
-        const d = isNew && (r[c] === null || r[c] === undefined) ? { text: '', isNull: true } : display(r[c], tPlain)
+        // 单元格文本：新增行的空值留白，其余与普通行一致（原 display() 每次调用都要建一个对象，这里直接出文本）
+        const rv = r[c]
+        let text: string
+        let isNull: boolean
+        if (rv === null || rv === undefined) {
+          isNull = true
+          text = isNew ? '' : 'NULL'
+        } else if (typeof rv === 'object') {
+          isNull = false
+          text = (rv as any).__binary ? tPlain('[二进制 {n} B]', { n: (rv as any).size }) : JSON.stringify(rv)
+        } else {
+          isNull = false
+          text = String(rv)
+        }
         const isEditing = editingCol === c
         const ci = colStart + k
         const inSel = sparse
           ? !!sparseCols?.has(c)
           : !!cellRange && ci >= cellRange.c1 && ci <= cellRange.c2
-        // 块外沿只在选区边界上描边，块内部保持格线
-        const edges = inSel && cellRange && !sparse
-          ? [absoluteIndex === cellRange.r1 ? 'sel-t' : '', absoluteIndex === cellRange.r2 ? 'sel-b' : '',
-            ci === cellRange.c1 ? 'sel-l' : '', ci === cellRange.c2 ? 'sel-r' : ''].filter(Boolean).join(' ')
-          : ''
-        return <td key={c} className={[isEditing ? 'editing' : '', d.isNull ? 'null' : '', numCols.has(c) ? 'num' : '', inSel ? 'cell-selected' : '', sparse && inSel ? 'sel-sparse' : '', edges, activeCol === c ? 'cell-active' : '', dirtyCols?.has(c) ? 'dirty' : '', selectedColSet.has(c) ? 'col-selected' : '', hitCols?.has(c) ? 'hl' : '', currentHitCol === c ? 'hl-active' : ''].filter(Boolean).join(' ')}
-          title={d.text}
-          style={widths[c] ? { maxWidth: widths[c] } : undefined}
+        let cls = ''
+        if (isEditing) cls += ' editing'
+        if (isNull) cls += ' null'
+        if (numCols.has(c)) cls += ' num'
+        if (inSel) {
+          cls += ' cell-selected'
+          // 块外沿只在选区边界上描边，块内部保持格线
+          if (sparse) cls += ' sel-sparse'
+          else if (cellRange) {
+            if (absoluteIndex === cellRange.r1) cls += ' sel-t'
+            if (absoluteIndex === cellRange.r2) cls += ' sel-b'
+            if (ci === cellRange.c1) cls += ' sel-l'
+            if (ci === cellRange.c2) cls += ' sel-r'
+          }
+        }
+        if (activeCol === c) cls += ' cell-active'
+        if (dirtyCols?.has(c)) cls += ' dirty'
+        if (selectedColSet.has(c)) cls += ' col-selected'
+        if (hitCols?.has(c)) cls += ' hl'
+        if (currentHitCol === c) cls += ' hl-active'
+        return <td key={c} className={cls.trim()}
+          title={text}
+          style={cellStyles[c]}
           onMouseDown={e => handlers.cellMouseDown(absoluteIndex, c, e)}
           onMouseEnter={() => handlers.cellMouseEnter(absoluteIndex, c)}
           onContextMenu={e => handlers.cellContextMenu(absoluteIndex, c, e)}
           onDoubleClick={() => handlers.cellDoubleClick(absoluteIndex, c)}>
           {isEditing
             ? <CellEditor initial={editingInitial} onInput={handlers.draftInput} onCommit={handlers.commit} onCancel={handlers.cancel} onTab={isNew ? handlers.tabMove : undefined} />
-            : d.text}
+            : text}
         </td>
       })}
       {padCell(rightPad)}

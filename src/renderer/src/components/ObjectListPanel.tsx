@@ -176,10 +176,6 @@ export function ObjectListPanel({ connId, database, category }: {
 
   const openObject = async (o: DbObject) => {
     const id = `${connId}::${database}::${o.name}`
-    if (!useStore.getState().tableMeta[id]) {
-      try { useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(connId, database, o.name)) }
-      catch { /* 函数/过程没有列元数据，忽略 */ }
-    }
     if (o.kind === 'function' || o.kind === 'procedure' || o.kind === 'trigger' || o.kind === 'event') {
       // 例程类对象：打开定义脚本
       try {
@@ -199,6 +195,12 @@ export function ObjectListPanel({ connId, database, category }: {
       detail: { connId, database, table: o.name }
     }))
     useStore.getState().setInfo(true, { connId, database, table: o.name })
+    // 表结构元数据异步补，不阻塞标签打开（理由同 Sidebar.openTable）
+    if (!useStore.getState().tableMeta[id]) {
+      void window.api.meta.tableMeta(connId, database, o.name)
+        .then(meta => useStore.getState().setTableMeta(id, meta))
+        .catch(() => { /* 视图/集合可能没有完整元数据，忽略 */ })
+    }
   }
 
   const design = (target: DbObject | null = picked) => {

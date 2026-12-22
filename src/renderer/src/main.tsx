@@ -1417,3 +1417,22 @@ function sbSec(ms: number): string {
 // 挂载 React 应用到 #root（顶层错误边界：任何意外异常都不至于整屏黑掉）
 const container = document.getElementById('root')
 if (container) createRoot(container).render(<ErrorBoundary label="GewuDB"><App /></ErrorBoundary>)
+
+/**
+ * 启动后空闲时预热「表数据 / 对象信息」两个懒加载 chunk。
+ * dev 模式下 Vite 对懒加载模块是首次 import 才按需编译的：TableDataView.tsx(333KB)、
+ * DataGrid.tsx(412KB) 等十几个模块首开现编译要约 500ms，全堆在双击打开表那一刻。
+ * 提前在空闲时段加载好，双击时就不用等模块编译（生产构建同样受益于提前加载）。
+ */
+function prewarmTableChunks(): void {
+  const run = () => {
+    void import('./components/TableDataView').catch(() => { /* 预热失败不影响正常使用 */ })
+    void import('./components/UtilityPanel').catch(() => { /* 预热失败不影响正常使用 */ })
+  }
+  try {
+    const idle = (window as any).requestIdleCallback as ((cb: () => void, opts?: { timeout: number }) => number) | undefined
+    if (typeof idle === 'function') idle(run, { timeout: 2500 })
+    else window.setTimeout(run, 1500)
+  } catch { /* ignore */ }
+}
+if (container) prewarmTableChunks()

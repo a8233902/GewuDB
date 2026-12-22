@@ -444,10 +444,44 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
         try {
           await loadTree(metaKey(id, ''), async () =>
             (await window.api.meta.databases(id)).map((name: string) => ({ kind: 'database', name, container: '' })))
-        } catch { /* 连接可能已失效，忽略 */ }
+          setDbErr(prev => { if (!(id in prev)) return prev; const next = { ...prev }; delete next[id]; return next })
+        } catch (e) {
+          // 读不到库列表要留下原因（否则树里空着会被当成「没有可访问的数据库」）
+          setDbErr(prev => ({ ...prev, [id]: m(errMsg(e)) }))
+        }
       }
     })()
   }, [connectedIds, setTree])
+
+  /**
+   * 已连接且展开的连接，如果库列表还没写进树（并发拉取被作废 / 前一次失败后重连），
+   * 自动补拉一次：否则会一直显示「（没有可访问的数据库）」。
+   * 拉取结果被并发作废（tree 仍为空）时隔 250ms 重试，最多 3 次。
+   */
+  const dbFetchingRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    for (const c of connections) {
+      if (!connectedIds.includes(c.id) || !expanded.has(`conn::${c.id}`)) continue
+      const key = metaKey(c.id, '')
+      if (tree[key] !== undefined || dbErr[c.id] || dbFetchingRef.current.has(c.id)) continue
+      dbFetchingRef.current.add(c.id)
+      const fetchDbs = async (attempt: number): Promise<void> => {
+        try {
+          await loadTree(key, async () =>
+            (await window.api.meta.databases(c.id)).map((name: string) => ({ kind: 'database', name, container: '' })))
+          setDbErr(prev => { if (!(c.id in prev)) return prev; const next = { ...prev }; delete next[c.id]; return next })
+          if (useStore.getState().tree[key] === undefined && attempt < 3) {
+            window.setTimeout(() => { void fetchDbs(attempt + 1) }, 250)
+            return
+          }
+        } catch (e) {
+          setDbErr(prev => ({ ...prev, [c.id]: m(errMsg(e)) }))
+        }
+        dbFetchingRef.current.delete(c.id)
+      }
+      void fetchDbs(0)
+    }
+  }, [connections, connectedIds, expanded, tree, dbErr, setTree])
 
   const connect = async (id: string) => {
     const r = await withBusy(`conn::${id}`, () => window.api.connections.connect(id))
@@ -594,12 +628,8 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     setInfo(true, { connId, database: db, table: obj.name })
   }
 
-  const openTable = async (node: TreeNode) => {
+  const openTable = (node: TreeNode) => {
     const id = `${node.connId}::${node.db}::${node.label}`
-    if (!useStore.getState().tableMeta[id]) {
-      try { useStore.getState().setTableMeta(id, await window.api.meta.tableMeta(node.connId, node.db, node.label)) }
-      catch (e: any) { toast(t('读取表结构失败：{msg}', { msg: m(e?.message) }), 'err') }
-    }
     // 标签名折叠成「表名 · 库名」
     const title = `${node.label} · ${node.db}`
     const existing = useStore.getState().tabs.find(x => x.id === id)
@@ -612,6 +642,13 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
     // 双击打开表也同步选中态（此时可能还没打开过「表列表」标签）
     setObjectSel({ connId: node.connId, db: node.db, category: node.kind, name: node.label })
     setInfo(true, { connId: node.connId, database: node.db, table: node.label })
+    // 表结构（列/主键/DDL）不再阻塞标签创建：标签和网格先出来，元数据异步补上后自动生效。
+    // 之前先 await 再 addTab，远程库两轮 SQL 要 80~130ms，这段时间界面毫无反应，体感就是卡住。
+    if (!useStore.getState().tableMeta[id]) {
+      void window.api.meta.tableMeta(node.connId, node.db, node.label)
+        .then(meta => useStore.getState().setTableMeta(id, meta))
+        .catch((e: any) => toast(t('读取表结构失败：{msg}', { msg: m(e?.message) }), 'err'))
+    }
   }
 
   /** 新建触发器 / 事件：直接给一段可编辑模板，避免让用户从空白开始写 */
@@ -1859,7 +1896,8 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
               {visible.map(c => {
                 const isConnected = connectedIds.includes(c.id)
                 const rootKey = `conn::${c.id}`
-                const dbs: DbObject[] = tree[metaKey(c.id, '')] || []
+                const rootList = tree[metaKey(c.id, '')]
+                const dbs: DbObject[] = rootList || []
                 // 筛选时命中路径一律展开，未命中分支不渲染
                 const connOpen = searching || expanded.has(rootKey)
                 const dbRows = searching
@@ -1895,7 +1933,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
                             {t('（读取数据库失败：{msg}）点击重试', { msg: dbErr[c.id].slice(0, 60) })}
                           </div>
                         : <div className="tree-row" style={{ paddingLeft: IND.db, color: 'var(--fg-3)', fontSize: 11 }}>
-                            {treeLoading ? t('（正在读取数据库…）') : t('（没有可访问的数据库）')}
+                            {treeLoading || rootList === undefined ? t('（正在读取数据库…）') : t('（没有可访问的数据库）')}
                           </div>)}
                       {isConnected && dbRows.map(db => {
                         const dbKey = `db::${c.id}::${db.name}`
