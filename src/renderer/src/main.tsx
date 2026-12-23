@@ -1,6 +1,6 @@
 ﻿import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Icon } from './components/Icon'
+import { Icon, DbTypeIcon } from './components/Icon'
 import { MenuBar, type MenuDef } from './components/MenuBar'
 import { Sidebar } from './components/Sidebar'
 import { ConnectionConfigMenu } from './components/ConnectionConfigMenu'
@@ -105,6 +105,32 @@ function JobCapsules({ floating }: { floating?: boolean }) {
 
 /** 状态栏空切片共享常量：selector 返回新 {} 会让 useShallow 每次都判定变化 */
 const EMPTY_STATUS: Record<string, never> = {}
+
+/**
+ * 标签栏横向溢出渐隐：左右还有可滚动内容时给容器加 overflow-left / overflow-right，
+ * 由 CSS mask 把边缘渐隐，提示「还有更多标签可滚轮横滚」（到达两端时自动去掉对应类）。
+ */
+function attachOverflowFade(el: HTMLDivElement): () => void {
+  const sync = () => {
+    const max = el.scrollWidth - el.clientWidth
+    el.classList.toggle('overflow-left', el.scrollLeft > 2)
+    el.classList.toggle('overflow-right', max > 2 && el.scrollLeft < max - 2)
+  }
+  sync()
+  el.addEventListener('scroll', sync, { passive: true })
+  const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
+  ro?.observe(el)
+  return () => { el.removeEventListener('scroll', sync); ro?.disconnect() }
+}
+
+/** 标签栏鼠标滚轮 → 横向滚动（标签过多时不用去够隐藏的横向滚动条） */
+function wheelScrollX(e: React.WheelEvent<HTMLDivElement>): void {
+  const el = e.currentTarget
+  if (el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    el.scrollLeft += e.deltaY
+    e.preventDefault()
+  }
+}
 
 export default function App() {
   const { tabs, activeTab, setActiveTab, closeTab, closeAllTabs, addTab, updateTab, connections, connectedIds, statusInfo, favorites, settings, setSettings, sidebarOpen, setSidebar, statusBarOpen, setStatusBar, findBarOpen, setFindBar, alwaysOnTop, setAlwaysOnTop, refreshTree, setConnectionDialog, toast, notice, setTabs, find, setFindQuery, findNext, closeFind: clearFind } = useStore(useShallow(s => ({ tabs: s.tabs, activeTab: s.activeTab, setActiveTab: s.setActiveTab, closeTab: s.closeTab, closeAllTabs: s.closeAllTabs, addTab: s.addTab, updateTab: s.updateTab, connections: s.connections, connectedIds: s.connectedIds,
@@ -392,16 +418,17 @@ export default function App() {
   }
 
   const newQuery = () => {
-    // 左侧树里选中的连接 / 数据库优先
-    const sel = useStore.getState().treeSel
+    const st = useStore.getState()
+    const cur = st.tabs.find(x => x.id === st.activeTab)
+    // 左侧树里选中的连接 / 数据库
+    const sel = st.treeSel
     const selConn = sel && connections.find(c => c.id === sel.connId)
-    const connId = selConn ? selConn.id : (connectedIds[0] || connections[0]?.id)
+    // 连接归属优先级：当前窗口所属连接（新查询归到当前连接标签组）> 左侧树选中 > 已连接/首个连接
+    const connId = (cur?.connId) || (selConn ? selConn.id : (connectedIds[0] || connections[0]?.id))
     if (!connId) { toast(t('请先创建并连接一个数据库'), 'err'); return }
-    // 库上下文优先级继承 —— 树选中的库 > 连接配置里的默认库。
-    // 旧实现只取树选中的 db，选中连接根节点或刚打开程序（树未选中）时 database 恒为空，
-    // 于是每条查询都要手动选库。这里补一层连接配置默认库的兜底。
+    // 库上下文优先级 —— 当前窗口的库 > 树选中的库 > 连接配置里的默认库
     const baseConn = connections.find(c => c.id === connId)
-    const database = (selConn && sel ? sel.db : '') || baseConn?.database || ''
+    const database = ((cur?.connId ? cur.database : (selConn && sel ? sel.db : '')) || baseConn?.database || '')
     // 标签标题不带连接/库描述（按用户要求去掉）；下面的 toast 仍会提示继承到哪个连接
     const srcLabel = `${baseConn?.name || connId}${database ? ' / ' + database : ''}`
     addTab({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, kind: 'query', title: t('新建查询'), connId, database, sql: '' })
@@ -492,23 +519,59 @@ export default function App() {
 
   /** 标签栏容器（用于溢出渐隐提示） */
   const tabsRef = useRef<HTMLDivElement>(null)
-  /** 更新标签栏两侧溢出的渐隐提示：告诉用户左右还有标签可滚动 */
-  useEffect(() => {
-    const el = tabsRef.current
-    if (!el) return
-    const sync = () => {
-      const max = el.scrollWidth - el.clientWidth
-      el.classList.toggle('overflow-left', el.scrollLeft > 2)
-      el.classList.toggle('overflow-right', max > 2 && el.scrollLeft < max - 2)
-    }
-    sync()
-    el.addEventListener('scroll', sync, { passive: true })
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
-    ro?.observe(el)
-    return () => { el.removeEventListener('scroll', sync); ro?.disconnect() }
-  }, [tabs.length])
+  /** 连接标签栏容器（同上） */
+  const connTabsRef = useRef<HTMLDivElement>(null)
   /** 当前标签页上下文（决定菜单项可用性） */
   const activeTabObj = tabs.find(x => x.id === activeTab)
+  /** 当前激活窗口所属连接（连接标签栏高亮项；空串 = 未关联组，如历史日志） */
+  const activeConnKey = activeTabObj ? (activeTabObj.connId || '') : ''
+  /**
+   * 两级标签栏（上：连接 → 下：该连接下的窗口）：
+   * - 连接组由 tabs 派生（只显示有打开窗口的连接），按首次出现顺序排列；
+   * - 查询窗口切换连接（updateTab 改 connId）后自动移动到新连接组；
+   * - 某连接组的最后一个窗口关掉后，该连接标签随之消失。
+   */
+  const connGroups: Array<{ key: string; name: string; type: string; color: string; count: number }> = []
+  {
+    const at = new Map<string, number>()
+    for (const tb of tabs) {
+      const k = tb.connId || ''
+      const i = at.get(k)
+      if (i == null) {
+        const c = k ? connections.find(x => x.id === k) : undefined
+        at.set(k, connGroups.length)
+        connGroups.push({ key: k, name: k ? (c?.name || k) : t('未关联'), type: c?.type || '', color: c?.color || '', count: 1 })
+      } else {
+        connGroups[i].count++
+      }
+    }
+  }
+  /** 当前连接组下的窗口标签（保持 tabs 全局顺序；其它连接的窗口不渲染在这一行，pane 仍 keep-alive） */
+  const groupTabs = tabs.filter(x => (x.connId || '') === activeConnKey)
+  /** 每个连接组上次激活的窗口：点连接标签时切回该组上次停留的窗口 */
+  const lastTabByConnRef = useRef<Record<string, string>>({})
+  useEffect(() => {
+    if (activeTabObj) lastTabByConnRef.current[activeTabObj.connId || ''] = activeTabObj.id
+  }, [activeTabObj?.id, activeTabObj?.connId])
+  /** 点连接标签：切到该连接组（上次停留的窗口优先，没有则取组内第一个） */
+  const switchConnGroup = (key: string) => {
+    if (key === activeConnKey) return
+    const group = tabs.filter(x => (x.connId || '') === key)
+    if (!group.length) return
+    const last = lastTabByConnRef.current[key]
+    setActiveTab((last && group.find(x => x.id === last)?.id) || group[0].id)
+  }
+  /** 标签栏两侧溢出的渐隐提示：告诉用户左右还有标签可滚动 */
+  useEffect(() => {
+    const el = tabsRef.current
+    return el ? attachOverflowFade(el) : undefined
+  }, [tabs.length, activeConnKey, groupTabs.length])
+  useEffect(() => {
+    const el = connTabsRef.current
+    return el ? attachOverflowFade(el) : undefined
+  }, [tabs.length, connections.length])
+  // 切换连接组时窗口标签栏滚回最左，避免停在上一组的滚动位置
+  useEffect(() => { if (tabsRef.current) tabsRef.current.scrollLeft = 0 }, [activeConnKey])
   /**
    * 关闭查询 / 切到非数据页时清空状态栏：
    * 否则关掉查询后底部还挂着「1 个连接在线  SELECT * FROM …」。
@@ -1225,17 +1288,28 @@ export default function App() {
         </>}
         <div className="workarea">
           {/* 启动首页不显示标签栏，有标签后再出现 */}
+          {/* 连接标签栏：上面是连接名称（按连接配置颜色展示，只显示有打开窗口的连接） */}
+          <div ref={connTabsRef} className="conn-tabs" style={tabs.length === 0 ? { display: 'none' } : undefined}
+            onWheel={wheelScrollX}>
+            {connGroups.map(g => {
+              const isActive = g.key === activeConnKey
+              return <div key={g.key || '\u0000unassigned'}
+                className={`conn-tab ${isActive ? 'active' : ''} ${g.color ? 'has-color' : ''}`}
+                title={t('{name} · {n} 个窗口', { name: g.name, n: g.count })}
+                style={g.color ? { '--conn-color': g.color } as React.CSSProperties : undefined}
+                onClick={() => switchConnGroup(g.key)}>
+                {g.key
+                  ? <DbTypeIcon type={g.type} size={15} connected />
+                  : <span className="ct-icon"><Icon name="folder" size={13} /></span>}
+                <span className="ct-name">{g.name}</span>
+                <span className="ct-count">{g.count}</span>
+              </div>
+            })}
+          </div>
+          {/* 窗口标签栏：当前连接下的表 / 查询等窗口 */}
           <div ref={tabsRef} className="tabs" style={tabs.length === 0 ? { display: 'none' } : undefined}
-            onWheel={e => {
-              // 标签过多时鼠标滚轮横向滚动标签栏（对齐主流编辑器），
-              // 否则用户只能靠隐藏的横向滚动条，几十个标签根本找不到目标
-              const el = e.currentTarget
-              if (el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                el.scrollLeft += e.deltaY
-                e.preventDefault()
-              }
-            }}>
-            {tabs.map(t => {
+            onWheel={wheelScrollX}>
+            {groupTabs.map(t => {
               // 外观：按连接颜色给标签页加一条细色条（默认关闭）
               const tabColor = settings.colorTabs && t.connId ? connections.find(c => c.id === t.connId)?.color : undefined
               // 查询有未保存修改时标签名前加「*」（已保存的比对 SQL 正文，新查询只要有内容）
@@ -1355,7 +1429,12 @@ export default function App() {
       {tabMenu && <ContextMenu x={tabMenu.x} y={tabMenu.y} onClose={() => setTabMenu(null)} items={[
         // 表列表（原「对象」窗格）也能关闭
         { id: 'close', label: t('关闭'), onClick: () => closeTabSafe(tabMenu.tabId) },
-        { id: 'closeOthers', label: t('关闭其它'), disabled: tabs.length < 2, onClick: () => setTabs(tabs.filter(x => x.id === tabMenu.tabId), tabMenu.tabId) },
+        { id: 'closeOthers', label: t('关闭其它'), disabled: groupTabs.length < 2, onClick: () => {
+          const tb = tabs.find(x => x.id === tabMenu.tabId)
+          if (!tb) return
+          // 只关闭当前连接组内的其它窗口，其它连接的窗口保持不动
+          setTabs(tabs.filter(x => x.id === tb.id || (x.connId || '') !== (tb.connId || '')), tb.id)
+        } },
         { id: 'closeAll', label: t('关闭全部'), onClick: () => closeAllTabsSafe() },
         { kind: 'sep' },
         { id: 'copyName', label: t('复制标签名称'), onClick: () => { const tb = tabs.find(x => x.id === tabMenu.tabId); if (tb) void copyToClipboard(tb.title, t('已复制到剪贴板')) } },

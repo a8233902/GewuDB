@@ -1060,6 +1060,67 @@ body.col-resizing .sb-resizer::after { left: 2.5px; width: 3px; background: var(
 .db-row .label.opened { color: inherit; }
 
 .workarea { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+/* —— 两级标签栏（上：连接 → 下：该连接下的窗口） ——
+   第一行是连接标签：按连接配置颜色展示（左侧色条 / 连接色名称 / 激活时淡填充+描边+底部色条），
+   只显示有打开窗口的连接，右侧数量徽标 = 该连接下的窗口数；第二行是当前连接组内的窗口标签。 */
+.conn-tabs {
+  height: 34px; background: var(--bg-2); border-bottom: 1px solid var(--line);
+  display: flex; align-items: center; gap: 4px; padding: 0 8px;
+  overflow-x: auto; flex-shrink: 0;
+}
+.conn-tabs::-webkit-scrollbar { height: 0; }
+.conn-tabs { scrollbar-width: none; }
+.conn-tabs.overflow-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+}
+.conn-tabs.overflow-right {
+  -webkit-mask-image: linear-gradient(to left, transparent 0, #000 22px, #000 100%);
+  mask-image: linear-gradient(to left, transparent 0, #000 22px, #000 100%);
+}
+.conn-tabs.overflow-left.overflow-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
+}
+.conn-tab {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px 0 7px;
+  border: 1px solid transparent; border-radius: var(--radius-sm);
+  color: var(--fg-2); font-size: 12.5px; line-height: 1; white-space: nowrap; flex-shrink: 0; cursor: pointer;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.conn-tab:hover { background: var(--hover); color: var(--fg); }
+/* 标签里的连接类型图标：去掉侧栏徽章底与在线绿点，只保留品牌图标本身 */
+.conn-tab .conn-type-line { margin-right: 0; background: transparent; box-shadow: none; }
+.conn-tab .conn-type-line .ct-dot { display: none; }
+.conn-tab .conn-type-line .ct-img { opacity: .82; }
+.conn-tab:hover .conn-type-line .ct-img, .conn-tab.active .conn-type-line .ct-img { opacity: 1; }
+.conn-tab .ct-icon { display: inline-flex; align-items: center; color: var(--fg-3); }
+.conn-tab .ct-name { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+.conn-tab .ct-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--radius-pill);
+  background: var(--bg-3); color: var(--fg-3); font-size: 11px; font-variant-numeric: tabular-nums;
+}
+/* 有连接色的连接：左侧细色条 + 名称取连接色（明度钳制，浅/深主题都保证可读，同侧栏连接行） */
+.conn-tab.has-color::before {
+  content: ''; width: 3px; align-self: stretch; margin: 5px 0; border-radius: var(--radius-pill);
+  background: var(--conn-color); opacity: .7; flex-shrink: 0;
+}
+.conn-tab.has-color:not(.active) .ct-name { color: oklch(from var(--conn-color) max(l, 0.78) min(c, 0.12) h); }
+:root[data-theme='light'] .conn-tab.has-color:not(.active) .ct-name { color: oklch(from var(--conn-color) min(l, 0.42) min(c, 0.12) h); }
+/* 激活的连接标签：连接色淡填充 + 同色描边 + 底部同色条 */
+.conn-tab.active {
+  color: var(--fg); font-weight: 600;
+  background: color-mix(in srgb, var(--conn-color, var(--accent)) 14%, var(--panel));
+  border-color: color-mix(in srgb, var(--conn-color, var(--accent)) 48%, transparent);
+  box-shadow: var(--shadow-sm), inset 0 -2px 0 var(--conn-color, var(--accent));
+}
+.conn-tab.active::before { opacity: 1; }
+.conn-tab.active .ct-count {
+  background: color-mix(in srgb, var(--conn-color, var(--accent)) 26%, transparent);
+  color: var(--fg);
+}
+.conn-tab.active .ct-icon { color: var(--conn-color, var(--accent-ink)); }
 /* 标签栏：「胶囊页签」——未选中透明，选中给 panel 底 + 细边 + 小阴影 */
 .tabs {
   height: 34px; background: var(--bg); border-bottom: 1px solid var(--line);
@@ -1218,10 +1279,25 @@ kbd {
 }
 .grid-editbar button:hover:not(:disabled) { background: var(--grid-foot-hover); color: var(--grid-foot-fg); }
 .grid-editbar button:disabled { color: var(--grid-foot-fg-dim); cursor: default; }
-/* 待应用时 ✓ 只用一点点强调色点出来（不加底色、不加边框） */
+/* 待应用时 ✓ 仅把小勾调亮绿一档，不加底色/边框/光晕 */
 .grid-editbar button.ok { color: var(--grid-foot-fg); }
 .grid-editbar button.ok:disabled { color: var(--grid-foot-fg-dim); }
-.grid-editbar button.ok.armed { color: var(--accent-ink); opacity: 1; }
+.grid-editbar button.ok.armed,
+.grid-editbar button.armed,
+.btn.ghost.icon.armed {
+  background: transparent;
+  color: var(--amber);
+  opacity: 1;
+  box-shadow: none;
+}
+.grid-editbar button.ok.armed:hover:not(:disabled),
+.grid-editbar button.armed:hover:not(:disabled),
+.btn.ghost.icon.armed:hover:not(:disabled) {
+  color: color-mix(in srgb, var(--amber) 82%, var(--fg));
+}
+/* 图标组件用显式 stroke 颜色，armed 时跟随按钮颜色 */
+.btn.ghost.icon.armed svg,
+.grid-editbar button.armed svg { stroke: currentColor; }
 /* 导出：和 ＋ − ✓ ✕ 同排、靠这条底栏最右端；比图标按钮大一号，带文字 */
 .grid-editbar button.ge-export {
   margin-left: auto; width: auto; height: max(var(--hit), 30px); padding: 0 10px; gap: 5px;

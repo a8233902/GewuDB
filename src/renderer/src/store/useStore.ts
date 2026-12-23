@@ -271,8 +271,14 @@ export const useStore = create<State>((set) => ({
     // 所有页签都可关闭（包括第一个「表列表 / 视图列表」）；关闭后回到右侧相邻页签
     const idx = s.tabs.findIndex(t => t.id === id)
     if (idx < 0) return {}
+    const cur = s.tabs[idx]
     const tabs = s.tabs.filter(t => t.id !== id)
-    const fallback = tabs[Math.min(idx, tabs.length - 1)]?.id || null
+    // 两级标签（连接组）：优先回到同一连接组内的相邻窗口（先右后左），
+    // 组内没有其它窗口了再退回全局相邻标签
+    const sameConn = (t: Tab) => (t.connId || '') === (cur.connId || '')
+    const afterSame = s.tabs.slice(idx + 1).find(t => t.id !== id && sameConn(t))
+    const beforeSame = [...s.tabs.slice(0, idx)].reverse().find(sameConn)
+    const fallback = (afterSame || beforeSame || tabs[Math.min(idx, tabs.length - 1)])?.id || null
     // 清理该标签关联的临时通道状态
     const pendingInsert = s.pendingInsert?.tabId === id ? null : s.pendingInsert
     const formatCmd = s.formatCmd?.tabId === id ? null : s.formatCmd
@@ -314,12 +320,15 @@ export const useStore = create<State>((set) => ({
     if (Object.entries(patch).every(([k, v]) => (cur as any)[k] === v)) return s
     return { tabs: s.tabs.map(t => t.id === id ? { ...t, ...patch } : t) }
   }),
-  setTabs: (tabs, activeTab) => set(() => {
+  setTabs: (tabs, activeTab) => set(s => {
     // 会话恢复时可能带入重复 id 的标签（历史会话），按 id 去重后再挂载，避免多个同 id pane 同时 active
     const seen = new Set<string>()
     const uniq = tabs.filter(t => (seen.has(t.id) ? false : (seen.add(t.id), true)))
     const active = activeTab && uniq.some(t => t.id === activeTab) ? activeTab : (uniq[uniq.length - 1]?.id || null)
-    return { tabs: uniq, activeTab: active, statusByTab: {} }
+    // 只清掉已不存在标签的状态（「关闭其它」只关当前连接组内窗口，其它组保留的标签状态不能丢）
+    const alive = new Set(uniq.map(t => t.id))
+    const statusByTab = Object.fromEntries(Object.entries(s.statusByTab).filter(([k]) => alive.has(k)))
+    return { tabs: uniq, activeTab: active, statusByTab }
   }),
   settingsLoaded: false,
   markSettingsLoaded: () => set(s => (s.settingsLoaded ? s : { settingsLoaded: true })),

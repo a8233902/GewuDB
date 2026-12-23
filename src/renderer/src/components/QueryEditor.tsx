@@ -2571,7 +2571,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'applyPending' } }))}>
                 <Icon name="check" size={17} strokeWidth={3.2} />
               </button>
-              <button disabled={!pendingCount && !editDirty} onMouseDown={e => e.preventDefault()} title={t('取消 ✕')}
+              <button className={pendingCount || editDirty ? 'armed' : undefined} disabled={!pendingCount && !editDirty} onMouseDown={e => e.preventDefault()} title={t('取消 ✕')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'cancelPending' } }))}>
                 <Icon name="close" size={16} strokeWidth={3} />
               </button>
