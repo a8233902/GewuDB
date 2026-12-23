@@ -177,7 +177,7 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
         <div className="modal-head">
           <Icon name="sparkles" size={17} color="var(--accent-ink)" />
           {t('数据生成')}
-          <span style={{ fontSize: 11, color: 'var(--fg-3)', marginLeft: 8 }}>{t('按列规则批量生成测试数据')}</span>
+          <span style={{ fontSize: 12, color: 'var(--fg-3)', marginLeft: 8 }}>{t('按列规则批量生成测试数据')}</span>
           <div className="spacer" />
           <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
@@ -209,7 +209,7 @@ export function DataGeneratorDialog({ initialConn, initialDb, initialTable, onCl
                 {tables.map(tb => <div key={tb.name} className={`item ${table === tb.name ? 'active' : ''}`} onClick={() => { setTable(tb.name); void loadMeta(tb.name) }}>
                   <Icon name={tb.kind === 'collection' ? 'collection' : 'table'} size={13} /> {tb.name}
                   <div className="spacer" />
-                  {tb.meta?.rows != null && <span style={{ color: 'var(--fg-3)', fontSize: 11 }}>{Number(tb.meta.rows).toLocaleString()} {t('行')}</span>}
+                  {tb.meta?.rows != null && <span style={{ color: 'var(--fg-3)', fontSize: 12 }}>{Number(tb.meta.rows).toLocaleString()} {t('行')}</span>}
                 </div>)}
                 {tables.length === 0 && <div className="item" style={{ color: 'var(--fg-3)' }}>{t('请先选择数据库')}</div>}
               </div>

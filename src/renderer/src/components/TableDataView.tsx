@@ -18,6 +18,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { ExportFormatButton, exportExt, lastExportFormat, rememberExportFormat, type AnyExportFormat } from './ExportFormatMenu'
 import { EmptyState } from './EmptyState'
 import { tablePagingView, provenExactTotal } from '@shared/tablePaging'
+import { setFocusArea } from '../utils/uiFocus'
 
 /** 单元格内容显示格式 */
 type CellFmt = 'text' | 'hex' | 'image' | 'web'
@@ -220,10 +221,14 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       if (seq !== loadSeq.current) return
       // U-18：估算总数探出的空页不存在（估算偏大），不把空页当结果展示
       // （更不误导成空表），记住空页边界并退回上一页重新取数
-      const correction = tablePagingView({
-        total: Number(r.total || 0), totalEstimated: r.totalEstimated,
-        page, pageSize, rowCount: r.rows.length
-      }).correctionPage
+      // D-07：后端已显式标注 empty（页号>1 且没取到行），优先用它；其余路径仍走 tablePagingView 兜底
+      const totalNum = Number(r.total || 0)
+      const correction = r.empty && page > 1
+        ? (r.totalEstimated ? page - 1 : Math.max(1, Math.min(page - 1, Math.ceil(totalNum / Math.max(1, pageSize)))))
+        : tablePagingView({
+            total: totalNum, totalEstimated: r.totalEstimated,
+            page, pageSize, rowCount: r.rows.length
+          }).correctionPage
       if (correction != null) {
         setProvenEmptyPage(prev => prev == null ? page : Math.min(prev, page))
         setPage(correction)
@@ -1162,25 +1167,27 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
         cellFmt === 'text' ? t('文本') : cellFmt === 'hex' ? t('十六进制') : cellFmt === 'image' ? t('图像') : t('网页')
       }<span className="cv-fmt-dd"><Icon name="chevronDown" size={13} strokeWidth={2.4} /></span></span>
       <div style={{ flex: 1 }} />
-      <button className="btn ghost" style={{ fontSize: 11, padding: '2px 7px' }} onClick={() => void copyToClipboard(cellText, t('已复制到剪贴板'))}>{t('复制')}</button>
+      <button className="btn ghost" style={{ fontSize: 12, padding: '2px 7px' }} onClick={() => void copyToClipboard(cellText, t('已复制到剪贴板'))}>{t('复制')}</button>
       <button className="btn ghost icon" title={t('关闭')} onClick={() => setCellPanel(false)}><Icon name="close" size={12} /></button>
     </div>
     <div className="cv-body">{renderCellViewer()}</div>
   </div> : null
 
   return (
-    <div className="query-body tdata" ref={rootRef}>
+    // 点筛选栏/工具条时把「最后落点」从 grid 切走：否则在筛选框里 Ctrl+C / Ctrl+V 会被网格的全局
+    // 复制粘贴监听抢走（值被粘进结果集、输入框反而没反应）。网格内部仍由 .grid-wrap 的捕获改回 grid。
+    <div className="query-body tdata" ref={rootRef} onMouseDownCapture={() => setFocusArea('other')}>
      <div className="tdata-main">
       {/* 工具栏：表数据窗口（文本▾ / 筛选 / 排序 / 导入 / 导出 / 数据生成） */}
       <div className="tdata-bar">
         <button className={`tb-btn ${filterOpen || applied.length ? 'on' : ''} ${filterOpen ? 'open' : ''}`} onClick={() => setFilterOpen(v => !v)} title={t('筛选')}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" /></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" /></svg>
           {t('筛选')}<span className="tb-dd"><Icon name="chevronDown" size={14} strokeWidth={2.4} /></span>
         </button>
         <button ref={sortBtnRef} className={`tb-btn ${sorts.length ? 'on' : ''} ${sortOpen ? 'open' : ''}`}
           onClick={toggleSortPop}
           title={sorts.length ? t('排序：{f}', { f: sorts.map(s => `${s.field} ${s.order === 'asc' ? '↑' : '↓'}`).join(', ') }) : t('排序')}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M7 4v16M4 7l3-3 3 3M17 20V4M14 17l3 3 3-3" /></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"><path d="M7 4v16M4 7l3-3 3 3M17 20V4M14 17l3 3 3-3" /></svg>
           {t('排序')}<span className="tb-dd"><Icon name="chevronDown" size={14} strokeWidth={2.4} /></span>
         </button>
         <div className="tb-sep" />

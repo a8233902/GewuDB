@@ -127,7 +127,7 @@ export function MonitorDialog({ initialConn, initialTab, onClose }: {
                 {u.isRole && <span className="sync-pill">{t('角色')}</span>}
                 {u.canLogin === false && <span className="sync-pill">{t('禁止登录')}</span>}
                 <span className="meta">{u.note || ''}</span>
-                <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void previewGrant(u)}><Icon name="code" size={12} /> {t('权限脚本')}</button>
+                <button className="btn ghost" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => void previewGrant(u)}><Icon name="code" size={12} /> {t('权限脚本')}</button>
               </div>)}
             </div>
             <div className="hint-line">{t('权限管理以脚本形式提供：可预览查看权限与常用授权模板，复制到 SQL 编辑器执行。')}</div>

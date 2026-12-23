@@ -288,7 +288,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
         <div className="modal-head">
           <Icon name="columns" size={17} color="var(--accent-ink)" />
           {table ? t('设计表：{name}', { name: table }) : t('新建表')}
-          <span style={{ color: 'var(--fg-3)', fontSize: 11, marginLeft: 8 }}>{database}</span>
+          <span style={{ color: 'var(--fg-3)', fontSize: 12, marginLeft: 8 }}>{database}</span>
           <div className="spacer" />
           <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>
@@ -300,7 +300,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
             </div>
             <div className="field" style={{ flex: 2, display: 'flex', alignItems: 'flex-end', gap: 8 }}>
               <button className="btn" onClick={addRow} disabled={isMongo}><Icon name="plus" size={13} /> {t('添加字段')}</button>
-              <span style={{ color: 'var(--fg-3)', fontSize: 11 }}>{t('勾选主键列会同步更新主键定义')}</span>
+              <span style={{ color: 'var(--fg-3)', fontSize: 12 }}>{t('勾选主键列会同步更新主键定义')}</span>
             </div>
           </div>
 
@@ -325,7 +325,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                   {ix.unique && <span className="sync-pill miss">{t('唯一')}</span>}
                   {ix.primary && <span className="sync-pill extra">{t('主键')}</span>}
                   <div style={{ flex: 1 }} />
-                  {!ix.primary && <button className="btn ghost danger" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void doIndex('drop', ix.name)}><Icon name="trash" size={12} /> {t('删除')}</button>}
+                  {!ix.primary && <button className="btn ghost danger" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => void doIndex('drop', ix.name)}><Icon name="trash" size={12} /> {t('删除')}</button>}
                 </div>)}
               </div>
               <div className="form-section-title">{t('新建索引')}</div>
@@ -354,7 +354,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                   <span className="sync-pill">{fk.columns.join(', ')} → {fk.refTable}({fk.refColumns.join(', ')})</span>
                   {fk.onDelete && fk.onDelete !== 'NO ACTION' && <span className="sync-pill">{`ON DELETE ${fk.onDelete}`}</span>}
                   <div style={{ flex: 1 }} />
-                  <button className="btn ghost danger" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void doFk('drop', fk.name)}><Icon name="trash" size={12} /> {t('删除')}</button>
+                  <button className="btn ghost danger" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => void doFk('drop', fk.name)}><Icon name="trash" size={12} /> {t('删除')}</button>
                 </div>)}
               </div>
               <div className="form-section-title">{t('新建外键')}</div>
@@ -388,7 +388,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
                   <span className="name">{c.name}</span>
                   <span className="sync-pill" style={{ fontFamily: 'var(--mono)' }}>{c.expression}</span>
                   <div style={{ flex: 1 }} />
-                  <button className="btn ghost danger" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void doCheck('drop', c.name)}><Icon name="trash" size={12} /> {t('删除')}</button>
+                  <button className="btn ghost danger" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => void doCheck('drop', c.name)}><Icon name="trash" size={12} /> {t('删除')}</button>
                 </div>)}
               </div>
               <div className="form-section-title">{t('新建检查约束')}</div>
@@ -491,7 +491,7 @@ export function TableDesigner({ connId, database, table, onClose, onSaved }: {
           </>}
         </div>
         <div className="modal-foot">
-          <span style={{ color: 'var(--fg-3)', fontSize: 11 }}>{t('改动会直接作用于数据库，请先确认 SQL 预览')}</span>
+          <span style={{ color: 'var(--fg-3)', fontSize: 12 }}>{t('改动会直接作用于数据库，请先确认 SQL 预览')}</span>
           <div className="spacer" />
           <button className="btn" onClick={onClose}>{t('关闭')}</button>
           <AsyncButton className="btn primary" icon="save" busy={busy} disabled={isMongo}

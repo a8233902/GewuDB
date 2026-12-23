@@ -245,7 +245,7 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJ
                 {tables.map(t => <div key={t.name} className={`item ${sourceTable === t.name ? 'active' : ''}`} onClick={() => setSourceTable(t.name)}>
                   <Icon name={t.kind === 'collection' ? 'collection' : 'table'} size={13} /> {t.name}
                   <div className="spacer" />
-                  <span style={{ color: 'var(--fg-3)', fontSize: 11 }}>{t.kind}</span>
+                  <span style={{ color: 'var(--fg-3)', fontSize: 12 }}>{t.kind}</span>
                 </div>)}
                 {tables.length === 0 && <EmptyState compact icon="table"
                   title={sourceDb ? t('该数据库暂无表/集合') : t('请先选择数据库')}
@@ -273,7 +273,7 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJ
             </>}
             {preflight && <div className={`msg ${preflight.ok ? 'ok' : 'err'}`}>
               {preflight.ok ? '✓' : '✗'} {m(preflight.message)}
-              {preflight.preview?.map((p, i) => <div key={i} style={{ fontSize: 11, marginTop: 3 }}>{m(p)}</div>)}
+              {preflight.preview?.map((p, i) => <div key={i} style={{ fontSize: 12, marginTop: 3 }}>{m(p)}</div>)}
             </div>}
           </>}
 
@@ -327,8 +327,8 @@ export function JobWizard({ kind, initialConn, initialDb, initialTable, initialJ
               <div className="form-section-title" style={{ display: 'flex', alignItems: 'center' }}>
                 {t('导出列（{n} / {total}）', { n: exportCols?.length ?? tableCols.length, total: tableCols.length })}
                 <div style={{ flex: 1 }} />
-                <button className="btn ghost" style={{ fontSize: 11 }} onClick={() => setExportCols([...tableCols])}>{t('全选')}</button>
-                <button className="btn ghost" style={{ fontSize: 11 }} onClick={() => setExportCols([])}>{t('全不选')}</button>
+                <button className="btn ghost" style={{ fontSize: 12 }} onClick={() => setExportCols([...tableCols])}>{t('全选')}</button>
+                <button className="btn ghost" style={{ fontSize: 12 }} onClick={() => setExportCols([])}>{t('全不选')}</button>
               </div>
               <div className="col-picker">
                 {tableCols.map(c => {

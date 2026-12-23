@@ -608,7 +608,7 @@ export abstract class BaseAdapter {
       charset: meta.charset || undefined,
       supported: {
         ddl: !!meta.ddl,
-        indexes: meta.kind !== 'collection' || (meta.indexes?.length ?? 0) > 0,
+        indexes: (meta.kind !== 'collection' && meta.kind !== 'key') || (meta.indexes?.length ?? 0) > 0,
         foreignKeys: meta.kind === 'table',
         triggers: false
       }

@@ -18,7 +18,7 @@ export interface DataDictionaryInput {
 }
 
 const kindLabel = (kind: string): string =>
-  kind === 'view' ? '视图' : kind === 'collection' ? '集合' : '表'
+  kind === 'view' ? '视图' : kind === 'collection' ? '集合' : kind === 'key' ? '键' : '表'
 
 const mdCell = (v: unknown): string =>
   String(v ?? '').replaceAll('|', '\\|').replace(/\r\n|\r|\n/g, '<br>')

@@ -65,7 +65,7 @@ export function UtilityPanel({ kind, onClose }: { kind: PanelKind; onClose: () =
           <b>{t('功能：')}</b>{t('连接管理、对象浏览、SQL 查询、数据编辑、导入导出、备份还原、数据传输与同步')}<br />
           <b>{t('数据存储：')}</b>{t('连接凭证经 AES-256-GCM 加密，仅保存在本机')}
         </div>
-        <div style={{ fontSize: 11, color: 'var(--fg-3)', wordBreak: 'break-all', marginTop: 12 }}>{t('数据目录：{dir}', { dir: dataDir })}</div>
+        <div style={{ fontSize: 12, color: 'var(--fg-3)', wordBreak: 'break-all', marginTop: 12 }}>{t('数据目录：{dir}', { dir: dataDir })}</div>
       </div>
       <div className="modal-foot"><button className="btn primary" onClick={onClose}>{t('关闭')}</button></div>
     </div>
@@ -99,11 +99,12 @@ export function InfoPane() {
 
   const connType = connections.find(c => c.id === infoTarget?.connId)?.type
   /** Redis 的「键」在适配器里复用 collection 形状，展示时按键处理 */
-  const isKey = connType === 'redis' && tm?.kind === 'collection'
+  const isKey = tm?.kind === 'key' || (connType === 'redis' && tm?.kind === 'collection')
 
   const kindLabel = (k: string) =>
     k === 'view' ? t('视图') : k === 'trigger' ? t('触发器') : k === 'procedure' ? t('存储过程')
-      : k === 'function' ? t('函数') : k === 'collection' ? (isKey ? t('键') : t('集合')) : t('表')
+      : k === 'function' ? t('函数') : k === 'key' ? t('键')
+      : k === 'collection' ? (isKey ? t('键') : t('集合')) : t('表')
 
   const tabs: Array<[InfoTab, string, boolean]> = [
     ['general', t('常规'), true],
@@ -231,7 +232,7 @@ export function InfoPane() {
           {tm.ddl
             ? <pre className="code-preview">{tm.ddl}</pre>
             : <div className="info-none">{t('该对象没有可用的 DDL。')}</div>}
-          {tm.ddl && <button className="btn" style={{ marginTop: 8, fontSize: 11 }} onClick={() => void copyToClipboard(tm.ddl!, t('已复制'))}>
+          {tm.ddl && <button className="btn" style={{ marginTop: 8, fontSize: 12 }} onClick={() => void copyToClipboard(tm.ddl!, t('已复制'))}>
             <Icon name="copy" size={12} /> {t('复制 DDL')}
           </button>}
         </>}

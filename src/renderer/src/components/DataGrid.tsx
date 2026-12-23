@@ -216,6 +216,8 @@ function CellEditor({ initial, onInput, onCommit, onCancel, onTab }: {
 /** 行事件处理集合：父组件用 ref 转发保持引用恒定，行 memo 不被闭包新引用击穿 */
 type RowHandlers = {
   clickRowNum: (i: number, e: React.MouseEvent) => void
+  /** 行号列按下（单选/加选/连选 + 拖动连选多行的起点） */
+  rowNumMouseDown: (i: number, e: React.MouseEvent) => void
   rowNumContextMenu: (i: number, e: React.MouseEvent) => void
   cellMouseDown: (row: number, col: string, e: React.MouseEvent) => void
   cellMouseEnter: (row: number, col: string) => void
@@ -299,8 +301,8 @@ const GridRow = React.memo(function GridRow(props: GridRowProps) {
   if (isDel) rowCls += ' row-del'
   return (
     <tr data-row={absoluteIndex} className={rowCls.trim()}>
-      {showRowNumbers && <td className="rownum" title={tPlain('点击选中整行，Ctrl 加选、Shift 连选')}
-        onClick={e => { e.stopPropagation(); handlers.clickRowNum(absoluteIndex, e) }}
+      {showRowNumbers && <td className="rownum" title={tPlain('点击选中整行，按住上下拖动可连续多选；Ctrl 加选、Shift 连选')}
+        onMouseDown={e => { e.stopPropagation(); handlers.rowNumMouseDown(absoluteIndex, e) }}
         onContextMenu={e => { e.stopPropagation(); handlers.rowNumContextMenu(absoluteIndex, e) }}>
         {rowHl && <span className="row-marker">▶</span>}
         {isNew ? '*' : baseOffset + absoluteIndex + 1}
@@ -493,6 +495,17 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const [sparseCells, setSparseCells] = useState<Set<string>>(new Set())
   /** 拖选进行中：mousedown 置位，window mouseup 复位（见下方 effect） */
   const dragSelect = useRef(false)
+  /**
+   * 行号列 / 表头拖动连选（Excel 风格）：锚行、锚列（null 表示未在拖）。
+   * 只按 mousedown 起手、window mousemove 扩展，不依赖每个单元格的 mouseenter，
+   * 这样指针拖出可见区（自动滚动）或拖进数据区也能继续扩选。
+   */
+  const dragRow = useRef<number | null>(null)
+  const dragCol = useRef<string | null>(null)
+  const dragRaf = useRef(0)
+  const dragPt = useRef({ x: 0, y: 0 })
+  /** 拖动期间用最新的行数/可见列（effect 只挂一次，不随渲染重挂监听） */
+  const dragLive = useRef({ rowCount: 0, cols: [] as string[] })
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const [hitIndex, setHitIndex] = useState(0)
@@ -562,6 +575,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   }, [])
   const showColTip = (col: string, el: HTMLElement) => {
     if (colTipTimer.current != null) window.clearTimeout(colTipTimer.current)
+    // 正在横向拖选多列时不要弹列信息浮层，避免挡视线
+    if (dragCol.current != null) return
     colTipTimer.current = window.setTimeout(() => {
       const r = el.getBoundingClientRect()
       // 提示框最大宽 340：靠右的列往左收一点，避免被窗口右边界裁掉
@@ -1020,6 +1035,31 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     if (sparseCells.size) setSparseCells(new Set())
     setSelMode('row')
   }
+  /**
+   * 行号列按下：先按 clickRowNum 定锚（单选 / Ctrl 加选 / Shift 连选），
+   * 非 Ctrl 加选时进入「拖动连选多行」：按住往下（或往上、拖进数据区）拖即可整段选中，松手结束。
+   */
+  const rowNumMouseDown = (i: number, e: React.MouseEvent) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    clickRowNum(i, e)
+    if (e.ctrlKey || e.metaKey) return
+    // Shift 连选后继续拖：从原锚行继续扩，而不是从本次点击行重开
+    dragRow.current = e.shiftKey && anchorRow.current != null ? anchorRow.current : i
+    dragPt.current = { x: e.clientX, y: e.clientY }
+    document.body.classList.add('grid-selecting')
+  }
+  /** 点 `#` 表头：全选 / 取消全选所有行 */
+  const toggleAllRows = () => {
+    if (rows.length === 0) return
+    if (selectedRows.length >= rows.length) { setSelectedRows([]); setSelected(null) }
+    else { setSelectedRows(rows.map((_, i) => i)); setSelected(0) }
+    anchorRow.current = 0
+    setSelectedCols([]); anchorCol.current = null
+    setCellAnchor(null); setActiveCell(null); onActiveCell?.(null)
+    if (sparseCells.size) setSparseCells(new Set())
+    setSelMode('row')
+  }
   const clickHeader = (c: string, e: React.MouseEvent) => {
     if (e.ctrlKey || e.metaKey) {
       setSelectedCols(prev => prev.includes(c) ? prev.filter(x => x !== c) : [...prev, c])
@@ -1034,6 +1074,20 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     setSelectedRows([]); setSelected(null); setCellAnchor(null); setActiveCell(null); onActiveCell?.(null)
     if (sparseCells.size) setSparseCells(new Set())
     setSelMode('col')
+  }
+  /**
+   * 表头按下：先按 clickHeader 定锚（单选 / Ctrl 加选 / Shift 连选），
+   * 非 Ctrl 加选时进入「横向拖动连选多列」；列宽手柄与排序按钮各自处理，不抢事件。
+   */
+  const headerMouseDown = (c: string, e: React.MouseEvent) => {
+    if (e.button !== 0) return
+    if ((e.target as HTMLElement).closest?.('.col-resizer, .th-sortbtn')) return
+    e.preventDefault()
+    clickHeader(c, e)
+    if (e.ctrlKey || e.metaKey) return
+    dragCol.current = e.shiftKey && anchorCol.current && visibleColumns.includes(anchorCol.current) ? anchorCol.current : c
+    dragPt.current = { x: e.clientX, y: e.clientY }
+    document.body.classList.add('grid-selecting')
   }
   /** 复制当前选区：整列 > 多选行 > 单元格矩形块 / Ctrl 离散点选 > 整行 > 单格 */
   const copySelection = () => {
@@ -1137,12 +1191,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       const pane = el.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
       const target = e.target as HTMLElement | null
-      // 编辑器/输入框内由它们自己处理，但「最后点的是网格」时除外：点完查询结果里的单元格，
-      // DOM 焦点仍留在上方 CodeMirror 的 .cm-content 上，物理按键目标就是它；
-      // 不区别对待的话单格 Ctrl+C 会被这里当成「编辑器内」直接放行，复制不到单元格。
-      // （网格自己的单元格编辑框仍在 .grid-wrap 内，照常放行给输入框原生复制）
+      // 输入框/编辑器内由它们自己处理：网格自己的单元格编辑框（.grid-wrap 内）以及筛选框、搜索框、
+      // 对话框输入等真实输入框一律放行原生复制；只有「点完网格后 DOM 焦点仍残留在上方 SQL 编辑器
+      // .cm-editor」这一种残留情形才按网格处理，否则单格 Ctrl+C 会被当成「编辑器内」而复制不到单元格。
       if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')
-        && (target.closest('.grid-wrap') || getFocusArea() !== 'grid')) return
+        && (target.closest('.grid-wrap') || !target.closest('.cm-editor') || getFocusArea() !== 'grid')) return
       // 最后一次点击在对象树里 → 这是「复制表 / 复制限定名」，别抢成复制单元格
       if (getFocusArea() === 'tree') return
       // 用户在单元格里拖选了文字：交给浏览器原生复制，只复制选中的片段。
@@ -1170,9 +1223,10 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       const pane = el.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
       const target = e.target as HTMLElement | null
-      // 同 Ctrl+C：点完查询结果单元格后按键目标仍是上方 CodeMirror，最后落点在网格时按网格处理
+      // 同 Ctrl+C：真实输入框（筛选框/搜索框/对话框）一律放行原生粘贴；只有点完网格后焦点仍留在
+      // 上方 CodeMirror 的残留情形才按网格粘贴，否则筛选框里 Ctrl+V 会被抢走、值反被粘进结果集。
       if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')
-        && (target.closest('.grid-wrap') || getFocusArea() !== 'grid')) return
+        && (target.closest('.grid-wrap') || !target.closest('.cm-editor') || getFocusArea() !== 'grid')) return
       // 最后一次点击在对象树里 → 这组 C/V 属于树（粘表），让 Sidebar 处理
       if (getFocusArea() === 'tree' || e.defaultPrevented) return
       const rowAt = cellRange ? cellRange.r1 : activeCell ? activeCell.row : (selMode === 'row' ? (selectedRowList()[0] ?? null) : selected)
@@ -1451,7 +1505,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     }
     const pks = tm?.primaryKeys?.length ? tm.primaryKeys : baseColumns.slice(0, 1)
     // 无模式集合（MongoDB）不能按采样出的字段做 NOT NULL 校验：没填的字段本来就可以不存在
-    const schemaless = tm?.kind === 'collection'
+    const schemaless = tm?.kind === 'collection' || tm?.kind === 'key'
     // 提交前整体校验新增行：NOT NULL、无默认值、非自增的列必须填。
     // 只要有一条没填就先停下并聚焦到那一行 —— 避免「一半插进去一半失败」把用户填的数据冲掉。
     for (const idx of newRows) {
@@ -2321,6 +2375,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const rowHandlersRef = useRef<RowHandlers | null>(null)
   rowHandlersRef.current = {
     clickRowNum,
+    rowNumMouseDown,
     rowNumContextMenu: openRowNumMenu,
     cellMouseDown: (row, col, e) => {
       if (e.button !== 0) return
@@ -2343,6 +2398,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   }
   const rowHandlers = useMemo<RowHandlers>(() => ({
     clickRowNum: (i, e) => rowHandlersRef.current!.clickRowNum(i, e),
+    rowNumMouseDown: (i, e) => rowHandlersRef.current!.rowNumMouseDown(i, e),
     rowNumContextMenu: (i, e) => rowHandlersRef.current!.rowNumContextMenu(i, e),
     cellMouseDown: (r, c, e) => rowHandlersRef.current!.cellMouseDown(r, c, e),
     cellMouseEnter: (r, c) => rowHandlersRef.current!.cellMouseEnter(r, c),
@@ -2353,6 +2409,85 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     cancel: () => rowHandlersRef.current!.cancel(),
     tabMove: dir => rowHandlersRef.current!.tabMove(dir)
   }), [])
+
+  // 拖动连选用最新的行数 / 可见列（effect 只挂一次监听，靠 ref 读当前值）
+  dragLive.current = { rowCount: rows.length, cols: visibleColumns }
+  /**
+   * 行号列 / 表头按住拖动连选：mousedown 定锚（dragRow / dragCol），
+   * window mousemove 按指针下的 tr[data-row] / th[data-col] 扩展整段选中；
+   * 指针贴近滚动容器上下（行）/ 左右（列）边缘时每帧自动滚动并继续扩选，松手结束。
+   */
+  useEffect(() => {
+    const rangeOf = (a: number, b: number) => {
+      const [lo, hi] = [Math.min(a, b), Math.max(a, b)]
+      const out: number[] = []
+      for (let i = lo; i <= hi; i++) out.push(i)
+      return out
+    }
+    const applyAt = (x: number, y: number) => {
+      const el = document.elementFromPoint(x, y) as HTMLElement | null
+      if (!el) return
+      if (dragRow.current != null) {
+        const tr = el.closest('tr[data-row]') as HTMLElement | null
+        if (!tr) return
+        const r = Number(tr.dataset.row)
+        if (!Number.isFinite(r) || r < 0 || r >= dragLive.current.rowCount) return
+        const next = rangeOf(dragRow.current, r)
+        setSelectedRows(prev => (prev.length === next.length && prev[0] === next[0] ? prev : next))
+        setSelected(r)
+      } else if (dragCol.current != null) {
+        const th = el.closest('th[data-col]') as HTMLElement | null
+        if (!th) return
+        const cols = dragLive.current.cols
+        const ia = cols.indexOf(dragCol.current)
+        const ib = cols.indexOf(th.dataset.col || '')
+        if (ia < 0 || ib < 0) return
+        const next = cols.slice(Math.min(ia, ib), Math.max(ia, ib) + 1)
+        setSelectedCols(prev => (prev.length === next.length && prev[0] === next[0] ? prev : next))
+      }
+    }
+    const step = () => {
+      if (dragRow.current == null && dragCol.current == null) { dragRaf.current = 0; return }
+      const sc = scrollRef.current
+      const { x, y } = dragPt.current
+      let scrolled = false
+      if (sc) {
+        const rc = sc.getBoundingClientRect()
+        const EDGE = 28
+        if (dragRow.current != null && x >= rc.left && x <= rc.right) {
+          if (y < rc.top + EDGE) { sc.scrollTop = Math.max(0, sc.scrollTop - Math.min(48, Math.ceil((rc.top + EDGE - y) / 2))); scrolled = true }
+          else if (y > rc.bottom - EDGE) { sc.scrollTop += Math.min(48, Math.ceil((y - (rc.bottom - EDGE)) / 2)); scrolled = true }
+        } else if (dragCol.current != null && y >= rc.top && y <= rc.bottom) {
+          if (x < rc.left + EDGE) { sc.scrollLeft = Math.max(0, sc.scrollLeft - Math.min(64, Math.ceil((rc.left + EDGE - x) / 2))); scrolled = true }
+          else if (x > rc.right - EDGE) { sc.scrollLeft += Math.min(64, Math.ceil((x - (rc.right - EDGE)) / 2)); scrolled = true }
+        }
+      }
+      // 滚动后指针下的行/列变了：按新位置重新扩展
+      if (scrolled) applyAt(x, y)
+      dragRaf.current = requestAnimationFrame(step)
+    }
+    const onMove = (e: MouseEvent) => {
+      if (dragRow.current == null && dragCol.current == null) return
+      dragPt.current = { x: e.clientX, y: e.clientY }
+      applyAt(e.clientX, e.clientY)
+      if (!dragRaf.current) dragRaf.current = requestAnimationFrame(step)
+    }
+    const onUp = () => {
+      if (dragRow.current == null && dragCol.current == null) return
+      dragRow.current = null; dragCol.current = null
+      if (dragRaf.current) { cancelAnimationFrame(dragRaf.current); dragRaf.current = 0 }
+      document.body.classList.remove('grid-selecting')
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', onUp)
+      if (dragRaf.current) { cancelAnimationFrame(dragRaf.current); dragRaf.current = 0 }
+    }
+  }, [])
 
   // M5：行 key 用主键值（排序/刷新后同一行不串编辑/选中态），重复主键加出现序
   const rowKeys = useMemo(() => {
@@ -2397,8 +2532,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       {findOpen && <div className="findbar-inline">
         <Icon name="search" size={13} color="var(--fg-3)" />
         <input className="input" placeholder={t('查找内容')} value={findText} onChange={e => { setFindText(e.target.value); setHitIndex(0) }} autoFocus />
-        <button className={`btn ghost ${useRegex ? 'primary' : ''}`} style={{ fontSize: 11, padding: '2px 7px' }} title={t('按正则表达式查找')} aria-pressed={useRegex} onClick={() => { setUseRegex(v => !v); setHitIndex(0) }}>.*</button>
-        <button className={`btn ghost ${wholeWord ? 'primary' : ''}`} style={{ fontSize: 11, padding: '2px 7px' }} title={t('全字匹配')} aria-pressed={wholeWord} onClick={() => { setWholeWord(v => !v); setHitIndex(0) }}>ab</button>
+        <button className={`btn ghost ${useRegex ? 'primary' : ''}`} style={{ fontSize: 12, padding: '2px 7px' }} title={t('按正则表达式查找')} aria-pressed={useRegex} onClick={() => { setUseRegex(v => !v); setHitIndex(0) }}>.*</button>
+        <button className={`btn ghost ${wholeWord ? 'primary' : ''}`} style={{ fontSize: 12, padding: '2px 7px' }} title={t('全字匹配')} aria-pressed={wholeWord} onClick={() => { setWholeWord(v => !v); setHitIndex(0) }}>ab</button>
         <span className="hint">{hits.length ? t('{i} / {n}', { i: (hitIndex % hits.length) + 1, n: hits.length }) : t('无匹配')}</span>
         <button className="btn ghost" onClick={() => gotoHit(hitIndex - 1)}>◀</button>
         <button className="btn ghost" onClick={() => gotoHit(hitIndex + 1)}>▶</button>
@@ -2408,24 +2543,23 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         <table className={`dtable ${gridZebra !== false ? 'zebra' : ''}`}>
           <thead>
             <tr>
-              {showRowNumbers && <th className="rownum" style={{ minWidth: 44 }}>#</th>}
+              {showRowNumbers && <th className="rownum" style={{ minWidth: 44 }} title={t('点击全选所有行，再点取消')} onClick={toggleAllRows}>#</th>}
               {colWin.leftPad > 0 && <th aria-hidden style={{ width: colWin.leftPad, minWidth: colWin.leftPad, maxWidth: colWin.leftPad, padding: 0, border: 'none' }} />}
               {windowCols.map(c => (
                 <th key={c} data-col={c}
                   className={[selectedCols.includes(c) ? 'col-selected' : '', colHitSet.has(c) ? 'th-hit' : '', currentHit && currentHit.row < 0 && currentHit.col === c ? 'th-hit-active' : ''].filter(Boolean).join(' ')}
-                  aria-label={columnComments[c] ? `${c} · ${columnTypes[c] || ''} · ${t('备注')}：${columnComments[c]}` : (columnTypes[c] ? `${c} · ${columnTypes[c]}` : t('点击选择整列，右键排序'))}
+                  aria-label={columnComments[c] ? `${c} · ${columnTypes[c] || ''} · ${t('备注')}：${columnComments[c]}` : (columnTypes[c] ? `${c} · ${columnTypes[c]}` : t('点击选择整列（按住左右拖动可连选多列），右键排序'))}
                   onMouseEnter={e => showColTip(c, e.currentTarget)}
                   onMouseLeave={hideColTip}
-                  onMouseDown={hideColTip}
+                  onMouseDown={e => { hideColTip(); headerMouseDown(c, e) }}
                   style={displayWidths[c] ? { width: displayWidths[c], minWidth: displayWidths[c], maxWidth: displayWidths[c] } : undefined}
-                  onClick={e => clickHeader(c, e)}
                   onContextMenu={e => { e.preventDefault(); setHeaderMenu({ x: e.clientX, y: e.clientY, col: c }) }}>
                   {/* 两行表头：列名 + 类型 */}
                   <span className="th-name">{c}{(() => {
                     const i = (sorts || []).findIndex(s => s.field === c)
                     if (i < 0) return null
                     const s = (sorts || [])[i]
-                    return <span style={{ color: 'var(--accent-ink)' }}> {s.order === 'asc' ? '↑' : '↓'}{(sorts || []).length > 1 ? <sup style={{ fontSize: 11 }}>{i + 1}</sup> : null}</span>
+                    return <span style={{ color: 'var(--accent-ink)' }}> {s.order === 'asc' ? '↑' : '↓'}{(sorts || []).length > 1 ? <sup style={{ fontSize: 12 }}>{i + 1}</sup> : null}</span>
                   })()}
                     {filterFields?.includes(c) && <svg className="th-flt" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z" /></svg>}</span>
                   {!singleHeader && <span className="th-type">{columnTypes[c] || ''}</span>}

@@ -12,8 +12,10 @@
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
+// fileURLToPath 而非 URL.pathname：后者在 Windows 下是 "/D:/..."，join 后会拼成 "D:\D:\..."
+const ROOT = fileURLToPath(new URL('..', import.meta.url)).replace(/[\\/]+$/, '')
 const SCAN = ['src', 'tests', 'scripts']
 const errors = []
 const warnings = []

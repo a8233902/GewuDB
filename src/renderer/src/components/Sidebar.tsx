@@ -193,14 +193,20 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
   const [catLoaded, setCatLoaded] = useState<Record<string, boolean>>({})
   // 异步加载中的行（连接 / 分类）：把小三角换成转圈，避免「点了没反应」的错觉
   const [busy, setBusy] = useState<Record<string, boolean>>({})
+  /** 与 busy 同步的镜像：同一帧内连点两次也能立刻判出「还在加载」，不依赖下一次渲染 */
+  const busyRef = useRef<Set<string>>(new Set())
   const withBusy = async <T,>(key: string, fn: () => Promise<T>): Promise<T> => {
+    busyRef.current.add(key)
     setBusy(m => ({ ...m, [key]: true }))
     try { return await fn() } finally {
+      busyRef.current.delete(key)
       setBusy(m => { if (!m[key]) return m; const n = { ...m }; delete n[key]; return n })
     }
   }
   // 已拉取过对象的库（空库也要记住，避免每次点小三角都重新查一遍）
   const fetchedRef = useRef<Set<string>>(new Set())
+  /** 同一库对象拉取的合并：打开库时的后台预取与点分类小三角的加载共用一趟 IPC */
+  const objInflightRef = useRef<Map<string, Promise<DbObject[] | undefined>>>(new Map())
   /**
    * 拉取并写回 tree 缓存的统一入口：同 key 只认最后发起的一趟。
    * DDL 前发起、被主进程结构缓存喂了旧数据的那趟若后到，不许把
@@ -558,24 +564,53 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       toast(t('已打开数据库'), 'ok')
       // 打开库即展开显示 表/视图/函数 等子分类；对象本身要等点分类小三角才加载
       useStore.setState(s => ({ expanded: new Set(s.expanded).add(dbKey) }))
+      // D-05：打开库后在后台预取一次对象列表（主进程缓存 30s），点分类小三角时基本即点即开；
+      // 预取失败不打扰用户，点分类时会再拉一次并显示骨架行
+      window.setTimeout(() => { void ensureDbObjects(connId, db) }, 0)
     }
   }
 
-  /** 补齐某个库的对象缓存（点分类小三角时按需拉取；空库也记标记，避免反复查询） */
-  const ensureDbObjects = async (connId: string, db: string, force = false) => {
+  /**
+   * 补齐某个库的对象缓存（点分类小三角时按需拉取；空库也记标记，避免反复查询）。
+   * 返回本次拿到的对象列表：同 key 的并发加载（打开库的预取 / 表列表窗格）可能拿到
+   * 更新的 fetch 序号，使这趟 loadTree 不写回 tree 缓存；此时调用方仍要拿到真实列表
+   * 判断「该分类有没有对象」，不能因为 tree 暂未回填就把分类当空的收起。
+   */
+  const ensureDbObjects = async (connId: string, db: string, force = false): Promise<DbObject[] | undefined> => {
     const k = metaKey(connId, db)
-    if (!force && fetchedRef.current.has(k)) return
-    try {
-      await loadTree(k, () => window.api.meta.objects(connId, db))
-      fetchedRef.current.add(k)
-    } catch { /* 连接失效时忽略 */ }
+    if (!force && fetchedRef.current.has(k)) return useStore.getState().tree[k]
+    const inflight = objInflightRef.current.get(k)
+    if (!force && inflight) {
+      const list = await inflight
+      return useStore.getState().tree[k] ?? list
+    }
+    let list: DbObject[] | undefined
+    const p = (async () => {
+      try {
+        list = await loadTree(k, () => window.api.meta.objects(connId, db))
+        fetchedRef.current.add(k)
+      } catch { /* 连接失效时忽略 */ }
+      finally { objInflightRef.current.delete(k) }
+      return list
+    })()
+    objInflightRef.current.set(k, p)
+    const got = await p
+    return useStore.getState().tree[k] ?? got
   }
 
-  /** 分类小三角一直显示，点开才去读；读出来确实没有对象，小三角才消失 */
+  /**
+   * 分类小三角一直显示，点开才去读；读出来确实没有对象，小三角才消失。
+   * D-05：对象分类先「乐观展开」——点下去立刻翻成展开态并在子级渲染骨架行，
+   * 不再让用户盯着静止的小三角等元数据返回；加载完若该分类为空再收回（保持原空分类收起的行为）。
+   */
   const toggleCat = async (connId: string, db: string, category: string, catKey: string) => {
     const expandedNow = useStore.getState().expanded
-    if (expandedNow.has(catKey)) { toggleExpanded(catKey); return }   // 已展开 → 收起
     const loadKey = `${connId}::${db}::${category}`
+    // 已展开：加载中再点不收起（否则骨架行刚出现就被自己关掉，像点了没反应）；否则收起
+    if (expandedNow.has(catKey)) {
+      if (busyRef.current.has(loadKey)) return
+      toggleExpanded(catKey); return
+    }
     if (category === 'backup') {
       const list = await withBusy(loadKey, () => loadBackups(connId, db))
       setCatLoaded(m => ({ ...m, [loadKey]: true }))
@@ -588,8 +623,20 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
       if (!res.queries.length && !res.groups.length) return
     } else {
       if (!catLoaded[loadKey]) {
-        await withBusy(loadKey, () => ensureDbObjects(connId, db))
+        // 先展开 + 骨架行，再等对象列表
+        useStore.setState(s => ({ expanded: new Set(s.expanded).add(catKey) }))
+        const loaded = await withBusy(loadKey, () => ensureDbObjects(connId, db))
         setCatLoaded(m => ({ ...m, [loadKey]: true }))
+        const objs = useStore.getState().tree[metaKey(connId, db)] || loaded || []
+        if (!objs.some(o => kindsOfCat(category).includes(o.kind))) {
+          // 空分类：加载完仍收起（不显示空壳）
+          useStore.setState(s => {
+            if (!s.expanded.has(catKey)) return s
+            const next = new Set(s.expanded); next.delete(catKey)
+            return { expanded: next }
+          })
+        }
+        return
       }
       const objs = useStore.getState().tree[metaKey(connId, db)] || []
       if (!objs.some(o => kindsOfCat(category).includes(o.kind))) return
@@ -1892,7 +1939,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
           if (!visible.length) return null
           return (
             <div key={group}>
-              {groups.size > 1 && !searching && <div className="tree-row" style={{ paddingLeft: 8, color: 'var(--fg-3)', fontSize: 11, cursor: 'default' }}><Icon name="folder" size={13} /> {group}</div>}
+              {groups.size > 1 && !searching && <div className="tree-row" style={{ paddingLeft: 8, color: 'var(--fg-3)', fontSize: 12, cursor: 'default' }}><Icon name="folder" size={13} /> {group}</div>}
               {visible.map(c => {
                 const isConnected = connectedIds.includes(c.id)
                 const rootKey = `conn::${c.id}`
@@ -1925,14 +1972,16 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
                         }} />
                       <DbTypeIcon type={c.type} size={18} connected={isConnected} />
                       <span className="label">{hl(c.name)}</span>
+                      {/* D-05：首连较慢时给出阶段提示，避免「点了连接没反应」 */}
+                      {busy[rootKey] && <span className="conn-stage"><span className="spin-sm" /> {t('正在连接…')}</span>}
                     </div>
                     {connOpen && <div className="tree-children">
                       {isConnected && dbRows.length === 0 && !searching && (dbErr[c.id]
-                        ? <div className="tree-row tree-err" style={{ paddingLeft: IND.db, fontSize: 11 }} title={dbErr[c.id]}
+                        ? <div className="tree-row tree-err" style={{ paddingLeft: IND.db, fontSize: 12 }} title={dbErr[c.id]}
                             onClick={() => void retryDbs(c.id)}>
                             {t('（读取数据库失败：{msg}）点击重试', { msg: dbErr[c.id].slice(0, 60) })}
                           </div>
-                        : <div className="tree-row" style={{ paddingLeft: IND.db, color: 'var(--fg-3)', fontSize: 11 }}>
+                        : <div className="tree-row" style={{ paddingLeft: IND.db, color: 'var(--fg-3)', fontSize: 12 }}>
                             {treeLoading || rootList === undefined ? t('（正在读取数据库…）') : t('（没有可访问的数据库）')}
                           </div>)}
                       {isConnected && dbRows.map(db => {
@@ -2028,7 +2077,7 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
                                 kids = capped.shown.map(o => ({ key: `obj::${c.id}::${db.name}::${o.kind}::${o.name}`, label: o.name, title: `${o.kind}: ${o.name}`, icon: cat.icon, color: cat.color, obj: o }))
                               }
                               const moreRow = (pad: number, remaining: number) => remaining > 0 && (
-                                <div className="tree-row tree-more" style={{ paddingLeft: pad, color: 'var(--accent-ink)', fontSize: 11, cursor: 'pointer' }}
+                                <div className="tree-row tree-more" style={{ paddingLeft: pad, color: 'var(--accent-ink)', fontSize: 12, cursor: 'pointer' }}
                                   onClick={() => setCatExtra(prev => ({ ...prev, [catKey]: (prev[catKey] || 0) + TREE_CAT_STEP }))}>
                                   {t('显示更多（还有 {n} 项）', { n: remaining.toLocaleString() })}
                                 </div>
@@ -2166,6 +2215,9 @@ export function Sidebar({ onWizard, onMonitor: _onMonitor, onOpenBackup, onNewBa
                                   <span className="icon"><Icon name={cat.icon} size={15} color={cat.color} /></span>
                                   <span className="label">{catName(cat.kind)}</span>
                                 </div>
+                                {catOpen && busy[loadKey] && kids.length === 0 && <div className="tree-skel" style={{ paddingLeft: IND.leaf }} role="status" aria-label={t('加载中…')}>
+                                  <i style={{ width: '62%' }} /><i style={{ width: '48%' }} /><i style={{ width: '55%' }} />
+                                </div>}
                                 {!catOpen && busy[loadKey] && <div className="tree-loading" style={{ paddingLeft: IND.leaf }}>
                                   <span className="spin-sm" /> {t('加载中…')}
                                 </div>}

@@ -128,7 +128,8 @@ test('L1/L2/L5 配置与死代码清理落位', () => {
   }
   const pkg = JSON.parse(src('package.json'))
   assert.equal(pkg.scripts.lint, 'node scripts/lint.mjs')
-  assert.equal(pkg.version, '1.0.2') // 17：VM 版本号已同步爸爸本地 1.0.2
+  // 版本号单一来源是 package.json（主进程 app.getVersion() 直接取它）；这里只锁格式，不再写死具体版本
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'package.json version 应为 x.y.z 语义化版本')
   const all = ['src/main/db/base.ts', 'src/main/services/backup.ts', 'src/main/services/nb3.ts',
     'src/main/services/store.ts', 'src/main/services/jobs.ts', 'src/main/db/redis.ts']
     .map(src).join('\n')

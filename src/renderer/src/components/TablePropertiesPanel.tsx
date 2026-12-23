@@ -337,7 +337,7 @@ export function TablePropertiesPanel({ connId, database, table, onClose, closing
         <Icon name="table" size={14} />
         <span className="tprops-title" title={`${database} · ${table}`}>{table}</span>
         <div style={{ flex: 1 }} />
-        {data?.kind !== 'collection' && (
+        {data?.kind !== 'collection' && data?.kind !== 'key' && (
           <button className="tprops-head-btn" title={t('编辑表结构')}
             onClick={() => window.dispatchEvent(new CustomEvent('gewudb:open-designer', { detail: { connId, db: database, table } }))}>
             <Icon name="edit" size={12} /> {t('编辑表结构')}

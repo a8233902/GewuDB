@@ -271,3 +271,17 @@ test('网格斑马纹柔和低对比：与底色拉开一小档、hover 再高�
     assert.ok(cr(parseColor(v['--fg']), stripe) >= 4.5, `${theme}/${name} 正文/斑马纹 < 4.5`)
   }
 })
+
+test('D-11 列选中与整行/多行选中同一蓝色阶梯（col-selected 不得回退到 accent 混色）', () => {
+  // 基础主题（默认 palette，不带 data-palette）必须自带 --grid-sel-fg：
+  // 否则 tr.selected td 的 color: var(--grid-sel-fg) 落到 unset，只能继承正文灰
+  assert.match(css, /--grid-sel-fg: #ffffff;/, '暗色基础主题缺 --grid-sel-fg')
+  assert.match(css, /--grid-sel-fg: #0f2542;/, '亮色基础主题缺 --grid-sel-fg')
+  // 列体用整行选中底、列表头用行号列底（深一档）并带 3px 底部色条锚点
+  assert.match(css, /\.dtable th\.col-selected \{[^}]*background: var\(--grid-sel-rownum-bg\)[^}]*color: var\(--grid-sel-fg\)[^}]*box-shadow: inset 0 -3px 0 var\(--grid-sel-border\)/)
+  assert.match(css, /\.dtable td\.col-selected \{[^}]*background: var\(--grid-sel-bg\)[^}]*color: var\(--grid-sel-fg\)/)
+  // 旧公式 accent 15%/30% 混网格底（暗色仅 1.23:1 一层灰）不得回归
+  assert.ok(!/\.dtable (th|td)\.col-selected \{[^}]*var\(--accent\)/.test(css), 'col-selected 不应再用 accent 混色')
+  // 选中列内单元格悬停：在选中底上混 --fg（暗色提亮、亮色压深，方向随主题自动正确）
+  assert.match(css, /\.dtable td\.col-selected:hover \{[^}]*color-mix\(in srgb, var\(--grid-sel-bg\) 86%, var\(--fg\)\)/)
+})

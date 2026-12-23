@@ -91,16 +91,19 @@ const paths: Record<string, React.ReactNode> = {
 }
 
 /**
- * 图标尺寸按调用方写的 size 原样渲染，恢复 11–20px 的尺寸层级
- * （菜单勾/树节点小、工具栏中、弹窗标题大）。
- * 旧版 ICON_MIN=16 把 83% 写了 11–15px 的调用点全部钳成 16px，
- * 调小图标毫无变化、层级被抹平，已去掉钳制（ICON_MIN 保留为 0 兼容旧引用）。
- * 小尺寸下按比例补偿线宽，避免 12px 图标细线发虚（UX-12）。
+ * 图标尺寸策略（D-04 修订）：
+ * - 旧版 ICON_MIN=16 把 11–15px 调用点全钳成 16px，层级被抹平，已去掉；
+ * - 现行：保留调用方写的 size 层级，但设最小可视尺寸 —— ≤13 → 15、14 → 16、≥15 原样，
+ *   避免 11–13px 细线图标在高分屏/远距离下「看不清是什么」（客户反馈「图标调小不明显」）。
+ * - 小尺寸下按比例补偿线宽（≤12: 2.2 / ≤15: 2.0 / 其它 1.8），避免细线发虚（UX-12）。
  */
 export const ICON_MIN = 0
 export function Icon({ name, size = 16, color, style, strokeWidth }: { name: string; size?: number; color?: string; style?: React.CSSProperties; strokeWidth?: number }) {
-  const s = Math.max(ICON_MIN, size)
-  const sw = strokeWidth ?? (s <= 12 ? 2.2 : s <= 14 ? 2.0 : 1.8)
+  // D-04：客户反馈「图标调小不明显」。旧调用点大量写 11–14px，渲染时统一抬到 15/16：
+  // ≤13 → 15、14 → 16、≥15 保持调用方设定（大图标/品牌图不受影响，层级仍保留 15/16/17/18 四档）
+  const floor = size <= 13 ? 15 : size === 14 ? 16 : size
+  const s = Math.max(ICON_MIN, floor)
+  const sw = strokeWidth ?? (s <= 12 ? 2.2 : s <= 15 ? 2.0 : 1.8)
   return (
     <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={color || 'currentColor'} strokeWidth={sw}
       strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, ...style }} aria-hidden="true" focusable="false">

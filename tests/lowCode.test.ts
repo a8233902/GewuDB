@@ -60,9 +60,12 @@ test('16 safePath 符号链接子目录不能带出写入，合法路径不误�
   assert.throws(() => guard.check(join(base, 'nope.sql')), /禁止访问/)
 })
 
-test('17 VM 版本号与爸爸本地一致（1.0.2）', () => {
+test('17 VM 版本号单一来源（package.json）且为 x.y.z 格式', () => {
   const pkg = JSON.parse(src('package.json'))
-  assert.equal(pkg.version, '1.0.2')
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
+  // 主进程通过 app.getVersion() 读 package.json，不另存常量：锁住这一点防止版本号分叉
+  const main = src('src/main/index.ts')
+  assert.ok(main.includes("handle('app:version', () => app.getVersion())"))
 })
 
 test('18 P3：网格查找矩阵预筛语义不变、对象树小写缓存、cancelledRuns 只记在跑 run', () => {

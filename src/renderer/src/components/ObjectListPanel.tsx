@@ -361,7 +361,7 @@ export function ObjectListPanel({ connId, database, category }: {
         {showTableCols && <span className="ol-comment" title={o.meta?.comment || ''}>{o.meta?.comment || ''}</span>}
         {showTableCols && <span className="ol-mtime">{fmtMtime(o)}</span>}
       </div>)}
-      {shownCount < list.length && <div className="objlist-row" style={{ color: 'var(--accent-ink)', fontSize: 11, cursor: 'pointer' }}
+      {shownCount < list.length && <div className="objlist-row" style={{ color: 'var(--accent-ink)', fontSize: 12, cursor: 'pointer' }}
         onClick={() => setExtra(v => v + TREE_CAT_STEP)}>
         {t('显示更多（还有 {n} 项）', { n: (list.length - shownCount).toLocaleString() })}
       </div>}

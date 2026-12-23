@@ -145,7 +145,7 @@ function diffOne(name: string, sm: TableMeta, tm: TableMeta): TableDiff {
   return {
     name,
     status,
-    kind: sm.kind,
+    kind: sm.kind === 'key' ? 'table' : sm.kind,
     columns,
     indexes,
     foreignKeys: fks,

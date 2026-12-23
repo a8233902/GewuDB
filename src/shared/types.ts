@@ -103,7 +103,8 @@ export interface ForeignKeyMeta {
 /** 表/集合结构 */
 export interface TableMeta {
   name: string
-  kind: 'table' | 'view' | 'collection'
+  /** D-08：Redis 键返回 'key'（不再借用 'collection'），语义与实际对象类型一致 */
+  kind: 'table' | 'view' | 'collection' | 'key'
   columns: ColumnMeta[]
   primaryKeys: string[]
   rowCount?: number
@@ -138,7 +139,7 @@ export interface TableTriggerMeta {
 export interface TableProperties {
   name: string
   database: string
-  kind: 'table' | 'view' | 'collection'
+  kind: 'table' | 'view' | 'collection' | 'key'
   comment?: string
   ddl?: string
   columns: ColumnMeta[]
@@ -684,6 +685,9 @@ export interface DataPageResult extends QueryResult {
   /** total 来自元数据估算（MySQL TABLE_ROWS / PG reltuples / MSSQL partitions / Mongo estimated）而非 COUNT(*)：
       界面必须标「约」，否则用户会把估算当精确行数对账（组D 15c） */
   totalEstimated?: boolean
+  /** D-07：本页没有取到行且请求页号 > 1（估算总数偏大 / 页号越界）。
+      后端显式标注，调用方据此退回上一页并记住空页边界，不必再靠 rowCount 启发式猜测 */
+  empty?: boolean
   /** Redis 键详情的剩余存活秒数（TTL 原值：-1 无过期、-2 键不存在）；其它类型缺省 */
   ttl?: number
 }

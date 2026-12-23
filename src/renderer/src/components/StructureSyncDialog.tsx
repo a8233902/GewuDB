@@ -109,7 +109,7 @@ export function StructureSyncDialog({ initialConn, initialDb, onClose }: {
         <div className="modal-head">
           <Icon name="swap" size={17} color="var(--accent-ink)" />
           {t('结构同步')}
-          <span style={{ fontSize: 11, color: 'var(--fg-3)', marginLeft: 8 }}>{t('比较并同步数据库结构（表 / 列 / 索引 / 主键）')}</span>
+          <span style={{ fontSize: 12, color: 'var(--fg-3)', marginLeft: 8 }}>{t('比较并同步数据库结构（表 / 列 / 索引 / 主键）')}</span>
           <div className="spacer" />
           <button className="btn ghost icon" onClick={onClose} title={t('关闭')} aria-label={t('关闭')}><Icon name="close" /></button>
         </div>

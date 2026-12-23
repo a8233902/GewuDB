@@ -122,8 +122,9 @@ export class RedisAdapter extends BaseAdapter {
       }
     }
     this.baseOpts = opts
-    const c = await this.clientFor(dbIndexOf(this.cfg.database), 'meta')
-    await c.ping()
+    // D-09：clientFor 里 connect() 已等到 ready（含 AUTH）并跑过 CLIENT ID 一次往返，
+    // 再补 ping 只是多一次 RTT；保留原语义（连不上就抛）但不重复探测
+    await this.clientFor(dbIndexOf(this.cfg.database), 'meta')
   }
 
   /** 取 (用途, db) 对应连接，懒创建；建连即选库，之后永不切换 */
@@ -264,7 +265,8 @@ export class RedisAdapter extends BaseAdapter {
     }
     return {
       name: key,
-      kind: 'collection',
+      // D-08：Redis 键就是键，不再借用 Mongo 的 'collection'（语义偏差）
+      kind: 'key',
       columns: columnsForType(type),
       primaryKeys: [],
       rowCount,

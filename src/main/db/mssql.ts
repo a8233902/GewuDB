@@ -97,9 +97,6 @@ export class MSSqlAdapter extends BaseAdapter {
 
   async connect(): Promise<void> {
     const targetDb = this.cfg.database || 'master'
-    // session 角色由 shared 先行建连并已验过库存在，跳过每标签一次的探针连接
-    if (this.role !== 'session' && targetDb.toLowerCase() !== 'master' && await this.databaseExists(targetDb) === false)
-      throw new Error(bi(`数据库「${targetDb}」不存在或无访问权限`, `Database "${targetDb}" does not exist or is not accessible`))
     const cfg: sql.config = {
       server: this.cfg.host,
       port: this.cfg.port || 1433,
@@ -116,13 +113,36 @@ export class MSSqlAdapter extends BaseAdapter {
     }
     // P2-3：session 角色（每查询标签）不复制主池（max 5），只建自己的
     // 单连接会话池；元数据/COUNT 经 metaPool() 借 shared 的主池。
-    if (this.role !== 'session') this.pool = await new sql.ConnectionPool(cfg).connect()
+    // D-09：原先「探库 → 主池 → 会话池」三次握手串行（远程 SQL Server 首连 ~2.7s）。
+    // 三者互不依赖（探库走 master 独立连接、两个池各自握手），并行发起即可省掉两次等待；
+    // 探库结果为「库不存在」时仍返回原来的友好提示，不让底层登录报错顶替。
+    const needProbe = this.role !== 'session' && targetDb.toLowerCase() !== 'master'
+    const poolP = this.role !== 'session' ? new sql.ConnectionPool(cfg).connect() : Promise.resolve(null)
     // 单连接常驻池：min 1 让它一开始就建好；idleTimeout 拉到 24h，避免空闲回收导致 #temp 丢失
     // （tarn 不接受 0，用一个大值等价于「不回收」）
-    this.sessionPool = await new sql.ConnectionPool({
+    const sessP = new sql.ConnectionPool({
       ...cfg,
       pool: { max: 1, min: 1, idleTimeoutMillis: 24 * 60 * 60 * 1000 }
     }).connect()
+    const probeP = needProbe ? this.databaseExists(targetDb) : Promise.resolve(true)
+    const [poolR, sessR, probeR] = await Promise.allSettled([poolP, sessP, probeP])
+    const closeQuietly = async (p: sql.ConnectionPool | null | undefined) => { try { await p?.close() } catch (e) { log.warn('mssql', e) } }
+    if (probeR.status === 'fulfilled' && probeR.value === false) {
+      if (poolR.status === 'fulfilled') await closeQuietly(poolR.value)
+      if (sessR.status === 'fulfilled') await closeQuietly(sessR.value)
+      throw new Error(bi(`数据库「${targetDb}」不存在或无访问权限`, `Database "${targetDb}" does not exist or is not accessible`))
+    }
+    if (poolR.status === 'rejected') {
+      if (sessR.status === 'fulfilled') await closeQuietly(sessR.value)
+      throw poolR.reason
+    }
+    if (sessR.status === 'rejected') {
+      if (poolR.status === 'fulfilled') await closeQuietly(poolR.value)
+      throw sessR.reason
+    }
+    // P2-3：session 角色不持有主池（元数据借 shared），只有 shared 才赋值
+    if (this.role !== 'session') this.pool = poolR.value
+    this.sessionPool = sessR.value
   }
 
   async close(): Promise<void> {

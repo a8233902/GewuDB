@@ -854,10 +854,15 @@ function registerIpc(): void {
      * 否则脚本自己的 `USE mysql;` 会被工具栏库覆盖，后面的语句跑错库。
      */
     // 离散分页第一页大小：渲染层每页行数（=配置 settings.pageSize）；
-    // 不传时回落配置值，配置选项 50/200 等原样接受，不再打回 1000
+    // 不传时取配置值（配置选项 50/200 等原样接受，不再打回 1000）。
+    // D-06：显式传入的 pageSize 与 query:page 同一口径——只接受 50/100/200/500/1000/5000，
+    // 非法值直接报错，不再静默回落 100（两处校验口径不一致，调用方拿不到反馈）。
     const firstPageLimit = pageSize == null
       ? normalizeResultPageSize(store.settings().pageSize)
-      : normalizeResultPageSize(Math.floor(Number(pageSize)))
+      : Math.floor(Number(pageSize))
+    if (!(RESULT_PAGE_SIZES as readonly number[]).includes(firstPageLimit)) {
+      throw userError(bi('每页行数不合法（只支持 50/100/200/500/1000/5000）', 'Invalid page size (only 50/100/200/500/1000/5000)'))
+    }
     const timeoutMs = currentQueryTimeoutMs()
     const runOne = async (adapter: any, text: string, db?: string, paged = false): Promise<QueryResult> => {
       const opts = paged
@@ -1253,7 +1258,11 @@ function registerIpc(): void {
     requireOwn(e)
     let clean: DataQueryOptions
     try { clean = validateDataPageOptions(opts) } catch (err: any) { throw userError(err?.message || String(err)) }
-    return packResult(await (await ensureConnected(id)).page(clean))
+    const r = await (await ensureConnected(id)).page(clean)
+    // D-07：请求页 > 1 却一行都没取到 = 空页（估算总数偏大或页号越界）。
+    // 后端显式打标，API 语义自洽；渲染层据此退回上一页并记住空页边界（不再依赖启发式）
+    if (r.rows.length === 0 && (clean.page || 1) > 1) r.empty = true
+    return packResult(r)
   })
   handle('data:insert', async (_e, id: string, db: string, table: string, row: any) => (await ensureConnected(id)).insert(db, table, row))
   handle('data:update', async (_e, id: string, db: string, table: string, key: any, row: any) => (await ensureConnected(id)).update(db, table, key, row))

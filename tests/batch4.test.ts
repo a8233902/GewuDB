@@ -23,14 +23,14 @@ const rendererAll = () => {
   return out.join('\n')
 }
 
-test('UX-23 字号收敛四档：11/12.5/13.5/16+，10.5 以下清零', () => {
+test('UX-23 字号收敛四档：12/12.5/13.5/16+，11 及以下清零（D-04）', () => {
   const css = read('src/renderer/src/styles.css')
   const sizes = [...css.matchAll(/font-size:\s*([\d.]+)px/g)].map(m => Number(m[1]))
   assert.ok(sizes.length > 300)
   for (const v of sizes) {
-    assert.ok(v === 11 || v === 12.5 || v === 13.5 || v >= 16, `字号 ${v}px 不在四档内`)
+    assert.ok(v === 12 || v === 12.5 || v === 13.5 || v >= 16, `字号 ${v}px 不在四档内`)
   }
-  assert.ok(!sizes.some(v => v < 11), '10px 以下（含 10.5）必须清零')
+  assert.ok(!sizes.some(v => v < 12), '11px 及以下必须清零（最小档 12px，D-04）')
   // 正文基准 12.5；网格/状态栏随档微调但行高变量不变，不破坏布局
   assert.match(css, /body \{[^}]*font-size: 12\.5px/)
   assert.match(css, /\.dtable \{[^}]*font-size: 13\.5px/)
@@ -40,7 +40,7 @@ test('UX-23 字号收敛四档：11/12.5/13.5/16+，10.5 以下清零', () => {
   // 内联 fontSize 同样收敛（22 为标题档）
   for (const m of rendererAll().matchAll(/fontSize: ([\d.]+)/g)) {
     const v = Number(m[1])
-    assert.ok(v === 11 || v === 12.5 || v === 13.5 || v >= 16, `内联字号 ${v} 不在四档内`)
+    assert.ok(v === 12 || v === 12.5 || v === 13.5 || v >= 16, `内联字号 ${v} 不在四档内`)
   }
   // 编辑器默认字号进强调档
   assert.match(read('src/renderer/src/appearance.ts'), /NAVICAT_EDITOR_FONT_SIZE = 13\.5/)
@@ -83,7 +83,8 @@ test('UX-24 导出四路副标题区分（结果集/整表向导/转储/备份�
   // 菜单组件真的渲染 hint（主菜单 + 右键菜单）
   assert.match(comp('MenuBar.tsx'), /mi-hint/)
   assert.match(comp('ContextMenu.tsx'), /ci-hint/)
-  assert.match(read('src/renderer/src/styles.css'), /\.mi-hint, \.context-item \.ci-hint \{ font-size: 11px/)
+  // D-04：提示字号从 11px 提到 12px（11px 全站清理）
+  assert.match(read('src/renderer/src/styles.css'), /\.mi-hint, \.context-item \.ci-hint \{ font-size: 12px/)
 })
 
 test('UX-25 菜单省略号约定 + 确认文案模板', () => {
