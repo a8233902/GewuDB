@@ -653,11 +653,13 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
 
   /**
    * 预热会话：标签一旦拿到连接就把物理连接建好。
-   * 否则首次点「执行」要额外等 1.5s 建连。
+   * 否则首次点「执行」要额外等建连。
+   * D-05：延迟 400ms 太长——用户开标签后往往立刻回车执行，仍会撞上冷建连；
+   * 压到 120ms（编辑器首帧渲染后即预热），既让出首帧又不给「冷标签首查」留窗口。
    */
   useEffect(() => {
     if (!connId || !tabId) return
-    const timer = setTimeout(() => { void window.api.query.warmSession(connId, tabId) }, 400)
+    const timer = setTimeout(() => { void window.api.query.warmSession(connId, tabId) }, 120)
     return () => clearTimeout(timer)
   }, [connId, tabId])
 
@@ -736,11 +738,10 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     if (!st.connectedIds.includes(nextId)) st.setConnectedIds([...st.connectedIds, nextId])
     const target = connections.find(c => c.id === nextId)
     const db = target?.type === 'sqlite' ? (target?.database || '') : ''
-    // 标题跟着连接变，否则切了连接标签还写着旧名字
+    // 标题不再拼「@ 连接」（按用户要求去掉描述）；切换结果由 toast 提示
     updateTab(tabId, {
       connId: nextId,
-      database: db,
-      title: `${t('查询')} @ ${target?.name || ''}`.trim()
+      database: db
     })
     setDbs([])
     setDbErr('')
@@ -2457,7 +2458,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             <span className="qerr-badge">{t('错误')}</span>
             {code && <span className="qerr-code">{code}</span>}
             <span className="qerr-strip-text" title={help ? `${error}\n\n${t(help.title)}：${help.tips.map(x => t(x)).join('；')}` : error}>{error}</span>
-            <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }}
+            <button className="btn ghost" style={{ fontSize: 12, padding: '2px 8px' }}
               onClick={() => void copyToClipboard(error, t('已复制错误信息'))}>{t('复制错误')}</button>
             <button className="btn ghost icon" title={t('关闭')} onClick={() => { setError(null); setMessage('') }}><Icon name="close" size={12} /></button>
           </div>}
@@ -2466,7 +2467,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               <span className="qerr-badge">{t('错误')}</span>
               {code && <span className="qerr-code">{code}</span>}
               <div style={{ flex: 1 }} />
-              <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void copyToClipboard(error, t('已复制错误信息'))}>{t('复制错误')}</button>
+              <button className="btn ghost" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => void copyToClipboard(error, t('已复制错误信息'))}>{t('复制错误')}</button>
               <button className="btn ghost icon" title={t('关闭')} onClick={() => { setError(null); setMessage('') }}><Icon name="close" size={12} /></button>
             </div>
             <pre className="qerr-msg">{error}</pre>
@@ -2522,15 +2523,15 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
             <div className="q-loadmore-strip">
               {fetchError
                   ? <><span>{fetchError}</span>
-                      {lastNavRef.current && <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={retryNav}>{t('重试')}</button>}</>
+                      {lastNavRef.current && <button className="btn ghost" style={{ fontSize: 12, padding: '2px 8px' }} onClick={retryNav}>{t('重试')}</button>}</>
                   : countError
                     ? <><span>{countError}</span>
-                        <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void countTotal()}>{t('重新计算总数')}</button></>
+                        <button className="btn ghost" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => void countTotal()}>{t('重新计算总数')}</button></>
                     : pageNotice
                       ? <span>{pageNotice}</span>
                       : pageable && paging.totalRowsExact == null && !counting && !countFailed
                         ? <><span>{t('总行数未知 · 至少 {n} 条，还有更多', { n: paging.atLeastRows.toLocaleString() })}</span>
-                            <button className="btn ghost" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => void countTotal()}>{t('计算总数')}</button></>
+                            <button className="btn ghost" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => void countTotal()}>{t('计算总数')}</button></>
                         : <span>{paging.totalRowsExact != null
                           ? t('共 {m} 条，已达到总上限，后续数据不可达（可在「选项 → 数据 → 查询结果总上限」调大）', { m: paging.totalRowsExact.toLocaleString() })
                           : t('已达到总上限 {n} 条，后续数据不可达（可在「选项 → 数据 → 查询结果总上限」调大）', { n: (pageStart + pageRowCount).toLocaleString() })}</span>}
@@ -2572,7 +2573,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'applyPending' } }))}>
                 <Icon name="check" size={17} strokeWidth={3.2} />
               </button>
-              <button disabled={!pendingCount && !editDirty} onMouseDown={e => e.preventDefault()} title={t('取消 ✕')}
+              <button className={pendingCount || editDirty ? 'armed' : undefined} disabled={!pendingCount && !editDirty} onMouseDown={e => e.preventDefault()} title={t('取消 ✕')}
                 onClick={() => window.dispatchEvent(new CustomEvent('gewudb:grid-op', { detail: { op: 'cancelPending' } }))}>
                 <Icon name="close" size={16} strokeWidth={3} />
               </button>
