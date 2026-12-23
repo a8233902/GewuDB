@@ -1,7 +1,7 @@
 {
   "name": "gewudb",
   "productName": "GewuDB",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "跨平台多数据库管理工作台 - MySQL / SQL Server / MongoDB / Redis",
   "main": "./out/main/index.js",
   "author": "GewuDB",
