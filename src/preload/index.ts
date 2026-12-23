@@ -38,6 +38,8 @@ const ALLOWED_CHANNELS = new Set([
   'backup:reveal',
   'backup:saveExtracted',
   'backup:start',
+  'clipboard:readText',
+  'clipboard:writeText',
   'backup:tools',
   'connections:connect',
   'connections:connectedIds',
@@ -327,6 +329,10 @@ const api: IpcApi = {
     writeData: (path, rows, format, tableName, dialect, columnTypes) => invoke('file:writeData', path, rows, format, tableName, dialect, columnTypes),
     writeText: (path, content) => invoke('file:writeText', path, content),
     readText: (path: string) => invoke('file:readText', path)
+  },
+  clipboard: {
+    readText: () => invoke('clipboard:readText'),
+    writeText: (text: string) => invoke('clipboard:writeText', text)
   },
   app: {
     settings: () => invoke('app:settings'),

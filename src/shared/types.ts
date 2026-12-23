@@ -1209,6 +1209,11 @@ export interface IpcApi {
     /** 读取文本文件（连接导入：.ncx / .json），自动按 BOM 识别 UTF-16 */
     readText(path: string): Promise<string | null>
   }
+  // 系统剪贴板：网格粘贴读纯文本；走主进程 Electron clipboard，不受页面焦点/权限影响
+  clipboard: {
+    readText(): Promise<string>
+    writeText(text: string): Promise<void>
+  }
   // 备份还原
   restore: {
     /** 预检备份文件：格式、语句数、涉及的表/集合 */

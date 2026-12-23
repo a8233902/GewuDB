@@ -1,5 +1,5 @@
 ﻿import os from 'node:os'
-import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol, session } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Menu, Tray, Notification, protocol, session, clipboard } from 'electron'
 import { log, logFile } from './services/log'
 import { join, extname, isAbsolute } from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -1655,6 +1655,11 @@ function registerIpc(): void {
     await shell.openExternal(u.href)
   })
   handle('app:dataDir', () => dataDir())
+  // 网格粘贴读系统剪贴板：走 Electron clipboard 同步读，绕开 navigator.clipboard
+  // 需要页面聚焦/权限限制导致粘贴静默失效的问题
+  handle('clipboard:readText', () => clipboard.readText())
+  // 复制到系统剪贴板：同样走主进程 Electron clipboard，避免页面未聚焦时 writeText reject
+  handle('clipboard:writeText', (_e, text: string) => { clipboard.writeText(typeof text === 'string' ? text : '') })
   // 打开日志目录 / 直接看 app.log（设置页「查看运行日志」）
   handle('app:openLogDir', () => {
     void shell.openPath(logsDir())

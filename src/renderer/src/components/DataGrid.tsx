@@ -9,7 +9,7 @@ import { stableRowKey } from '@shared/batchM'
 import { planRowUpdates, gridWidthCacheKey, applyCommitOutcome, nearestCommittedIndex, type PendingCell } from '@shared/gridEdit'
 import { confirmOk } from './ConfirmDialog'
 import { getFocusArea, setFocusArea } from '../utils/uiFocus'
-import { copyToClipboard } from '../utils/clipboard'
+import { copyToClipboard, readClipboardText } from '../utils/clipboard'
 import type { SortKey } from '@shared/types'
 import { rememberExportFormat } from './ExportFormatMenu'
 import { tablePagingView } from '@shared/tablePaging'
@@ -105,6 +105,21 @@ const EXPORT_FILTERS = [
   { name: 'Markdown', extensions: ['md'] }
 ]
 
+/**
+ * 读取系统剪贴板纯文本（网格粘贴用）。
+ * 实现见 utils/clipboard.readClipboardText：主进程 Electron clipboard → Web Clipboard → 应用内上次复制兜底。
+ * 「页面未聚焦/剪贴板被占用」时 navigator.clipboard.readText() 会 reject 或读回空串，
+ * 粘贴就会静默无效（看起来像 Ctrl+V 没反应）。
+ */
+async function readGridClipboard(): Promise<string | null> {
+  try {
+    const r = await readClipboardText()
+    return r.text
+  } catch {
+    return null
+  }
+}
+
 /** 从保存对话框返回的路径反推真实格式：用户在对话框里改了扩展名就按文件名来 */
 function formatOfPath(path: string, fallback: ExportFmt): ExportFmt {
   const p = path.toLowerCase()
@@ -115,6 +130,9 @@ function formatOfPath(path: string, fallback: ExportFmt): ExportFmt {
   if (p.endsWith('.md')) return 'markdown'
   return fallback
 }
+
+
+
 
 /** 默认行高，与 .dtable td 的 --grid-row-h保持一致，避免虚拟滚动首帧跳动 */
 const ROW_H = 26
@@ -588,11 +606,24 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   )
   const colKey = visibleColumns.join('\u0000')
   /**
+   * 手动列宽（列名 → px）：拖动表头右边界或双击自适应后记在这里，覆盖下面的自动估算。
+   * 换一个结果集（列集变化）就清空 —— 否则上一份结果的宽度会串到同名列上。
+   */
+  const widthCacheKey = gridWidthCacheKey(ctx, tableName, baseColumns)
+  /**
+   * 自动列宽缓存：按「表 + 可见列集」只算一次，行内容变化（单元格编辑 / 批量粘贴 /
+   * 提交后回写）不再重算 —— 否则粘贴一个更长的值就会把列撑宽、挤动后面的列。
+   * 想按内容重新定宽仍可双击表头右边界自适应。
+   */
+  const autoWidthsRef = useRef<{ key: string; widths: Record<string, number> }>({ key: '', widths: {} })
+  /**
    * 列宽：按「表头 + 前 60 行内容」估算，夹在 80–320px 之间。
    * 之前不设宽度，60 列的表会被浏览器均分到 20 多像素，GUID / 时间列全成省略号；
    * 现在给出最小宽度后表格自然横向滚动。
    */
   const colWidths = useMemo(() => {
+    const autoKey = `${widthCacheKey}\u0002${colKey}`
+    if (autoWidthsRef.current.key === autoKey) return autoWidthsRef.current.widths
     const w: Record<string, number> = {}
     const sample = Math.min(rows.length, 60)
     for (const c of visibleColumns) {
@@ -607,13 +638,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       }
       w[c] = Math.max(80, Math.min(320, Math.round(chars * 7.3) + 30))
     }
+    autoWidthsRef.current = { key: autoKey, widths: w }
     return w
-  }, [colKey, rows])
-  /**
-   * 手动列宽（列名 → px）：拖动表头右边界或双击自适应后记在这里，覆盖上面的自动估算。
-   * 换一个结果集（列集变化）就清空 —— 否则上一份结果的宽度会串到同名列上。
-   */
-  const widthCacheKey = gridWidthCacheKey(ctx, tableName, baseColumns)
+  }, [widthCacheKey, colKey, visibleColumns, rows])
   // state 与键配对：换键时绝不把上一张表的宽度写进新键（串宽）
   const [widthState, setWidthState] = useState<{ key: string; widths: Record<string, number> }>(
     () => ({ key: widthCacheKey, widths: userWidthsCache.get(widthCacheKey) || {} })
@@ -1110,7 +1137,12 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       const pane = el.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
       const target = e.target as HTMLElement | null
-      if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')) return
+      // 编辑器/输入框内由它们自己处理，但「最后点的是网格」时除外：点完查询结果里的单元格，
+      // DOM 焦点仍留在上方 CodeMirror 的 .cm-content 上，物理按键目标就是它；
+      // 不区别对待的话单格 Ctrl+C 会被这里当成「编辑器内」直接放行，复制不到单元格。
+      // （网格自己的单元格编辑框仍在 .grid-wrap 内，照常放行给输入框原生复制）
+      if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')
+        && (target.closest('.grid-wrap') || getFocusArea() !== 'grid')) return
       // 最后一次点击在对象树里 → 这是「复制表 / 复制限定名」，别抢成复制单元格
       if (getFocusArea() === 'tree') return
       // 用户在单元格里拖选了文字：交给浏览器原生复制，只复制选中的片段。
@@ -1138,7 +1170,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       const pane = el.closest('.tab-pane')
       if (pane && !pane.classList.contains('active')) return
       const target = e.target as HTMLElement | null
-      if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')) return
+      // 同 Ctrl+C：点完查询结果单元格后按键目标仍是上方 CodeMirror，最后落点在网格时按网格处理
+      if (target?.closest?.('input, textarea, .cm-editor, [contenteditable="true"]')
+        && (target.closest('.grid-wrap') || getFocusArea() !== 'grid')) return
       // 最后一次点击在对象树里 → 这组 C/V 属于树（粘表），让 Sidebar 处理
       if (getFocusArea() === 'tree' || e.defaultPrevented) return
       const rowAt = cellRange ? cellRange.r1 : activeCell ? activeCell.row : (selMode === 'row' ? (selectedRowList()[0] ?? null) : selected)
@@ -1147,10 +1181,17 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       e.preventDefault()
       // 抢占后别再让 Sidebar 的冒泡监听看到：否则「网格里粘数据」还会顺带弹「复制表为」
       e.stopPropagation()
-      void pasteInto(rowIdx, colAt)
+      // 多格选区（矩形块 / 离散点选 / 整列）→ 批量替换整个选区；单格 → 原单点粘贴
+      void (async () => {
+        if (await pasteIntoRange()) return
+        void pasteInto(rowIdx, colAt)
+      })()
     }
-    window.addEventListener('keydown', h)
-    return () => window.removeEventListener('keydown', h)
+    // 捕获阶段监听：真实按键时焦点可能还留在上方 SQL 编辑器（.cm-content），
+    // 编辑器/默认行为可能在冒泡前 preventDefault，导致冒泡阶段收到时已无法处理（Ctrl+V 没反应）。
+    // 用捕获阶段先在 window 拿到事件，确认最后落点在网格后再 stopPropagation，不让事件流到编辑器。
+    window.addEventListener('keydown', h, true)
+    return () => window.removeEventListener('keydown', h, true)
   })
   /**
    * 滚动时只重算可视窗口。
@@ -1965,7 +2006,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
           { id: 'ca.sql', label: t('SQL 语句'), onClick: copyAsInsert }
         ]
       },
-      { id: 'paste', label: t('粘贴'), icon: 'edit', shortcut: 'Ctrl+V', disabled: !writable, onClick: () => void pasteInto(menu.row, menu.col) },
+      { id: 'paste', label: t('粘贴'), icon: 'edit', shortcut: 'Ctrl+V', disabled: !writable, onClick: () => void (async () => { if (await pasteIntoRange()) return; void pasteInto(menu.row, menu.col) })() },
       { id: 'setNull', label: t('设为 NULL'), icon: 'close', disabled: !writable, onClick: setSelectionNull },
       {
         id: 'export', label: t('导出为'), icon: 'download', children: [
@@ -2024,13 +2065,107 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     if (res.ok) removeRowLocally(rowIdx)
   }
 
+  /**
+   * 选区批量粘贴：Ctrl+V 时若存在多格选区（矩形块 / Ctrl 离散点选 / 整列），
+   * 把剪贴板内容批量替换进**整个选区**，而不是只从左上角单格展开：
+   * - 剪贴板只有一个值（复制的单个单元格）→ 选中每个格都替换成该值（批量改值）；
+   * - 剪贴板是多行多列块 → 按选区形状平铺（超出部分循环取值）。
+   * 与单元格编辑一致先暂存（洋红），点 ✓ 才写库；选区显式包含主键列（如 id）时
+   * 按粘贴值覆盖（定位行用的仍是编辑前原主键，只改主键本身），单格/整行粘贴仍跳过主键。
+   * 返回 true 表示已按选区处理（调用方不再走单格 pasteInto）。
+   */
+  const pasteIntoRange = async (): Promise<boolean> => {
+    if (!ctx || readOnly) return false
+    const colsSel = selMode === 'col' ? selectedCols.filter(c => visibleColumns.includes(c)) : []
+    const sparse = selMode === 'cell' && sparseCells.size > 1
+    const rangeSel = selMode === 'cell' && !sparse && !!cellRange
+    const multiRange = rangeSel && (cellRange!.r1 !== cellRange!.r2 || cellRange!.c1 !== cellRange!.c2)
+    if (!sparse && !multiRange && !colsSel.length) return false
+    let text = ''
+    try {
+      const raw = await readGridClipboard()
+      if (raw == null) { toast(t('剪贴板不可用'), 'err'); return true }
+      text = raw
+    } catch { toast(t('剪贴板不可用'), 'err'); return true }
+    if (!text) { toast(t('剪贴板里没有可粘贴的数据'), 'info'); return true }
+    const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+    if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
+    const block = lines.map(l => l.split('\t')).filter(r => r.length > 0)
+    if (!block.length) { toast(t('剪贴板里没有可粘贴的数据'), 'info'); return true }
+    /** 目标格：按行、行内按列排列 */
+    const targets: Array<{ row: number; col: string; value: string }> = []
+    if (sparse) {
+      const picked = [...sparseCells].map(k => {
+        const sep = k.indexOf('\u0000')
+        return { row: Number(k.slice(0, sep)), col: k.slice(sep + 1) }
+      }).filter(p => p.row >= 0 && p.row < rows.length && colIndex.has(p.col))
+      picked.sort((a, b) => a.row - b.row || (colIndex.get(a.col)! - colIndex.get(b.col)!))
+      const groups: Array<Array<{ row: number; col: string }>> = []
+      for (const p of picked) {
+        const g = groups[groups.length - 1]
+        if (g && g[0].row === p.row) g.push(p); else groups.push([p])
+      }
+      groups.forEach((g, gi) => {
+        const rowVals = block[gi % block.length]
+        g.forEach((p, j) => targets.push({ row: p.row, col: p.col, value: rowVals[j % rowVals.length] ?? '' }))
+      })
+    } else if (colsSel.length) {
+      for (let r = 0; r < rows.length; r++) {
+        const rowVals = block[r % block.length]
+        colsSel.forEach((col, j) => targets.push({ row: r, col, value: rowVals[j % rowVals.length] ?? '' }))
+      }
+    } else if (cellRange) {
+      const { r1, r2, c1, c2 } = cellRange
+      for (let r = r1; r <= r2; r++) {
+        const rowVals = block[(r - r1) % block.length]
+        for (let ci = c1; ci <= c2; ci++) {
+          const col = visibleColumns[ci]
+          if (col == null) continue
+          targets.push({ row: r, col, value: rowVals[(ci - c1) % rowVals.length] ?? '' })
+        }
+      }
+    }
+    if (!targets.length) return true
+    // 非暂存模式（可编辑场景实际不会走到）退回单格逻辑
+    if (!stageEdits) return false
+    const patchByRow = new Map<number, Record<string, any>>()
+    const pendingNext: Record<string, { row: number; col: string; value: any }> = {}
+    const autoSeen: Record<string, any> = {}
+    const newRowSet = new Set<number>()
+    for (const tg of targets) {
+      if (isNewRow(tg.row)) {
+        patchByRow.set(tg.row, { ...(patchByRow.get(tg.row) || {}), [tg.col]: tg.value })
+        if (autoIncr.has(tg.col)) autoSeen[`${tg.row}:${tg.col}`] = tg.value
+        newRowSet.add(tg.row)
+        continue
+      }
+      // 选区是用户显式圈出来的（含选中 id 列），主键列也按粘贴值覆盖；
+      // 提交时仍用 sourceRows 的原主键定位行，所以改主键不会导致定位错行/更新 0 行
+      patchByRow.set(tg.row, { ...(patchByRow.get(tg.row) || {}), [tg.col]: tg.value })
+      pendingNext[`${tg.row}:${tg.col}`] = { row: tg.row, col: tg.col, value: tg.value }
+    }
+    if (!patchByRow.size) return true
+    if (Object.keys(pendingNext).length) setPending(prev => ({ ...prev, ...pendingNext }))
+    setLocalRows(prev => prev.map((r, i) => {
+      const patch = patchByRow.get(i)
+      return patch ? { ...r, ...patch } : r
+    }))
+    if (Object.keys(autoSeen).length) setPastedAuto(prev => ({ ...prev, ...autoSeen }))
+    const staged = Object.keys(pendingNext).length
+    if (staged) toast(t('已暂存 {n} 处，点 ✓ 应用', { n: staged }), 'ok')
+    else if (newRowSet.size) toast(t('已填入 {n} 条待提交记录，点 ✓ 提交', { n: newRowSet.size }), 'ok')
+    return true
+  }
+
   /** 从剪贴板粘贴到单元格（多行则以制表符切分到相邻列） */
   /**
    * 粘贴：支持「整行 / 多行」的剪贴板内容。
    * 三种落点，语义必须区分开：
    * - 落点是 ＋ 新增出来的空行（newRows）→ 只把值填进这条**本地空行**，什么都不写库，
    *   点 ✓ 才拼成 INSERT。
-   * - 落点是已有记录 → 覆盖（按主键 update，不动主键）。
+   * - 落点是已有记录 → 覆盖（按编辑前原主键定位；落点是主键格时同样按粘贴值覆盖）。
+   *   stageEdits 模式下与单元格编辑一致：只进「暂存」队列（洋红标记），点 ✓ 才写库，
+   *   点 ✕ 可整批放弃；不再粘贴即自动提交。
    * - 落点超出当前结果集 → 追加成本地新增行（同样待提交）。
    * 自增列的值会照原样填进来（显示上是一条完整的行），
    * 但提交时若用户没改过它，就不写进 INSERT，交给数据库生成 —— 复制一行插一条不会撞主键。
@@ -2038,7 +2173,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const pasteInto = async (rowIdx: number, col: string) => {
     if (!ctx || readOnly) { toast(t('仅在表数据视图中可编辑'), 'err'); return }
     let text = ''
-    try { text = await navigator.clipboard.readText() } catch { toast(t('剪贴板不可用'), 'err'); return }
+    try {
+      const raw = await readGridClipboard()
+      if (raw == null) { toast(t('剪贴板不可用'), 'err'); return }
+      text = raw
+    } catch { toast(t('剪贴板不可用'), 'err'); return }
     if (!text) { toast(t('剪贴板里没有可粘贴的数据'), 'info'); return }
     const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
     if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
@@ -2063,6 +2202,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     }
     let updated = 0, failed = 0
     const appliedPatches = new Map<number, Record<string, any>>() // 直写成功的已有行 → 原地补丁
+    const stagedPatches = new Map<number, Record<string, any>>()  // 暂存模式：已有行待提交补丁（点 ✓ 才写库）
     for (let li = 0; li < patches.length; li++) {
       const target = rowIdx + li
       if (target >= rows.length) {
@@ -2076,26 +2216,41 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         noteAuto(target, patches[li])
         continue
       }
-      // 覆盖已有行时不动主键：整行粘贴会带上源行的 id，改了等于换主键
+      // 落点就是用户点中的单元格（含选中 id 主键格）：按粘贴值覆盖；
+      // 更新定位仍用 sourceRows 的编辑前原主键，改主键不会定位错行
       const rowPatch = { ...patches[li] }
-      for (const k of pks) delete rowPatch[k]
       if (!Object.keys(rowPatch).length) continue
+      // 暂存模式：不直写数据库，和单元格编辑一样进 pending，等用户点 ✓ 确认提交
+      if (stageEdits) {
+        stagedPatches.set(target, { ...(stagedPatches.get(target) || {}), ...rowPatch })
+        continue
+      }
       const key: any = {}
       for (const k of pks) key[k] = sourceRows[target]?.[k]
       const res = await window.api.data.update(ctx.connId, ctx.database, ctx.table, key, rowPatch)
       if (res.ok) { updated++; appliedPatches.set(target, rowPatch) } else failed++
     }
     const pendingFilled = fill.size + appended.length
-    if (appliedPatches.size || pendingFilled) {
+    const stagedCount = [...stagedPatches.values()].reduce((n, p) => n + Object.keys(p).length, 0)
+    if (appliedPatches.size || stagedPatches.size || pendingFilled) {
       const blank = Object.fromEntries((columns.length ? columns : baseColumns).map(c => [c, null]))
       setLocalRows(prev => {
         const next = prev.map((r, i) => {
-          const patch = { ...(appliedPatches.get(i) || {}), ...(fill.get(i) || {}) }
+          const patch = { ...(appliedPatches.get(i) || {}), ...(stagedPatches.get(i) || {}), ...(fill.get(i) || {}) }
           return Object.keys(patch).length ? { ...r, ...patch } : r
         })
         return appended.length ? [...next, ...appended.map(p => ({ ...blank, ...p }))] : next
       })
-      // 直写成功的格子逐格补外层基线；含待提交新增行时不能整份回写，
+      if (stagedPatches.size) {
+        setPending(prev => {
+          const next = { ...prev }
+          for (const [r, patch] of stagedPatches) {
+            for (const [c, v] of Object.entries(patch)) next[`${r}:${c}`] = { row: r, col: c, value: v }
+          }
+          return next
+        })
+      }
+      // 直写成功的格子逐格补外层基线；含待提交新增行/暂存格时不能整份回写，
       // 否则未提交行会混进基线。原地补丁不整表刷新，数据框不闪、暂存不冲掉
       for (const [r, patch] of appliedPatches) {
         for (const [c, v] of Object.entries(patch)) onCellPatched?.(r, c, v)
@@ -2107,6 +2262,7 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       if (Object.keys(autoSeen).length) setPastedAuto(prev => ({ ...prev, ...autoSeen }))
     }
     const msg = [updated ? t('已覆盖 {n} 行', { n: updated }) : '',
+      stagedCount ? t('已暂存 {n} 处，点 ✓ 应用', { n: stagedCount }) : '',
       pendingFilled ? t('已填入 {n} 条待提交记录，点 ✓ 提交', { n: pendingFilled }) : '',
       failed ? t('失败 {n} 条', { n: failed }) : ''].filter(Boolean).join('，')
     toast(msg || t('剪贴板里没有可粘贴的数据'), failed ? 'err' : 'ok')
