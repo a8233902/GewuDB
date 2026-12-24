@@ -10,12 +10,14 @@ import { BUSY_OVERLAY_DELAY_MS, formatBusyElapsedSeconds, shouldShowBusyOverlay 
  * active 变 false 立即消失不残留。每个标签各自挂载，天然多标签隔离。
  * 父容器需 position:relative，浮层 absolute inset-0 只盖结果区不盖编辑器/工具栏。
  */
-export function BusyOverlay({ active, onCancel, cancelling = false }: {
+export function BusyOverlay({ active, onCancel, cancelling = false, label }: {
   active: boolean
   /** 停止回调；不传则不显示停止按钮（不可取消的加载只显示耗时胶囊） */
   onCancel?: () => void
   /** 停止中：按钮置灰显示「停止中」，防重复点 */
   cancelling?: boolean
+  /** 胶囊里的进度文案（如「正在应用修改 3/30」）；不传则只显示 spinner + 耗时 */
+  label?: string
 }) {
   const { t } = useI18n()
   const [elapsedMs, setElapsedMs] = useState(0)
@@ -40,9 +42,12 @@ export function BusyOverlay({ active, onCancel, cancelling = false }: {
   if (!shouldShowBusyOverlay(active, elapsedMs)) return null
   return (
     <div className="busy-overlay" role="status" aria-live="polite"
-      aria-label={t('加载中，已耗时 {s} 秒', { s: formatBusyElapsedSeconds(elapsedMs) })}>
+      aria-label={label
+        ? `${label}，${t('已耗时 {s} 秒', { s: formatBusyElapsedSeconds(elapsedMs) })}`
+        : t('加载中，已耗时 {s} 秒', { s: formatBusyElapsedSeconds(elapsedMs) })}>
       <div className="busy-pill">
         <span className="spinner" />
+        {label && <span className="busy-label">{label}</span>}
         <span className="busy-elapsed">{formatBusyElapsedSeconds(elapsedMs)}s</span>
         {onCancel && (
           <button type="button" className="busy-stop" disabled={cancelling} onClick={onCancel}>

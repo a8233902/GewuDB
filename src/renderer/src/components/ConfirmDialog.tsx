@@ -33,13 +33,21 @@ export type ConfirmOptions = {
 
 type Entry = { opts: ConfirmOptions; resolve: (id: string) => void }
 
-let pushImpl: ((e: Entry) => void) | null = null
+/**
+ * 宿主注册表挂 globalThis 上而不是模块变量：
+ * dev 下 HMR 重新执行本模块时，模块变量会重新初始化为 null，
+ * 但已挂载的 ConfirmHost 的 effect 不会重跑，确认框就再也弹不出来，
+ * confirmOk 一律按「取消」返回 → 调用方静默 return，表现就是点按钮毫无反应。
+ * 全局注册表各模块实例共享，热更新后依然能弹框。
+ */
+const CONFIRM_REG: { push: ((e: Entry) => void) | null } =
+  ((globalThis as any).__gewudbConfirmReg ??= { push: null })
 
 /** 弹出应用内确认框，resolve 为被点击按钮的 id（取消类按钮返回 cancelId） */
 export function confirmAction(opts: ConfirmOptions | string): Promise<string> {
   const o: ConfirmOptions = typeof opts === 'string' ? { message: opts } : opts
   return new Promise<string>(resolve => {
-    if (pushImpl) pushImpl({ opts: o, resolve })
+    if (CONFIRM_REG.push) CONFIRM_REG.push({ opts: o, resolve })
     else resolve(o.cancelId || 'cancel')
   })
 }
@@ -93,9 +101,10 @@ export function ConfirmHost() {
   }
 
   useEffect(() => {
-    pushImpl = e => setQueue(q => [...q, e])
-    return () => { pushImpl = null }
-  }, [])
+    const impl = (e: Entry) => setQueue(q => [...q, e])
+    CONFIRM_REG.push = impl
+    return () => { if (CONFIRM_REG.push === impl) CONFIRM_REG.push = null }
+  })
 
   useEffect(() => {
     // 每个确认框出现时把焦点交给回车默认按钮（危险确认即「取消」）

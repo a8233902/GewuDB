@@ -483,6 +483,13 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
   }
   const patchCond = (i: number, patch: Partial<FilterCondition>) => {
     setConds(list => list.map((c, j) => (j === i ? { ...c, ...patch } : c)))
+    // 「建议值」面板开着时跟着主值框走：顶部当前值框与勾选列表同步到最新值。
+    // 否则在主值框键入/粘贴后（单行原生粘贴走 onChange）面板还停着旧值，点面板「确定」会把新值冲掉。
+    if (sug?.i === i && patch.value !== undefined) {
+      const v = String(patch.value ?? '')
+      setSugText(v)
+      setSugSel(v ? splitFilterList(v) : [])
+    }
     setFilterDirty(true)
   }
   /** 勾选/取消勾选一行：括号行连带整组，「整组停用」一致 */
@@ -610,9 +617,7 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
     if (!vals.length) return
     if (isListOp(cur.op)) {
       e.preventDefault()
-      const value = formatFilterList(vals)
-      patchCond(i, { value })
-      if (sug?.i === i) { setSugText(value); setSugSel(vals) }
+      patchCond(i, { value: formatFilterList(vals) })
       return
     }
     if (cur.op === '=' || cur.op === '<>') {
@@ -625,14 +630,11 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
       const value = formatFilterList(vals)
       e.preventDefault()
       patchCond(i, { op, value })
-      if (sug?.i === i) { setSugText(value); setSugSel(vals) }
       return
     }
     if (multiLine) {
       e.preventDefault()
-      const value = vals.join(', ')
-      patchCond(i, { value })
-      if (sug?.i === i) setSugText(value)
+      patchCond(i, { value: vals.join(', ') })
     }
   }
 
@@ -1330,7 +1332,12 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
           return <div className="flt-sug" style={{ left: sug.x, top: sug.y, width: sug.w }}>
             {/* 面板顶部是一个「当前值」输入框：可以直接改，也可以由下面勾选回填 */}
             <div className="flt-sug-val">
-              <input value={sugText} onChange={e => setSugText(e.target.value)}
+              <input value={sugText} onChange={e => {
+                const v = e.target.value
+                setSugText(v)
+                // 单行原生粘贴 / 键入不经过 onSugPaste，这里同步下面列表的勾选
+                setSugSel(v ? splitFilterList(v) : [])
+              }}
                 placeholder="<?>" spellCheck={false} autoComplete="off"
                 onPaste={onSugPaste}
                 onKeyDown={e => { if (e.key === 'Enter') applySug(); else if (e.key === 'Escape') setSug(null) }} />

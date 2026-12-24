@@ -4,7 +4,7 @@ import { tPlain } from '../i18n'
 type Props = {
   /** 出错时展示的标题（如「表设计器」「查询」） */
   label?: string
-  /** 关闭/重试时回调（用于关掉当前崩溃的弹窗或标签） */
+  /** 关闭回调（关掉当前崩溃的弹窗或标签） */
   onReset?: () => void
   children: React.ReactNode
 }
@@ -27,7 +27,13 @@ export class ErrorBoundary extends React.Component<Props, State> {
     console.error('[render-error]', this.props.label || '', error, info?.componentStack)
   }
 
-  private reset = () => {
+  /** 重试：只清掉错误、重新挂载子树；不能连带关标签/关弹窗，否则用户的 SQL 和状态全丢 */
+  private retry = () => {
+    this.setState({ error: null })
+  }
+
+  /** 关闭：清掉错误并走 onReset（关标签/关弹窗） */
+  private close = () => {
     this.setState({ error: null })
     this.props.onReset?.()
   }
@@ -41,8 +47,8 @@ export class ErrorBoundary extends React.Component<Props, State> {
           <div className="eb-title">{tPlain('{name}渲染失败', { name: this.props.label || tPlain('界面') })}</div>
           <div className="eb-msg">{error.message || String(error)}</div>
           <div className="eb-actions">
-            <button className="btn primary" onClick={this.reset}>{tPlain('重试')}</button>
-            <button className="btn ghost" onClick={() => { this.setState({ error: null }); this.props.onReset?.() }}>{tPlain('关闭')}</button>
+            <button className="btn primary" onClick={this.retry}>{tPlain('重试')}</button>
+            <button className="btn ghost" onClick={this.close}>{tPlain('关闭')}</button>
           </div>
         </div>
       </div>

@@ -36,6 +36,38 @@ export function planRowUpdates(
   return [...byRow.values()]
 }
 
+export interface EditTarget { row: number; col: string }
+
+/** 单元格当前值是否与将要填入的值相同（null/空串互认，数字与字符串按文本比） */
+export function sameCellValue(raw: any, value: any): boolean {
+  if (raw === null || raw === undefined) return value === null || value === ''
+  if (value === null) return false
+  return (typeof raw === 'object' ? JSON.stringify(raw) : String(raw)) === String(value)
+}
+
+/**
+ * 选区批量填值：键盘输入从「只改活动格」扩成「改所有选中的格」。
+ * 去重、跳过已删/越界行，并挑出值真正会变的格（避免把原值相同的格也标成暂存）。
+ */
+export function batchFillCells(
+  targets: EditTarget[],
+  value: any,
+  read: (row: number, col: string) => any,
+  skipRow: (row: number) => boolean
+): EditTarget[] {
+  const seen = new Set<string>()
+  const out: EditTarget[] = []
+  for (const t of targets) {
+    if (t.row < 0 || skipRow(t.row)) continue
+    const k = `${t.row}\u0000${t.col}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    if (sameCellValue(read(t.row, t.col), value)) continue
+    out.push({ row: t.row, col: t.col })
+  }
+  return out
+}
+
 /**
  * 提交结果原地合并（纯函数，可测）：提交后不整表重取、不卸载网格。
  *
@@ -96,6 +128,41 @@ export function applyCommitOutcome(
     totalDelta: inserted.size - deleted.size,
     needsRefresh: inserted.size > 0
   }
+}
+
+/**
+ * CHAR/VARCHAR 的字符长度上限（取不到返回 null）。
+ * 非严格模式 MySQL（如开发库 sql_mode 无 STRICT_TRANS_TABLES）遇到超长值会静默截断：
+ * 把 id 多打一位再应用，UPDATE 影响 1 行、界面报「已应用」，刷新后却变回原值。
+ * 必须在提交前按列定义拦下来，不能指望数据库报错。
+ */
+export function charMaxLength(type: string | undefined): number | null {
+  const m = /^(?:VAR)?CHAR\(\s*(\d+)\s*\)/i.exec(String(type || '').trim())
+  return m ? Number(m[1]) : null
+}
+
+/** 标准文本 UUID 的长度（8-4-4-4-12，含 4 个连字符） */
+export const UUID_TEXT_LENGTH = 36
+
+/**
+ * 判定某列能否存文本 UUID，以及存成什么形态：
+ * - full：标准 36 位带连字符
+ * - compact：CHAR/VARCHAR 长度 32–35，去掉连字符存 32 位十六进制
+ * - skip：自增 / 数值 / 布尔 / 枚举 / 二进制列，或字符长度 < 32（连 32 位都放不下）
+ * 非严格模式下超长会静默截断，必须在这里先拦，和 charMaxLength 是同一套思路。
+ */
+export function uuidColumnFit(
+  type: string | undefined,
+  flags: { autoIncrement?: boolean; objectId?: boolean } = {}
+): 'full' | 'compact' | 'skip' {
+  if (flags.autoIncrement || flags.objectId) return 'skip'
+  const t = String(type || '').trim()
+  if (/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|SERIAL|YEAR|DECIMAL|NUMERIC|DEC|FIXED|FLOAT|DOUBLE|REAL|BIT|NUMBER|MONEY|SMALLMONEY|BOOL|BOOLEAN|ENUM|SET)\b/i.test(t)) return 'skip'
+  if (/^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|BYTEA)\b/i.test(t)) return 'skip'
+  const max = charMaxLength(t)
+  if (max != null && max < 32) return 'skip'
+  if (max != null && max < UUID_TEXT_LENGTH) return 'compact'
+  return 'full'
 }
 
 /**

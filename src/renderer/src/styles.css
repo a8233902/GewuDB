@@ -1445,12 +1445,9 @@ body.col-resizing .dtable * { cursor: col-resize; user-select: none; }
 /* 当前光标单元格：2px 内描边（选区外的兜底；块选区的描边由下面的四边规则接管） */
 .dtable td.cell-active { box-shadow: inset 0 0 0 2px var(--grid-cell-sel-border); }
 /* —— 单元格块选区——
-   选区所在的行整行压一层实底（含行号列，暗色 1.93:1 / 亮色 1.40:1）；选中的格子再深一档；
-   整块外沿描 1px 亮蓝，块内部不描。D-03：整行文字换高对比色（暗色白字 7.43:1、亮色深墨 11.0:1），
-   行号列用更深一档的实色 + 左侧 3px 色条，作为「这一整行被选中」的锚点 */
-.dtable tbody tr.cell-band td,
-.dtable tbody tr.cell-band td.rownum { background: var(--grid-cell-band-bg); }
-.dtable tbody tr.cell-band td { color: var(--grid-band-fg); }
+   只亮「选中列」的格子 + 行号列，选区行里未选中的列保持原样（不整行铺底）；
+   选中的格子用 --grid-cell-sel-bg，整块外沿描 1px 亮蓝，块内部不描；
+   行号列用更深一档的实色 + 左侧 3px 色条，作为「这些行在选区里」的锚点 */
 .dtable tbody tr.cell-band td.rownum {
   background: var(--grid-band-rownum-bg); color: var(--grid-band-fg); font-weight: 600;
   box-shadow: inset 3px 0 0 var(--grid-sel-border);
@@ -1541,6 +1538,10 @@ body.grid-selecting .dtable td * { cursor: cell; }
 .dtable td.editing input {
   border: none; box-shadow: none; background: var(--edit-cell-bg); color: var(--edit-cell-fg); caret-color: var(--accent-ink); padding: 0 8px;
 }
+/* 多格批量填值：锚点格与选区内其它格同一外观（同底色、无描边、同内边距），只靠光标标出输入位置 */
+.dtable td.editing.fill-edit { background: var(--grid-cell-sel-bg); color: var(--grid-sel-fg); box-shadow: none; }
+.dtable tbody td.editing.fill-edit.col-selected { background: var(--grid-sel-bg); }
+.dtable td.editing.fill-edit input { background: transparent; color: var(--grid-sel-fg); caret-color: var(--grid-sel-fg); padding: 0 12px; }
 .pager {
   height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
   border-top: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--fg-3); flex-shrink: 0;
@@ -2954,13 +2955,19 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 .objlist-bar::-webkit-scrollbar { height: 0; }
 .objlist-bar { scrollbar-width: none; }
 .objlist-bar .btn { height: var(--hit); font-size: 12.5px; padding: 0 8px; }
+/* 对象列表工具条的搜索与旁边文字按钮同一层：常态无框无底色，悬停浅底，
+   聚焦才浮出输入底与细边，不再用 3px 蓝圈把整个搜索框「框」出来 */
 .objlist-search {
   display: flex; align-items: center; gap: 5px; padding: 0 8px; height: var(--hit);
-  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--input-bg);
-  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+  border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent;
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
-.objlist-search:focus-within { border-color: var(--accent-ink); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 32%, transparent); }
-.objlist-search input { border: none; outline: none; background: transparent; color: var(--fg); font-size: 12.5px; width: 140px; font-family: inherit; }
+.objlist-search:hover { background: var(--hover); }
+.objlist-search:focus-within { background: var(--input-bg); border-color: var(--line); }
+.objlist-search input { border: none; outline: none; background: transparent; color: var(--fg); font-size: 12.5px; width: 140px; font-family: inherit; box-shadow: none; }
+/* 去掉全局 :focus-visible 给输入框本身套的双环（外层容器已有聚焦反馈），否则框里又冒出一个框 */
+.objlist-search input:focus, .objlist-search input:focus-visible { outline: none; box-shadow: none; }
+.objlist-search input::placeholder { color: var(--fg-3); }
 .objlist-head { display: flex; align-items: center; padding: 0 14px 0 10px; height: 32px; background: var(--panel-2); border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 600; color: var(--fg-3); flex-shrink: 0; letter-spacing: .2px; }
 /* 对象列表：列之间没有分割线（不用竖线/虚线），靠留白分列 */
 .objlist-body { flex: 1; min-height: 0; overflow: auto; }
@@ -3213,6 +3220,7 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
   box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
   font-size: 12.5px; color: var(--fg-2);
 }
+.busy-label { color: var(--fg); }
 .busy-elapsed { font-variant-numeric: tabular-nums; min-width: 34px; }
 .busy-stop {
   display: inline-flex; align-items: center; gap: 5px; height: var(--hit); padding: 0 9px;
@@ -3315,21 +3323,49 @@ button.flt-field.on { border-color: color-mix(in srgb, var(--accent) 50%, transp
 /* —— 查询工具栏：目标选择器做成胶囊，按钮降密度 —— */
 .query-toolbar { height: 38px; gap: 4px; padding: 0 8px; background: var(--bg-2); }
 .q-target {
+  position: relative; cursor: pointer;
   display: inline-flex; align-items: center; gap: 5px; height: var(--hit); padding: 0 7px;
   border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--input-bg);
   transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease);
-  min-width: 0;
+  flex: 0 0 230px; width: 230px; min-width: 0;
 }
 .q-target:hover { border-color: var(--line-strong); background: var(--panel-2); }
+.q-target.open { border-color: var(--accent-ink); background: var(--panel-2); }
 /* 连接/数据库可见标签（组D 13c）：来源不能只靠悬停 title 才看得见 */
 .q-target-label { font-size: 12px; color: var(--fg-3); white-space: nowrap; }
-.q-target:focus-within { border-color: var(--accent-ink); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 32%, transparent); }
-.q-pick {
-  appearance: none; -webkit-appearance: none; border: 0; outline: 0; background: transparent;
-  color: var(--fg); font-size: 12.5px; font-family: var(--sans); height: 24px; padding: 0;
-  max-width: 190px; text-overflow: ellipsis; cursor: pointer;
+.q-target:focus-visible, .q-target:focus-within { outline: none; border-color: var(--accent-ink); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 32%, transparent); }
+.q-pick-val { flex: 1 1 auto; min-width: 0; font-size: 12.5px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.q-pick-arrow { display: inline-flex; align-items: center; flex-shrink: 0; transition: transform var(--dur) var(--ease); }
+.q-target.open .q-pick-arrow { transform: rotate(90deg); }
+/* 自绘下拉弹层：宽度与选择器盒子一致，滚动条走全局深色 ::-webkit-scrollbar */
+.q-pick-menu {
+  position: fixed; z-index: 320; background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop);
+  padding: 5px; max-height: 264px; overflow-y: auto; overscroll-behavior: contain;
+  animation: qPickInDown 340ms var(--ease); will-change: clip-path;
 }
-.q-pick option { background: var(--panel); color: var(--fg); }
+.q-pick-menu.up { animation-name: qPickInUp; }
+/* 画卷展开：内容不缩放，按裁剪区自上而下（上方弹出则自下而上）逐行露出来 */
+@keyframes qPickInDown { from { clip-path: inset(0 0 100% 0); opacity: .2; } 25% { opacity: 1; } to { clip-path: inset(0 0 0 0); opacity: 1; } }
+@keyframes qPickInUp { from { clip-path: inset(100% 0 0 0); opacity: .2; } 25% { opacity: 1; } to { clip-path: inset(0 0 0 0); opacity: 1; } }
+.q-pick-menu::-webkit-scrollbar { width: 10px; }
+.q-pick-menu::-webkit-scrollbar-track { background: color-mix(in srgb, var(--fg) 8%, transparent); border-radius: var(--radius-pill); }
+.q-pick-menu::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg) 42%, transparent); border-radius: var(--radius-pill); border: 2px solid transparent; background-clip: padding-box; }
+.q-pick-menu::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--fg) 62%, transparent); background-clip: padding-box; }
+.q-pick-opt {
+  display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px;
+  border-radius: var(--radius-sm); font-size: 12.5px; color: var(--fg-2); cursor: pointer;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.q-pick-opt.active:not(.disabled):not(.sel), .q-pick-opt:hover:not(.disabled):not(.sel) { background: var(--grid-hover-row-bg); color: var(--fg); }
+/* 当前选中项与数据网格选中行同一套配色：整行蓝底 + 反色字 + 左侧 3px 色条 */
+.q-pick-opt.sel { background: var(--grid-sel-bg); color: var(--grid-sel-fg); font-weight: 600; box-shadow: inset 3px 0 0 var(--grid-sel-border); }
+.q-pick-opt.sel:hover, .q-pick-opt.sel.active { background: color-mix(in srgb, var(--grid-sel-bg) 86%, var(--fg)); color: var(--grid-sel-fg); }
+.q-pick-opt.disabled { color: var(--fg-disabled); cursor: default; }
+.q-pick-opt .qpi-check { width: 15px; flex: 0 0 15px; display: inline-flex; align-items: center; justify-content: center; color: var(--accent-ink); }
+.q-pick-opt.sel .qpi-check { color: var(--grid-sel-fg); }
+.q-pick-opt .qpi-spin { width: 12px; height: 12px; border-width: 1.5px; }
+.q-pick-opt .qpi-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qt-sep { width: 1px; height: 16px; background: var(--line); margin: 0 4px; flex-shrink: 0; }
 .query-toolbar .q-act { height: var(--hit); padding: 0 10px; font-size: 12.5px; gap: 5px; border-radius: var(--radius-sm); }
 .query-toolbar .q-act.primary { box-shadow: none; }

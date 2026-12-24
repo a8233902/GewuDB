@@ -6,6 +6,7 @@ import { Prec, StateEffect, StateField } from '@codemirror/state'
 import { Decoration, EditorView, hoverTooltip, keymap } from '@codemirror/view'
 import { toggleComment } from '@codemirror/commands'
 import { Icon } from './Icon'
+import { QueryPick } from './QueryPick'
 import { useStore, tableKey } from '../store/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { resolveTheme } from '../appearance'
@@ -475,6 +476,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const [pendingCount, setPendingCount] = useState(0)
   /** 单元格仍在编辑态且改过原文：小勾此时也可直接点，不能等失焦 */
   const [editDirty, setEditDirty] = useState(false)
+  /** 批量应用暂存修改进行中（DataGrid 逐条写库）：此时点击执行只提示、不并发跑查询 */
+  const applyingEditsRef = useRef(false)
+  const onApplyingChange = useCallback((applying: boolean) => { applyingEditsRef.current = applying }, [])
   const runIdRef = useRef('')
   const startedAtRef = useRef(0)
   /** 停止中的即时标记（state 有延迟，catch 里要据此区分「停止」和「报错」） */
@@ -748,9 +752,11 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     pageGenRef.current++; resultGenRef.current++; explainShownRef.current = false
     navBusyRef.current = 0; fetchingRef.current = false; setFetchingMore(false); setFetchingPage(null)
     setFetchError(''); setCountError(''); setPageNotice('')
-    setResult(null); setResultSets([]); setActiveRs(0)
+    setResult(null); setResultSets([]); setBatches([]); setActiveRs(0); activeRsRef.current = 0
     setError(null); setMessage(''); setEditCtx(null); setEditWhy(''); setPendingSql('')
-    setElapsed(0); setLiveRows(0); setPage(1); setPendingCount(0); setEditDirty(false); lastSqlRef.current = ''
+    setElapsed(0); setLiveRows(0); setLiveBatches([]); setLiveStmt(null); setLastMs(null)
+    setCancelled(false); setFailedSql('')
+    setPage(1); setPendingCount(0); setEditDirty(false); lastSqlRef.current = ''
     // 状态栏也别再挂着上一个连接的结果
     useStore.getState().setStatusInfo({ tabId, sql: '', message: '', durationMs: undefined, rowCount: undefined })
     useStore.getState().toast(t('已切换到 {n}', { n: target?.name || nextId }), 'ok')
@@ -762,9 +768,13 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     pageGenRef.current++; resultGenRef.current++; explainShownRef.current = false
     navBusyRef.current = 0; fetchingRef.current = false; setFetchingMore(false); setFetchingPage(null)
     setFetchError(''); setCountError(''); setPageNotice('')
-    setResult(null); setResultSets([]); setActiveRs(0)
-    setError(null); setEditCtx(null); setEditWhy(''); setPendingSql(''); setPage(1); setPendingCount(0); setEditDirty(false)
+    setResult(null); setResultSets([]); setBatches([]); setActiveRs(0); activeRsRef.current = 0
+    setError(null); setMessage(''); setEditCtx(null); setEditWhy(''); setPendingSql('')
+    setElapsed(0); setLiveRows(0); setLiveBatches([]); setLiveStmt(null); setLastMs(null)
+    setCancelled(false); setFailedSql('')
+    setPage(1); setPendingCount(0); setEditDirty(false)
     lastSqlRef.current = ''
+    useStore.getState().setStatusInfo({ tabId, sql: '', message: '', durationMs: undefined, rowCount: undefined })
   }
 
   // 格式命令：大写/小写/首字母大写/注释/取消注释/缩进（作用于选区，无选区则全文）
@@ -1477,6 +1487,13 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   }
 
   const run = async (mode: 'auto' | 'all' = 'auto', override?: string, opts?: { seamless?: boolean }) => {
+    // 批量提交修改逐条写库中：不允许再执行（会与写库抢连接/把结果集换掉），只提示
+    if (applyingEditsRef.current) {
+      const msg = t('数据正在修改中，请稍候再执行')
+      useStore.getState().setStatusInfo({ tabId, message: msg, durationMs: undefined, rowCount: undefined })
+      useStore.getState().toast(msg, 'info', { important: true })
+      return
+    }
     // 无缝重跑（提交新增后补生成值）：不先清空结果卸载网格，
     // 旧数据顶着、新数据就绪整份替换，整个数据框不闪一下
     const seamless = !!opts?.seamless
@@ -1569,6 +1586,9 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
         return
       }
     }
+    // 重跑会换掉结果集并冲掉暂存修改：与翻页/切结果集一致，有暂存时先弹确认提示（默认取消）
+    // 注意：确认框走 ConfirmDialog 的全局宿主注册表（见 ConfirmDialog.tsx），别改回模块变量
+    if (!seamless && !(await confirmDiscardPending(t('重新执行')))) return
     const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     // 第一次从「无结果」变成「有结果」：把结果区拉大一点；
     // 用户自己拖过分隔条时（本地有记录）不覆盖
@@ -2360,31 +2380,37 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
           <Icon name="save" size={12} /> {t('保存')}
         </button>
         <span className="qt-sep" />
-        <label className="q-target" title={t('当前连接：{target}', { target: conn?.name || t('（未选择连接）') })}>
-          <span className="q-target-label">{t('连接')}</span>
-          <Icon name="database" size={12} color="var(--fg-3)" />
-          <select className="q-pick" value={connId} onChange={e => switchConn(e.target.value)}>
-            {!conn && <option value="">{t('（未选择连接）')}</option>}
-            {connections.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-          </select>
-          <Icon name="chevron" size={11} color="var(--fg-3)" />
-        </label>
-        {conn?.type !== 'sqlite' && <label className="q-target" title={dbErr || t('当前数据库：{target}', { target: database || t('（不指定数据库）') })}>
-          <span className="q-target-label">{t('数据库')}</span>
-          <Icon name="cylinderW" size={12} color="var(--fg-3)" />
-          <select className="q-pick" value={database || ''} onChange={e => switchDb(e.target.value)}>
-            <option value="">{t('（不指定数据库）')}</option>
-            {/* 当前库不在列表里（刚切连接/库被删）时也要显示出来，避免下拉变空白 */}
-            {database && !dbs.includes(database) ? <option value={database}>{database}</option> : null}
-            {dbLoading && !dbs.length ? <option value="" disabled>{t('加载中…')}</option> : null}
-            {/* 读取失败时把原因写进下拉：否则列表为空，看着就像「选不了库」 */}
-            {!dbLoading && dbErr && !dbs.length
-              ? <option value="" disabled>{t('读取失败：{msg}', { msg: dbErr })}</option>
-              : null}
-            {dbs.map(d => <option key={d} value={d}>{d}</option>)}
-          </select>
-          <Icon name="chevron" size={11} color="var(--fg-3)" />
-        </label>}
+        <QueryPick
+          label={t('连接')}
+          icon="database"
+          title={t('当前连接：{target}', { target: conn?.name || t('（未选择连接）') })}
+          value={connId}
+          placeholder={t('（未选择连接）')}
+          options={[
+            ...(!conn ? [{ value: '', label: t('（未选择连接）') }] : []),
+            ...connections.map(c => ({ value: c.id, label: c.name }))
+          ]}
+          onPick={v => { if (v !== connId) void switchConn(v) }}
+        />
+        {conn?.type !== 'sqlite' && <QueryPick
+          label={t('数据库')}
+          icon="cylinderW"
+          title={dbErr || t('当前数据库：{target}', { target: database || t('（不指定数据库）') })}
+          value={database || ''}
+          placeholder={t('（不指定数据库）')}
+          options={[
+            { value: '', label: t('（不指定数据库）') },
+            // 当前库不在列表里（刚切连接/库被删）时也要显示出来，避免下拉变空白
+            ...(database && !dbs.includes(database) ? [{ value: database, label: database }] : []),
+            ...(dbLoading && !dbs.length ? [{ value: '', label: t('加载中…'), disabled: true, loading: true }] : []),
+            // 读取失败时把原因写进下拉：否则列表为空，看着就像「选不了库」
+            ...(!dbLoading && dbErr && !dbs.length
+              ? [{ value: '', label: t('读取失败：{msg}', { msg: dbErr }), disabled: true }]
+              : []),
+            ...dbs.map(d => ({ value: d, label: d }))
+          ]}
+          onPick={v => switchDb(v)}
+        />}
         <span className="qt-sep" />
         <button className="btn primary q-act" onClick={() => void run()} disabled={running || !sqlText.trim()}
           title={hasSelection ? t('执行选中部分（Ctrl+R / Ctrl+Enter）') : t('执行（Ctrl+R / Ctrl+Enter）')}>
@@ -2556,7 +2582,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
               setResult(prev => (prev ? patch(prev) : prev))
               setResultSets(list => list.map((s, i) => (i === activeRs ? { ...s, result: patch(s.result) } : s)))
             }}
-            onPendingSql={setPendingSql} onEditingDirty={setEditDirty}
+            onPendingSql={setPendingSql} onEditingDirty={setEditDirty} onApplyingChange={onApplyingChange}
             cornerSlot={<div className="grid-editbar">
               {/* 结果网格底栏的 ＋ − ✓ ✕（通栏一条、24px 按钮）：＋ 追加空行、− 标记删除，均暂存到点 ✓ 时写库 */}
               <button disabled={!editCtx} title={editCtx ? t('添加记录 ＋') : t('只读结果集不能添加记录')}

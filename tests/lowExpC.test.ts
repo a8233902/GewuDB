@@ -103,7 +103,7 @@ test('DataGrid 接线：新行 Tab 提交后前进、计数上报统一口径、
   assert.match(grid, /if \(!\(await commit\(\)\)\) return/)
   assert.match(grid, /onPendingCount\?\.\(displayPendingCount\)/)
   assert.doesNotMatch(grid, /pendingCount \+ \(editingDirty \? 1 : 0\)/)
-  assert.match(grid, /const next = isNewRow\(row\) \? pending :/)
+  assert.match(grid, /if \(!isNewRow\(tg\.row\)\) next = \{ \.\.\.next, \[`\$\{tg\.row\}:\$\{tg\.col\}`\]/)
   // 外层底栏不再自己 +editingDirty 双计
   assert.doesNotMatch(read('src/renderer/src/components/QueryEditor.tsx'), /pendingCount \+ \(editDirty \? 1 : 0\)/)
   assert.doesNotMatch(read('src/renderer/src/components/TableDataView.tsx'), /gridPending \+ \(gridEditingDirty/)
