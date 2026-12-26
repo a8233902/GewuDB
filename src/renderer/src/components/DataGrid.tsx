@@ -1338,10 +1338,11 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         && (target.closest('.grid-wrap') || !target.closest('.cm-editor') || getFocusArea() !== 'grid')) return
       // 最后一次点击在对象树里 → 这是「复制表 / 复制限定名」，别抢成复制单元格
       if (getFocusArea() === 'tree') return
-      // 用户在单元格里拖选了文字：交给浏览器原生复制，只复制选中的片段。
-      // 否则下面 preventDefault 会把整格（几千字符的 JSON）塞进剪贴板，看起来就像「选中的没复制上」。
+      // 文档里有选中的文字（网格单元格内的文字，或表属性面板 DDL / 触发器里的文本）：
+      // 交给浏览器原生复制，只复制选中的片段。否则下面 preventDefault 会把整格（几千字符的 JSON）
+      // 或网格当前单元格（点过单元格后 activeCell 还在）塞进剪贴板，看起来就像「选中的没复制上」。
       const sel = window.getSelection()
-      if (sel && !sel.isCollapsed && sel.toString().trim() && el.contains(sel.anchorNode)) return
+      if (sel && !sel.isCollapsed && sel.toString().trim()) return
       if (!selectedCols.length && !selectedRows.length && selected == null && !activeCell && !sparseCells.size) return
       e.preventDefault(); e.stopPropagation()
       copySelection()
@@ -1369,6 +1370,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         && (target.closest('.grid-wrap') || !target.closest('.cm-editor') || getFocusArea() !== 'grid')) return
       // 最后一次点击在对象树里 → 这组 C/V 属于树（粘表），让 Sidebar 处理
       if (getFocusArea() === 'tree' || e.defaultPrevented) return
+      // 选中的是网格外的文本（表属性面板 DDL 等）：这是文本编辑的 Ctrl+V，别把剪贴板内容粘进数据网格
+      const sel = window.getSelection()
+      if (sel && !sel.isCollapsed && sel.anchorNode && !el.contains(sel.anchorNode)) return
       const rowAt = cellRange ? cellRange.r1 : activeCell ? activeCell.row : (selMode === 'row' ? (selectedRowList()[0] ?? null) : selected)
       const colAt = cellRange ? visibleColumns[cellRange.c1] : activeCell && selMode === 'cell' ? activeCell.col : (visibleColumns[0] || baseColumns[0])
       const rowIdx = rowAt == null ? rows.length : rowAt
@@ -2804,6 +2808,10 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
 
   return (
     <div className="grid-wrap" onMouseDownCapture={e => {
+      // 点网格即收回网格外的文本选区（如右侧表属性 DDL 里拖选的文字被浏览器的 mousedown
+      // preventDefault 保留了下来）：否则随后 Ctrl+C / Ctrl+V 会被当成「在复制/粘贴面板文本」而绕过网格
+      const sel = window.getSelection()
+      if (sel && !sel.isCollapsed && sel.anchorNode && !(e.currentTarget as HTMLElement).contains(sel.anchorNode)) sel.removeAllRanges()
       // 表头/行号按下会 preventDefault，焦点不会像点单元格那样自然离开 SQL 编辑器：
       // 不主动收回焦点的话，随后敲字符仍打在编辑器里，网格的键盘输入收不到
       const ae = document.activeElement as HTMLElement | null

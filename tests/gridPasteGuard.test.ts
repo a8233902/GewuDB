@@ -15,6 +15,20 @@ test('D-13 真实输入框（非 .cm-editor）在网格落点下也保留原生�
   assert.doesNotMatch(grid, /target\.closest\('\.grid-wrap'\) \|\| getFocusArea\(\) !== 'grid'\)\) return/)
 })
 
+test('表属性面板（DDL / 触发器）里选中文本后 Ctrl+C / Ctrl+V 不被网格全局快捷键抢走', () => {
+  // Ctrl+C：只要有非折叠文本选区就放行原生复制（不再限定选区必须落在网格内——网格里点过单元格就有 activeCell，
+  // 旧写法会把表属性 DDL 里选中的片段换成了网格单元格的值）
+  assert.match(grid, /const sel = window\.getSelection\(\)\s*\n\s*if \(sel && !sel\.isCollapsed && sel\.toString\(\)\.trim\(\)\) return/)
+  assert.doesNotMatch(grid, /sel\.toString\(\)\.trim\(\) && el\.contains\(sel\.anchorNode\)/)
+  // Ctrl+V：选区在网格外（表属性面板里选中的文字）时放行，别把剪贴板内容粘进数据网格
+  assert.match(grid, /if \(sel && !sel\.isCollapsed && sel\.anchorNode && !el\.contains\(sel\.anchorNode\)\) return/)
+  // 再点回网格时收回网格外的选区，避免随后 Ctrl+C / Ctrl+V 继续被当成面板文本操作
+  assert.match(grid, /onMouseDownCapture=\{e => \{[\s\S]{0,320}!\(e\.currentTarget as HTMLElement\)\.contains\(sel\.anchorNode\)\) sel\.removeAllRanges\(\)/)
+  // 面板本身不得禁用文本选择（DDL 需要能拖选片段）
+  const css = readFileSync(join(process.cwd(), 'src/renderer/src/styles.css'), 'utf8')
+  assert.doesNotMatch(css, /\.tprops[^{]*\{[^}]*user-select:\s*none/)
+})
+
 test('D-13 表格数据视图点击筛选栏/工具条时把落点从 grid 切走（镜像 QueryEditor）', () => {
   assert.match(view, /import \{ setFocusArea \} from '\.\.\/utils\/uiFocus'/)
   assert.match(view, /<div className="query-body tdata" ref=\{rootRef\} onMouseDownCapture=\{\(\) => setFocusArea\('other'\)\}>/)
