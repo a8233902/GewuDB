@@ -75,8 +75,8 @@ test('UX-13 图标按钮统一 --hit（≥28 / compact ≥26）；底部编辑�
     assert.match(src, /<Icon name="plus" size=\{17\} \/>/)
     assert.match(src, /<Icon name="minusCircle" size=\{17\} \/>/)
     assert.match(src, /<Icon name="refresh" size=\{17\} \/>/)
-    assert.match(src, /<Icon name="check" size=\{17\} color="var\(--green\)" \/>/)
-    assert.match(src, /<Icon name="close" size=\{16\} \/>/)
+    assert.match(src, /<Icon name="check" size=\{17\} strokeWidth=\{3\.2\} \/>/)
+    assert.match(src, /<Icon name="close" size=\{16\} strokeWidth=\{3\} \/>/)
     assert.match(src, /<svg width="15" height="15"/)
   }
   assert.match(query, /<Icon name="plus" size=\{17\} strokeWidth=\{3\.2\} \/>/)
@@ -185,4 +185,17 @@ test('UX-32 四处手柄可聚焦、方向键调整、separator aria 齐全', ()
     assert.ok(seg.includes('Home') && seg.includes('End'), `${cls} 缺 Home/End`)
     assert.ok(/Arrow(Left|Right|Up|Down)/.test(seg), `${cls} 缺方向键`)
   }
+})
+
+test('表数据视图 应用/取消 图标样式对齐查询结果 grid-editbar（未修改置灰、已修改 amber）', () => {
+  const grid = read('src/renderer/src/components/DataGrid.tsx')
+  const view = read('src/renderer/src/components/TableDataView.tsx')
+  // 勾号不能再写死绿色：未修改时两枚图标都应跟随禁用灰
+  assert.equal((grid.match(/<Icon name="check" size=\{17\} strokeWidth=\{3\.2\} \/>/g) || []).length, 2)
+  assert.equal((grid.match(/<Icon name="close" size=\{16\} strokeWidth=\{3\} \/>/g) || []).length, 2)
+  assert.match(view, /<Icon name="check" size=\{17\} strokeWidth=\{3\.2\} \/>/)
+  assert.match(view, /<Icon name="close" size=\{16\} strokeWidth=\{3\} \/>/)
+  assert.match(view, /btn ghost icon\$\{formDirtyCols\.length \? ' armed' : ''\}/)
+  assert.match(css, /\.grid-editbar button\.ok\.armed,\s*\n\.grid-editbar button\.armed,\s*\n\.btn\.ghost\.icon\.armed \{\s*\n\s*background: transparent;\s*\n\s*color: var\(--amber\);/)
+  assert.match(css, /\.btn\.ghost\.icon\.armed svg,\s*\n\.grid-editbar button\.armed svg \{ stroke: currentColor; \}/)
 })

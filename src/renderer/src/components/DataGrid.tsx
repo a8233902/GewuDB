@@ -2893,8 +2893,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
         {!readOnly && ctx && <span className="gs-hint">{pendingCount || editingDirty ? t('已暂存 {n} 处，点 ✓ 应用', { n: displayPendingCount }) : t('双击或 F2 编辑单元格，回车暂存，点 ✓ 应用')}</span>}
         {readOnly && <span className="gs-hint">{t('右键单元格可复制为 JSON / INSERT')}</span>}
         {!readOnly && ctx && <>
-          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} title={t('应用 ✓')} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()}><Icon name="check" size={17} color="var(--green)" /></button>
-          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} title={t('取消 ✕')} onMouseDown={e => e.preventDefault()} onClick={cancelPending}><Icon name="close" size={16} /></button>
+          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} title={t('应用 ✓')} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()}><Icon name="check" size={17} strokeWidth={3.2} /></button>
+          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} title={t('取消 ✕')} onMouseDown={e => e.preventDefault()} onClick={cancelPending}><Icon name="close" size={16} strokeWidth={3} /></button>
         </>}
         {onRefresh && <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={onRefresh}><Icon name="refresh" size={17} /></button>}
         <button className="btn ghost icon" title={t('复制全部 (CSV)')} onClick={() => void copy([columns.join(','), ...rows.map(r => visibleColumns.map(c => cellText(r[c])).join(','))].join('\n'), t('已复制全部结果'))}><Icon name="copy" size={16} /></button>
@@ -2905,8 +2905,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
           <button className="btn ghost icon" onClick={() => void addRow()} title={t('添加记录 ＋')}><Icon name="plus" size={17} /></button>
           <button className="btn ghost icon" onClick={() => { if (stageEdits) deleteStagedRow(); else void deleteSelected() }} disabled={selected == null && !activeCell} title={t('删除记录 −')}><Icon name="minusCircle" size={17} /></button>
           {displayPendingCount > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: displayPendingCount })}</span>}
-          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()} title={t('应用 ✓')}><Icon name="check" size={17} color="var(--green)" /></button>
-          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={cancelPending} title={t('取消 ✕')}><Icon name="close" size={16} /></button>
+          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={() => void applyPending()} title={t('应用 ✓')}><Icon name="check" size={17} strokeWidth={3.2} /></button>
+          <button className={`btn ghost icon${pendingCount || editingDirty ? ' armed' : ''}`} disabled={!pendingCount && !editingDirty} onMouseDown={e => e.preventDefault()} onClick={cancelPending} title={t('取消 ✕')}><Icon name="close" size={16} strokeWidth={3} /></button>
           <button className="btn ghost icon" onClick={async () => { if (await confirmDiscard(t('刷新'))) onChanged?.() }} title={t('刷新 ⟳')}><Icon name="refresh" size={17} /></button>
           <span className="mtb-sep" />
         </>}

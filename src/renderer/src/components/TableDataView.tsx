@@ -1476,8 +1476,8 @@ export function TableDataView({ tabId, connId, database, table }: { tabId: strin
             <button className="btn ghost icon" title={t('刷新 ⟳')} onClick={async () => { if (await confirmDiscardStaged(t('刷新'))) { setProvenEmptyPage(null); void load() } }}><Icon name="refresh" size={17} /></button>
             <span className="mtb-sep" />
             {formDirtyCols.length > 0 && <span className="rec-pending">{t('已暂存 {n} 处', { n: formDirtyCols.length })}</span>}
-            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('应用 ✓')} onClick={() => void applyForm()}><Icon name="check" size={17} color="var(--green)" /></button>
-            <button className="btn ghost icon" disabled={!formDirtyCols.length} title={t('取消 ✕')} onClick={cancelForm}><Icon name="close" size={16} /></button>
+            <button className={`btn ghost icon${formDirtyCols.length ? ' armed' : ''}`} disabled={!formDirtyCols.length} title={t('应用 ✓')} onClick={() => void applyForm()}><Icon name="check" size={17} strokeWidth={3.2} /></button>
+            <button className={`btn ghost icon${formDirtyCols.length ? ' armed' : ''}`} disabled={!formDirtyCols.length} title={t('取消 ✕')} onClick={cancelForm}><Icon name="close" size={16} strokeWidth={3} /></button>
             <span className="form-stage-hint">{formDirtyCols.length ? t('失焦只暂存，点 ✓ 应用才写库') : t('修改字段后先暂存，点 ✓ 应用才写库')}</span>
             <span className="mtb-sep" />
             <button className="btn ghost icon" disabled={page <= 1 && safeIndex === 0} onClick={async () => { if (safeIndex === 0 && page > 1) { if (await confirmDiscardStaged(t('切换记录'))) { setPage(p => p - 1); setFormRow(pageSize - 1) } } else void formNav(-1) }} title={t('上一条记录')}>◀</button>
