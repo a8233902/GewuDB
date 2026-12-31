@@ -29,14 +29,14 @@ async function* iteratePages(a: BaseAdapter, opts: PageOpts): AsyncGenerator<{ r
   const PAGE = 5000
   let columns: string[] = []
   let page = 1
-  let seen = 0
   for (;;) {
     const r = await a.page({ ...opts, page, pageSize: PAGE } as any)
     columns = r.columns?.length ? r.columns : columns
     const total = Number(r.total || 0)
-    seen += r.rows.length
     yield { rows: r.rows, total, columns }
-    if (r.rows.length < PAGE || (total > 0 && seen >= total)) break
+    // W-03：total 可能是 information_schema / reltuples 估算值，只用于进度展示；
+    // 终止条件只看实际取回行数，避免估算偏小时静默少导数据。
+    if (r.rows.length < PAGE) break
     page++
   }
 }
@@ -418,7 +418,7 @@ export class JobEngine {
     // 字段映射：源列 → 目标列（可改名、可跳过、可指定类型）
     const mapping: FieldMapping[] = Array.isArray(cfg.options?.mapping) ? cfg.options!.mapping : []
     const mapOf = new Map(mapping.map(mp => [mp.from, mp]))
-    const columns = fileColumns.filter(c => {
+    let columns = fileColumns.filter(c => {
       const mp = mapOf.get(c)
       return mp ? (!mp.skip && !!mp.to.trim()) : true
     })
@@ -449,8 +449,17 @@ export class JobEngine {
     } else {
       const mapped = columns.map(targetOf)
       const missing = mapped.filter(m => !meta.columns.some(c => c.name === m))
-      if (missing.length && !cfg.options?.skipMissingColumns) {
-        throw new Error(bi(`目标表缺少列：${missing.join(', ')}（请调整字段映射或在目标表补列）`, `Target table is missing columns: ${missing.join(', ')}`))
+      if (missing.length) {
+        if (!cfg.options?.skipMissingColumns) {
+          throw new Error(bi(`目标表缺少列：${missing.join(', ')}（请调整字段映射或在目标表补列）`, `Target table is missing columns: ${missing.join(', ')}`))
+        }
+        // E-04：跳过缺列——真正把缺列从待写入列中剔除，而不是只抑制报错让 INSERT 仍带缺列
+        columns = columns.filter(c => meta.columns.some(mc => mc.name === targetOf(c)))
+        this.p(id, bi('检查表结构', 'Checking table structure'), 1, 3,
+          bi(`已跳过目标表缺少的列：${missing.join(', ')}`, `Skipped columns missing in target table: ${missing.join(', ')}`))
+        if (!columns.length) {
+          throw new Error(bi(`目标表缺少全部待导入列：${missing.join(', ')}`, `Target table is missing all mapped columns: ${missing.join(', ')}`))
+        }
       }
       this.p(id, bi('检查表结构', 'Checking table structure'), 1, 3, bi(`目标表已存在 (${meta.columns.length} 列)`, `Target table already exists (${meta.columns.length} columns)`))
     }

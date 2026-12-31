@@ -1826,6 +1826,7 @@ export const DICT: Record<string, { zh: string; en: string
   // ——— 数据库错误「人话」解释 / Plain-language DB error help ———
   '已暂停以节省内存，点击重新打开': { zh: '已暂停以节省内存，点击重新打开', en: 'Paused to save memory — click to reopen' },
   '已取消执行': { zh: '已取消执行', en: 'Execution cancelled' },
+  '已取消导出': { zh: '已取消导出', en: 'Export cancelled' },
   '取消前的执行记录仍保留在查询历史中': { zh: '取消前的执行记录仍保留在查询历史中', en: 'The execution record before cancellation is kept in query history' },
   '排序规则冲突': { zh: '排序规则冲突', en: 'Collation conflict' },
   '参与比较或拼接的两列使用了不同的字符集排序规则': { zh: '参与比较或拼接的两列使用了不同的字符集排序规则', en: 'The compared/concatenated columns use different character collations' },

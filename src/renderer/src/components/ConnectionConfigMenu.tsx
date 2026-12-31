@@ -90,9 +90,15 @@ export function ConnectionConfigMenu({ onNewConnection }: { onNewConnection: () 
       const path = await window.api.file.savePath(`gewudb-connections-${stamp}.json`, [{ name: t('GewuDB 连接'), extensions: ['json'] }])
       if (!path) return
       // H8：留空导出密码=脱敏导出且不取真实凭证；设置后才取凭证并加密整包
-      const content = exportPassword
-        ? await serializeConnectionsEncrypted(await window.api.connections.secrets(picked.map(c => c.id)), exportPassword)
-        : serializeConnections(picked)
+      // W-09：主进程二次确认取消时返回 null，直接中止导出
+      let content: string
+      if (exportPassword) {
+        const secrets = await window.api.connections.secrets(picked.map(c => c.id))
+        if (!secrets) { toast(t('已取消导出'), 'info'); return }
+        content = await serializeConnectionsEncrypted(secrets, exportPassword)
+      } else {
+        content = serializeConnections(picked)
+      }
       const r = await window.api.file.writeText(path, content)
       if (!r.ok) { toast(r.message, 'err'); return }
       toast(exportPassword

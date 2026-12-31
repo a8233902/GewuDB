@@ -33,9 +33,18 @@ export function insideDir(target: string, dir: string): boolean {
 
 const GRANTED_MAX = 500
 
+/**
+ * W-09：数据根内允许渲染层经 file:* IPC 读写的子目录。
+ * config/（主密钥、连接密文、设置）与 logs/ 不在白名单内——数据根不再整体信任。
+ */
+export const DATA_ROOT_ALLOWED_DIRS = ['queries', 'backups', 'sql', 'temp'] as const
+
 export class PathGuard {
   private granted = new Set<string>()
-  constructor(private dataDirOf: () => string) {}
+  constructor(
+    private dataDirOf: () => string,
+    private allowedSubdirs: readonly string[] = DATA_ROOT_ALLOWED_DIRS
+  ) {}
 
   /** 用户在文件对话框里选过的文件：记规范化路径，授权上限淘汰最旧 */
   grant(p: string): string {
@@ -52,7 +61,14 @@ export class PathGuard {
   check(filePath: string): string {
     if (typeof filePath !== 'string' || !filePath.trim()) throw new Error('无效的文件路径')
     const abs = canonicalPath(filePath)
-    if (this.granted.has(abs) || insideDir(abs, this.dataDirOf())) return abs
+    if (this.granted.has(abs)) return abs
+    const root = this.dataDirOf()
+    if (insideDir(abs, root)) {
+      // W-09：数据根内只放行用户数据子目录；config/（主密钥/连接密文/设置）等显式拒绝
+      const rel = relative(canonicalPath(root), abs)
+      const top = rel.split(/[\\/]/)[0]
+      if ((this.allowedSubdirs as readonly string[]).includes(top)) return abs
+    }
     throw new Error('禁止访问未授权的文件路径')
   }
 }

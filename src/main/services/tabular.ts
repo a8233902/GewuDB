@@ -1,6 +1,6 @@
-import { readFileSync, statSync, createReadStream, existsSync } from 'node:fs'
+import { readFileSync, statSync, createReadStream, existsSync, openSync, readSync, closeSync } from 'node:fs'
 import { IMPORT_LIMITS, assertImportShape, neutralizeSpreadsheetFormula, binaryText } from '../../shared/security'
-import { dedupeColumnNames, unionColumns } from '../../shared/batchM'
+import { dedupeColumnNames, unionColumns, wallClockString } from '../../shared/batchM'
 
 /**
  * 表格类文件的统一读写：xlsx / xls / csv / json / tsv / xml。
@@ -13,6 +13,51 @@ import { dedupeColumnNames, unionColumns } from '../../shared/batchM'
  */
 
 const toArray = <T,>(v: any): T[] => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v])
+
+/* ================= 文本编码识别（E-05） =================
+ * 旧实现 CSV/TSV 固定按 UTF-8 读，中文 Windows 导出的 GBK/GB18030 文件会整列乱码。
+ * 这里先看 BOM，再校验是否为合法 UTF-8；不合法就按 GB18030（兼容 GBK/GB2312）解码。
+ */
+type TextEncoding = 'utf-8' | 'utf-16le' | 'utf-16be' | 'gb18030'
+
+function bomEncoding(buf: Buffer): TextEncoding | null {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return 'utf-8'
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return 'utf-16le'
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return 'utf-16be'
+  return null
+}
+
+/** 同步解码文本缓冲：BOM 优先，其次严格 UTF-8，失败回退 GB18030 */
+function decodeTextBuffer(buf: Buffer): string {
+  const bom = bomEncoding(buf)
+  if (bom) return new TextDecoder(bom).decode(buf)
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf) } catch { return new TextDecoder('gb18030').decode(buf) }
+}
+
+/** 流式识别文件编码：扫描全文判断是否合法 UTF-8（GBK 字节几乎必然非法），不靠抽样猜 */
+function sniffTextEncoding(filePath: string): TextEncoding {
+  const head = Buffer.alloc(4)
+  const fd = openSync(filePath, 'r')
+  try {
+    const n = readSync(fd, head, 0, 4, 0)
+    const bom = bomEncoding(head.subarray(0, n))
+    if (bom) return bom
+  } finally { closeSync(fd) }
+  const dec = new TextDecoder('utf-8', { fatal: true })
+  const fd2 = openSync(filePath, 'r')
+  try {
+    const buf = Buffer.alloc(64 * 1024)
+    let pos = 0
+    for (;;) {
+      const n = readSync(fd2, buf, 0, buf.length, pos)
+      if (!n) break
+      pos += n
+      try { dec.decode(buf.subarray(0, n), { stream: true }) } catch { return 'gb18030' }
+    }
+    try { dec.decode() } catch { return 'gb18030' }
+  } finally { closeSync(fd2) }
+  return 'utf-8'
+}
 
 /** 读取表格文件为行对象数组（首行为列名） */
 export function assertImportFileSize(filePath: string): void {
@@ -28,7 +73,7 @@ export function readTableFile(filePath: string): Array<Record<string, any>> {
     const rows = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rows) ? parsed.rows : []); assertImportShape(rows); return rows
   }
   if (ext === 'tsv' || ext === 'txt') {
-    const rows = parseDelimited(readFileSync(filePath, 'utf8'), '\t'); assertImportShape(rows); return rows
+    const rows = parseDelimited(decodeTextBuffer(readFileSync(filePath)), '\t'); assertImportShape(rows); return rows
   }
   if (ext === 'xml') {
     const rows = readXml(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')); assertImportShape(rows); return rows
@@ -36,7 +81,7 @@ export function readTableFile(filePath: string): Array<Record<string, any>> {
   if (ext === 'csv') {
     // 自写 RFC 4180 解析：xlsx 库会把带引号的空串 "" 与 NULL 的空字段都读成 null，
     // 且把日期串读成 Excel 序列号、'00123' 读成 123。自写解析保留引号信息与原文。
-    const rows = parseDelimited(readFileSync(filePath, 'utf8'), ',', true); assertImportShape(rows); return rows
+    const rows = parseDelimited(decodeTextBuffer(readFileSync(filePath)), ',', true); assertImportShape(rows); return rows
   }
   const XLSX = require('xlsx') // 懒加载：csv/json/tsv/xml 导入不加载 xlsx（P2-1/P2-2）
   const wb = XLSX.readFile(filePath, { cellFormula: false, cellHTML: false })
@@ -358,13 +403,16 @@ async function readDelimitedStream(
     }
     opts.onRows?.(parser.rowCount)
   }
-  const stream = createReadStream(filePath, { encoding: 'utf8', highWaterMark: 64 * 1024 })
+  const enc = sniffTextEncoding(filePath)
+  const stream = createReadStream(filePath, { highWaterMark: 64 * 1024 })
+  const decoder = new TextDecoder(enc)
   try {
     for await (const chunk of stream) {
       if (opts.isCancelled?.()) throw new Error('已取消')
-      take(parser.feed(chunk as string))
+      take(parser.feed(decoder.decode(chunk as Buffer, { stream: true })))
       if (++chunks % 16 === 0) await yieldLoop()
     }
+    take(parser.feed(decoder.decode()))
     take(parser.finish())
   } finally {
     stream.destroy()
@@ -411,8 +459,14 @@ export async function inspectTableFileAsync(
   return (await runImportWorker(filePath, ext, opts, true)).inspect!
 }
 
-const escXml = (v: any): string => String(binaryText(v) ?? v ?? '')
-  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+const escXml = (v: any): string => {
+  const bin = binaryText(v)
+  const raw = bin ?? (v instanceof Date ? wallClockString(v)
+    : v !== null && v !== undefined && typeof v === 'object' ? JSON.stringify(v)
+      : v ?? '')
+  return String(raw)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
 
 const xmlCol = (name: string, v: any): string =>
   v === null || v === undefined
@@ -439,7 +493,10 @@ export function toXmlText(rows: Array<Record<string, any>>): string {
 export function tsvCell(v: any): string {
   if (v === null || v === undefined) return ''
   const bin = binaryText(v)
-  const s = bin ?? (typeof v === 'string' ? neutralizeSpreadsheetFormula(v) : String(v))
+  // E-02：JSON 列对象序列化成 JSON 文本，不再 String(v) 成 [object Object]
+  const s = bin ?? (v instanceof Date ? wallClockString(v)
+    : typeof v === 'object' ? JSON.stringify(v)
+      : typeof v === 'string' ? neutralizeSpreadsheetFormula(v) : String(v))
   if (s === '') return '""'
   return /[\t\r\n"]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
 }

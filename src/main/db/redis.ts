@@ -245,20 +245,25 @@ export class RedisAdapter extends BaseAdapter {
 
   async tableMetaFresh(database: string, key: string): Promise<TableMeta> {
     const c = await this.clientFor(dbIndexOf(database), 'meta')
-    // TYPE + 各类型长度一条 MULTI pipeline（1 轮往返，原 2 轮串行）；
-    // 类型不符的命令在 EXEC 结果里是 Error 对象，取与 TYPE 对应的一项。
+    // R-01：TYPE 与各类型长度命令并发发出（node-redis 自动 pipeline），
+    // 类型不符的长度命令各自 reject 被 allSettled 吞掉，不再用 MULTI 让整批 exec 失败
     const lenCmds = ['HLEN', 'LLEN', 'SCARD', 'ZCARD', 'XLEN', 'STRLEN']
     const typeOfCmd: Record<string, string> = { HLEN: 'hash', LLEN: 'list', SCARD: 'set', ZCARD: 'zset', XLEN: 'stream', STRLEN: 'string' }
     let type = 'none'
     let rowCount: number | undefined
     try {
-      const multi = c.multi()
-      multi.addCommand(['TYPE', key])
-      for (const cmd of lenCmds) multi.addCommand([cmd, key])
-      const res: any[] = await multi.exec()
-      type = String(res[0] ?? 'none')
+      const settled = await Promise.allSettled([
+        c.sendCommand(['TYPE', key]),
+        ...lenCmds.map(cmd => c.sendCommand([cmd, key]))
+      ])
+      const t0 = settled[0]
+      type = t0.status === 'fulfilled' ? String(t0.value ?? 'none') : 'none'
       const idx = lenCmds.findIndex(cmd => typeOfCmd[cmd] === type)
-      if (idx >= 0 && typeof res[idx + 1] === 'number') rowCount = res[idx + 1]
+      const lr = idx >= 0 ? settled[idx + 1] : null
+      if (lr && lr.status === 'fulfilled') {
+        const n = Number(lr.value)
+        if (Number.isFinite(n)) rowCount = n
+      }
     } catch (e) {
       log.warn('redis', e)
       type = await this.typeOf(c, key).catch(() => 'none')
@@ -373,6 +378,7 @@ export class RedisAdapter extends BaseAdapter {
   async queryFresh(text: string, database?: string, _opts?: QueryExecOptions): Promise<QueryResult> {
     const t0 = Date.now()
     const gen = this.cancelGen
+    const continueOnError = !!_opts?.continueOnError
     let db = dbIndexOf(database)
     const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'))
     if (!lines.length) return makeResult([], t0)
@@ -387,6 +393,7 @@ export class RedisAdapter extends BaseAdapter {
     let affected = 0
     let error: string | undefined
     let stopped = false
+    let failedCount = 0
 
     const record = (line: string, cmd: string, reply: any, c0: number, args?: string[]) => {
       const shape = shapeRedisReply(cmd, reply, args)
@@ -419,7 +426,8 @@ export class RedisAdapter extends BaseAdapter {
           else {
             const msg = r.reason?.message || String(r.reason)
             batches.push({ sql: line, ok: false, status: gen !== this.cancelGen ? 'cancelled' : 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
-            if (!error) error = bi(`第 ${idx + 1} 条命令执行失败：${msg}`, `Command #${idx + 1} failed: ${msg}`)
+            if (gen !== this.cancelGen) failedCount++
+            else { failedCount++; if (!error) error = bi(`第 ${idx + 1} 条命令执行失败：${msg}`, `Command #${idx + 1} failed: ${msg}`) }
           }
         })
         if (gen !== this.cancelGen) stopped = true
@@ -466,7 +474,10 @@ export class RedisAdapter extends BaseAdapter {
             break
           }
           batches.push({ sql: line, ok: false, status: 'error', rowCount: 0, durationMs: Date.now() - c0, error: msg })
-          error = bi(`第 ${batches.length} 条命令执行失败：${msg}`, `Command #${batches.length} failed: ${msg}`)
+          failedCount++
+          if (!error) error = bi(`第 ${idx + 1} 条命令执行失败：${msg}`, `Command #${idx + 1} failed: ${msg}`)
+          // R-04：continueOnError=true 时继续执行后续命令，不再把剩余命令标成 skipped
+          if (continueOnError) continue
           for (const rest of parsed.slice(idx + 1)) batches.push({ sql: rest.line, ok: false, status: 'skipped', rowCount: 0, durationMs: 0 })
           break
         }
@@ -487,7 +498,9 @@ export class RedisAdapter extends BaseAdapter {
       partial: stopped || undefined,
       info: stopped
         ? bi(`已停止：已完成 ${done} 条命令`, `Stopped: ${done} command(s) completed`)
-        : error || bi(`已执行 ${done} 条命令`, `${done} command(s) executed`),
+        : error
+          ? (failedCount > 1 ? `${error}${bi(`；共 ${failedCount} 条失败已跳过`, `; ${failedCount} command(s) failed and skipped`)}` : error)
+          : bi(`已执行 ${done} 条命令`, `${done} command(s) executed`),
       statements: lines.length,
       executed: batches.filter(b => b.status !== 'skipped').length,
       batches,
@@ -513,7 +526,7 @@ export class RedisAdapter extends BaseAdapter {
     const info = `${type} · ${total}`
       + (ttlText ? ' · ' + bi(ttlText.zh, ttlText.en) : '')
       + (note ? ' · ' + note : '')
-    const result = makeResult(rows, t0, { maxRows: this.maxRowsLimit, info })
+    const result = makeResult(rows, t0, { maxRows: Math.max(this.maxRowsLimit, pageSize), info })
     return { ...result, total, ...(ttl !== undefined && Number.isFinite(ttl) ? { ttl } : {}) }
   }
 

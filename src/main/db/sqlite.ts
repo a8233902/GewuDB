@@ -462,10 +462,11 @@ export class SqliteAdapter extends BaseAdapter {
     // 计数 15s 缓存：翻页不再每页 COUNT 全扫（sql.js 同步执行，省的是主进程阻塞）
     const total = await this.cachedCount(opts.database, opts.table, whereSql + JSON.stringify(params),
       async () => Number(this.exec(`SELECT COUNT(*) AS c FROM ${table}${whereSql}`, params).rows[0]?.c || 0))
-    // L11：浅页主键定序（无主键 rowid 表用 rowid，视图无定序键）；深分页延迟关联同键集
+    // L11：浅页主键定序（无主键 rowid 表用 rowid，视图无主键时用全部列兜底）；深分页延迟关联同键集
     const meta = await this.tableMeta(opts.database, opts.table).catch(() => null)
     const pk = meta?.primaryKeys?.length ? meta.primaryKeys : meta?.kind === 'table' ? ['rowid'] : []
-    const sortSql = stableOrderBySql(sortKeys(opts), pk, q)
+    const tie = pk.length ? pk : (meta?.columns || []).map(c => c.name).filter(Boolean)
+    const sortSql = stableOrderBySql(sortKeys(opts), pk, q, tie)
     let rowsSql = `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${pageSize} OFFSET ${offset}`
     if (offset >= DEEP_OFFSET) {
       const dj = deferredJoinSql({

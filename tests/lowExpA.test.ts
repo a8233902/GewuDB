@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const src = (p: string) => readFileSync(join(process.cwd(), p), 'utf8')
+const src = (p: string) => readFileSync(join(process.cwd(), p), 'utf8').replace(/\r\n/g, '\n')
 
 test('低1 对象树高亮跟随激活页签（查询不高亮另一张表）', () => {
   const sidebar = src('src/renderer/src/components/Sidebar.tsx')

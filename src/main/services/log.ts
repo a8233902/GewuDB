@@ -1,7 +1,7 @@
 import { appendFile, existsSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { logsDir } from './paths'
-import { redactSensitive } from '../../shared/batchL'
+import { redactSecrets } from '../../shared/security'
 
 /**
  * 极简运行日志：只落盘、不打扰界面。
@@ -69,7 +69,7 @@ function write(level: 'INFO' | 'WARN' | 'ERROR', scope: string, detail?: unknown
       try { text = typeof detail === 'string' ? detail : JSON.stringify(detail) } catch { text = String(detail) }
     }
     // L7：落盘前脱敏（口令/连接串/令牌），分享日志排障不带出秘密
-    queue.push(redactSensitive(`${stamp} [${level}] ${scope}${text ? ' :: ' + text : ''}\n`))
+    queue.push(redactSecrets(`${stamp} [${level}] ${scope}${text ? ' :: ' + text : ''}\n`))
     // 队列上限保护：磁盘异常时不无界堆积
     if (queue.length > 5000) queue.splice(0, queue.length - 5000)
     if (!flushScheduled) {

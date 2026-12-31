@@ -582,6 +582,16 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   // 注意：hook 必须无条件调用（查询结果集的 ctx 会在运行后由无到有）
   const tmInCtx = useStore(s => (ctx ? s.tableMeta[tableKey(ctx.connId, ctx.database, ctx.table)] : undefined))
   const tm = ctx ? tmInCtx : undefined
+  /**
+   * M-01：定位行必须用真实主键。无主键表以前退回「第一列」拼 WHERE，
+   * 第一列有重复值时一次改写/删除多行，界面还报「已应用 1 处修改」。
+   */
+  const requirePk = (): string[] | null => {
+    if (!tm) { toast(t('表结构尚未加载，请稍后再试'), 'info'); return null }
+    const pks = tm.primaryKeys || []
+    if (!pks.length) { toast(t('该表没有主键，无法安全定位行；请在表设计器中设置主键后再编辑'), 'err'); return null }
+    return pks
+  }
   const columnTypes = useMemo(() => {
     const map: Record<string, string> = { ...(columnTypeMap || {}) }
     tm?.columns.forEach(c => { map[c.name] = c.type })
@@ -780,7 +790,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
               : cells))
       : cells
     if (!ctx) { onPendingSql(''); return }
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
+    const pks = tm?.primaryKeys || []
+    if (!pks.length) { onPendingSql(''); return }
     const q = (n: string) => `\`${n.replace(/`/g, '``')}\``
     const lit = (v: any) => v === null || v === undefined ? 'NULL'
       : typeof v === 'number' ? String(v)
@@ -1595,8 +1606,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     // 非暂存模式回车即直接写库，没有「提交」这一步可依赖，必须当场校验，避免数据库静默转换/截断
     const invalid = validateCellValue(value, columnTypes[col], t)
     if (invalid) { toast(`${col}: ${invalid}`, 'err'); return false }
+    const pks = requirePk()
+    if (!pks) return false
     const key: any = {}
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
     for (const k of pks) key[k] = sourceRows[row]?.[k]
     const res = await window.api.data.update(ctx.connId, ctx.database, ctx.table, key, { [col]: value })
     if (res.ok) { toast(m(res.message), 'ok'); patchCellLocally(row, col, value); return true }
@@ -1693,7 +1705,12 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       const invalid = validateCellValue(c.value, columnTypes[c.col], t)
       if (invalid) { locateCell(c.row, c.col); toast(`${c.col}: ${invalid}`, 'err'); return }
     }
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : baseColumns.slice(0, 1)
+    // M-01：没有主键就不能安全定位行；只允许新增（INSERT），改值/删行一律拒绝
+    const pks = tm?.primaryKeys || []
+    if ((cells.length || delRows.length) && !pks.length) {
+      toast(t('该表没有主键，无法安全定位行；请在表设计器中设置主键后再编辑'), 'err')
+      return
+    }
     // 无模式集合（MongoDB）不能按采样出的字段做 NOT NULL 校验：没填的字段本来就可以不存在
     const schemaless = tm?.kind === 'collection' || tm?.kind === 'key'
     // 提交前整体校验新增行：NOT NULL、无默认值、非自增的列必须填。
@@ -1805,17 +1822,15 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     if (!fail) {
       toast(t('已应用 {n} 处修改', { n: ok }) + tail, 'ok')
     } else {
-      // 失败反馈只靠定位：把出错的那一格选出来（值已回滚为原值），状态栏不再弹文字提醒
+      // M-03：失败必须给出原因（toast + 状态栏），不能只把出错单元格选中就静默回滚；
+      // 同时保留定位，用户能一眼看到是哪一格失败。
       const fc = failedCells[0]
       const fr = fc ? remap(fc.row) : failedDeleteRows.size ? remap(Math.min(...failedDeleteRows)) : null
       const fcol = fc ? fc.col : (visibleColumns[0] || baseColumns[0])
       if (fr != null && fcol) locateCell(fr, fcol)
-      else {
-        // 定位不到（新增失败的行已回滚移除）才退回状态栏一句，避免静默失败
-        const f = firstErr ? friendly(firstErr) : null
-        toast(`${t('应用完成：成功 {ok} 处，失败 {fail} 处', { ok, fail })}${f ? ` — ${f.summary}` : ''}`,
-          'err', f?.detail && f.detail !== f.summary ? { detail: f.detail } : undefined)
-      }
+      const f = firstErr ? friendly(firstErr) : null
+      toast(`${t('应用完成：成功 {ok} 处，失败 {fail} 处', { ok, fail })}${f ? ` — ${f.summary}` : ''}`,
+        'err', f?.detail && f.detail !== f.summary ? { detail: f.detail } : undefined)
     }
     // 纯修改/删除（含失败回滚）到此结束：不重跑 SQL、不重拉整页，数据框不闪。
     // 只有新增成功要补数据库生成值，走无缝刷新：旧数据顶着、新数据就绪再替换。
@@ -1941,8 +1956,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   const deleteSelected = async () => {
     const idx = selected ?? activeCell?.row ?? null
     if (idx == null || !ctx) return
+    const pks = requirePk()
+    if (!pks) return
     const key: any = {}
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
     for (const k of pks) key[k] = sourceRows[idx]?.[k]
     if (!(await confirmOk({ tone: 'warning', message: (`${t('确定删除这一行吗？')}\n${t('定位条件：')}${JSON.stringify(key)}`) }))) return
     const res = await window.api.data.remove(ctx.connId, ctx.database, ctx.table, key)
@@ -2276,7 +2292,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
       return
     }
     // 非暂存：逐行直删，成功行原地移除，失败行保留并在状态栏明示
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
+    const pks = requirePk()
+    if (!pks) return
     const deleted: number[] = []
     let fail = 0, firstErr = ''
     for (const idx of targets) {
@@ -2368,8 +2385,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   /** 单元格赋值（NULL / 空字符串） */
   const setCell = async (rowIdx: number, col: string, value: any) => {
     if (!ctx || readOnly) { toast(t('仅在表数据视图中可编辑'), 'err'); return }
+    const pks = requirePk()
+    if (!pks) return
     const key: any = {}
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
     for (const k of pks) key[k] = sourceRows[rowIdx]?.[k]
     const res = await window.api.data.update(ctx.connId, ctx.database, ctx.table, key, { [col]: value })
     toast(m(res.message), res.ok ? 'ok' : 'err')
@@ -2379,8 +2397,9 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
   /** 删除指定行 */
   const deleteRow = async (rowIdx: number) => {
     if (!ctx || readOnly) { toast(t('仅在表数据视图中可编辑'), 'err'); return }
+    const pks = requirePk()
+    if (!pks) return
     const key: any = {}
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : columns.slice(0, 1)
     for (const k of pks) key[k] = sourceRows[rowIdx]?.[k]
     if (!(await confirmOk({ tone: 'warning', message: (`${t('确定删除这一行吗？')}\n${t('定位条件：')}${JSON.stringify(key)}`) }))) return
     const res = await window.api.data.remove(ctx.connId, ctx.database, ctx.table, key)
@@ -2506,7 +2525,8 @@ export function DataGrid({ columns, rows: sourceRows, readOnly, readOnlyWhy, tot
     if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
     const start = baseColumns.indexOf(col)
     if (start < 0) { toast(t('找不到要粘贴的列'), 'err'); return }
-    const pks = tm?.primaryKeys?.length ? tm.primaryKeys : baseColumns.slice(0, 1)
+    const pks = requirePk()
+    if (!pks) return
     /** 先把剪贴板解析成「每行一个 patch」，再按落点决定往哪儿写 */
     const patches: Record<string, any>[] = []
     for (const line of lines) {

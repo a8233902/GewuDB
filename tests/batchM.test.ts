@@ -33,10 +33,14 @@ test('M9 LIKE 转义 + ESCAPE，类型强转，Mongo 变体', () => {
   assert.deepEqual(mongoFilterValues('hello'), ['hello'])
 })
 
-test('M8 外键白名单/单片段校验/方括号标识符', () => {
+test('M8/F-12 外键白名单/单片段校验/方括号标识符', () => {
   assert.equal(normalizeFkAction('cascade'), 'CASCADE')
-  assert.equal(normalizeFkAction('CASCADE; DROP TABLE t'), '')
+  assert.equal(normalizeFkAction(''), '')
+  assert.throws(() => normalizeFkAction('CASCADE; DROP TABLE t'), /外键动作不合法/)
   assert.equal(normalizeFkAction('RESTRICT', 'mssql'), 'NO ACTION')
+  // MSSQL 目录视图返回下划线形式
+  assert.equal(normalizeFkAction('NO_ACTION', 'mssql'), 'NO ACTION')
+  assert.equal(normalizeFkAction('SET_NULL', 'mssql'), 'SET NULL')
   assert.equal(assertSingleSqlFragment("a = ';' AND b > 1"), "a = ';' AND b > 1")
   assert.throws(() => assertSingleSqlFragment('a=1; DROP TABLE t'))
   assert.throws(() => assertSingleSqlFragment('a=1 -- x'))

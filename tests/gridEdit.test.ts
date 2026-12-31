@@ -224,7 +224,7 @@ test('提交校验失败定位到具体单元格，不整行选中', () => {
   assert.match(loc, /scrollHitIntoView\(\{ row, col \}\)/)
 })
 
-test('应用失败：只定位出错单元格，状态栏不再弹文字提醒（定位不到的失败才退回提示）', () => {
+test('应用失败：定位出错单元格并给出状态栏原因（M-03）', () => {
   const grid = read('src/renderer/src/components/DataGrid.tsx')
   const start = grid.indexOf('const tail = autoSkipped')
   const end = grid.indexOf('// 纯修改/删除', start)
@@ -232,7 +232,8 @@ test('应用失败：只定位出错单元格，状态栏不再弹文字提醒�
   const body = grid.slice(start, end)
   assert.match(body, /locateCell\(fr, fcol\)/)
   assert.ok(!body.includes('（第 {n} 行 · {c} 列）'), '不拼接行列表述')
-  assert.match(body, /else \{\s*\/\/ 定位不到[\s\S]*?friendly\(firstErr\)/, '仅有定位不到的失败才走状态栏提示')
+  assert.match(body, /const f = firstErr \? friendly\(firstErr\) : null/, '失败必须解析原因')
+  assert.match(body, /toast\(`\$\{t\('应用完成：成功 \{ok\} 处，失败 \{fail\} 处'/, '失败必须 toast + 状态栏提示，不能静默回滚')
   assert.ok(!read('src/shared/i18n.ts').includes('（第 {n} 行 · {c} 列）'))
 })
 
@@ -349,8 +350,8 @@ test('批量修改进行中点击执行：只提示「数据正在修改中」�
   assert.match(q, /const applyingEditsRef = useRef\(false\)/)
   assert.match(q, /const onApplyingChange = useCallback\(\(applying: boolean\) => \{ applyingEditsRef\.current = applying \}, \[\]\)/)
   assert.match(q, /onApplyingChange=\{onApplyingChange\}/)
-  // 拦截必须在 run 最前面：快捷键/按钮都走 run，不能先清理装载区或跑 SQL
-  const rs = q.indexOf("const run = async (mode: 'auto'")
+  // 拦截必须在 runOnce 最前面：快捷键/按钮都走 run，不能先清理装载区或跑 SQL
+  const rs = q.indexOf("const runOnce = async (mode: 'auto'")
   assert.ok(rs > 0)
   const rb = q.slice(rs, rs + 900)
   assert.match(rb, /if \(applyingEditsRef\.current\) \{\s*\n\s*const msg = t\('数据正在修改中，请稍候再执行'\)\s*\n\s*useStore\.getState\(\)\.setStatusInfo\(/)

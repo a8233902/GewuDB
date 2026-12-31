@@ -2,6 +2,7 @@
  * 第四部分批次 3（L 类）纯逻辑：不依赖 electron / 驱动，可直接单测。
  * 主进程各服务引用这里，避免同一规则在多处各写一份（L3）。
  */
+import { redactSecrets } from './security'
 
 /** L8：备份时间戳文件名 yyyyMMddHHmmssSSS（毫秒级，原秒级同秒两次备份同名覆盖） */
 export function backupStampName(ext: string, d: Date = new Date()): string {
@@ -38,21 +39,11 @@ export function redisScanTruncated(scanned: number, limit: number, cursorDone: b
 }
 
 /**
- * L7：日志脱敏。只遮口令/令牌类秘密，保留主机/库名/SQL 结构供排障：
- * - 连接串 scheme://user:pass@host → scheme://user:***@host
- * - password/passwd/pwd/token/secret/api-key 等键值（= 或 :，含 JSON 引号形式）
- * - Authorization: Bearer/Basic xxx
- * - PEM 私钥块整段遮掉
+ * L7/W-08：日志脱敏。与历史/回显共用 security.ts 的唯一实现，避免两套正则覆盖面分叉。
+ * 保留主机/库名/SQL 结构供排障，只遮口令/令牌类秘密。
  */
 export function redactSensitive(text: string): string {
-  return String(text)
-    .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g, '***PRIVATE KEY***')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+):([^\s/@]+)@/gi, '$1:***@')
-    .replace(/\b(authorization\s*[:=]\s*)(bearer|basic)\s+\S+/gi, '$1$2 ***')
-    .replace(
-      /((?:"|')?(?:password|passwd|pwd|passphrase|token|secret|api[-_]?key|access[-_]?key|private[-_]?key)(?:"|')?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
-      '$1***'
-    )
+  return redactSecrets(text)
 }
 
 /** L6：地理探测缓存有效期（24h）；探测结果只决定清单源顺序，不必每次检查都外发 IP */
@@ -83,15 +74,18 @@ export function effectiveManifestVersion(
 }
 
 /**
- * L11：分页稳定排序键：显式排序后补主键作 tiebreaker（已在排序里的主键不重复）；
- * 无显式排序时纯主键序。主键为空（视图/无主键表）返回显式排序原样。
+ * F-13：分页稳定排序键：显式排序后补主键作 tiebreaker（已在排序里的主键不重复）；
+ * 无显式排序时纯主键序。无主键（视图/无主键表）时用 fallback（全列/rowid）兜底，
+ * 否则并列排序值跨页会重复/漏行；都没有才返回显式排序原样。
  */
 export function stableSortKeys(
   explicit: Array<{ field: string; order: 'asc' | 'desc' }>,
-  primaryKeys: string[]
+  primaryKeys: string[],
+  fallback: string[] = []
 ): Array<{ field: string; order: 'asc' | 'desc' }> {
+  const tie = primaryKeys.length ? primaryKeys : fallback
   const seen = new Set(explicit.map(k => k.field))
-  const extra = primaryKeys.filter(c => c && !seen.has(c)).map(field => ({ field, order: 'asc' as const }))
+  const extra = tie.filter(c => c && !seen.has(c)).map(field => ({ field, order: 'asc' as const }))
   return [...explicit, ...extra]
 }
 
@@ -99,9 +93,10 @@ export function stableSortKeys(
 export function stableOrderBySql(
   explicit: Array<{ field: string; order: 'asc' | 'desc' }>,
   primaryKeys: string[],
-  quote: (s: string) => string
+  quote: (s: string) => string,
+  fallback: string[] = []
 ): string {
-  const keys = stableSortKeys(explicit, primaryKeys)
+  const keys = stableSortKeys(explicit, primaryKeys, fallback)
   if (!keys.length) return ''
   return ' ORDER BY ' + keys.map(k => `${quote(k.field)} ${k.order === 'desc' ? 'DESC' : 'ASC'}`).join(', ')
 }

@@ -1,9 +1,10 @@
 import sql from 'mssql'
 import { log } from '../services/log'
-import { BaseAdapter, makeResult, bracketIdent, splitGoBatchesText, type MaintainResult, columnDdl, buildWhere, isPlainBrowse, sortKeys, type QueryExecOptions, type CountOptions, decodeBinaryValue } from './base'
+import { BaseAdapter, makeResult, bracketIdent, splitGoBatchesText, type MaintainResult, columnDdl, safeColumnType, safeDefault, buildWhere, isPlainBrowse, sortKeys, type QueryExecOptions, type CountOptions, decodeBinaryValue } from './base'
 import { deferredJoinSql, DEEP_OFFSET } from './perf'
 import { bi } from '../../shared/i18n'
 import { normalizeFkAction, assertSingleSqlFragment, affectedResult, isTzAwareIso } from '../../shared/batchM'
+import { normalizeNaiveTemporalRows } from '../../shared/mssqlTemporal'
 import { safePageWindow, mssqlTlsOptions } from '../../shared/security'
 import { stableOrderBySql } from '../../shared/batchL'
 import type {
@@ -576,10 +577,14 @@ export class MSSqlAdapter extends BaseAdapter {
     const rows = withRows.length ? withRows[withRows.length - 1] : (dataSets.length ? dataSets[dataSets.length - 1] : (r.recordset || []))
     /* 存储过程返回多个记录集时，之前只留下最后一个，前几段结果直接丢掉 */
     const multi: QueryResult['resultSets'] = dataSets.length > 1
-      ? dataSets.map(s => ({ sql: sqlText, result: makeResult(s, t0, { maxRows: cap, homogeneous: true, columnTypes: typesOfRecordset(s) }) }))
+      ? dataSets.map(s => {
+          const ct = typesOfRecordset(s)
+          return { sql: sqlText, result: makeResult(normalizeNaiveTemporalRows(s, ct), t0, { maxRows: cap, homogeneous: true, columnTypes: ct }) }
+        })
       : undefined
     if (rows && rows.length) {
-      const one = makeResult(rows, t0, { maxRows: cap, homogeneous: true, columnTypes: typesOfRecordset(rows) })
+      const ct = typesOfRecordset(rows)
+      const one = makeResult(normalizeNaiveTemporalRows(rows, ct), t0, { maxRows: cap, homogeneous: true, columnTypes: ct })
       return multi ? { ...one, resultSets: multi } : one
     }
     const affected = r.rowsAffected?.reduce((a: number, b: number) => a + b, 0) ?? 0
@@ -644,6 +649,16 @@ export class MSSqlAdapter extends BaseAdapter {
     // 显式排序补主键 tiebreaker；无主键用 ORDER BY (SELECT NULL) 满足 OFFSET/FETCH
     const rowsTask = (async () => {
       const pk = await this.pkOf(opts.database, opts.table)
+      // F-13：无主键时用全部可排序列兜底，避免并列排序键跨页重复/漏行
+      let tie: string[] = pk
+      if (!pk.length) {
+        try {
+          const meta = await this.tableMeta(opts.database, opts.table)
+          tie = (meta.columns || [])
+            .filter(c => !/^(text|ntext|image|xml|geometry|geography|hierarchyid|sql_variant)\b/i.test(String(c.type || '')))
+            .map(c => c.name).filter(Boolean)
+        } catch (e) { log.warn('mssql', e); /* ignore */ }
+      }
       let sqlText = ''
       if (offset >= DEEP_OFFSET) {
         sqlText = deferredJoinSql({
@@ -652,7 +667,7 @@ export class MSSqlAdapter extends BaseAdapter {
         }) || ''
       }
       if (!sqlText) {
-        const sortSql = stableOrderBySql(sortKeys(opts), pk, s => bracketIdent(s)) || ' ORDER BY (SELECT NULL)'
+        const sortSql = stableOrderBySql(sortKeys(opts), pk, s => bracketIdent(s), tie) || ' ORDER BY (SELECT NULL)'
         sqlText = `SELECT * FROM ${full}${whereSql}${sortSql} OFFSET ${offset} ROWS FETCH NEXT ${pageSize} ROWS ONLY`
       }
       const req = this.req()
@@ -691,7 +706,10 @@ export class MSSqlAdapter extends BaseAdapter {
       })
       totalEstimated = false
     }
-    const res = makeResult(r.recordset, t0, { maxRows: Math.max(this.maxRowsLimit, pageSize) })
+    const res = makeResult(normalizeNaiveTemporalRows(r.recordset, typesOfRecordset(r.recordset)), t0, {
+      maxRows: Math.max(this.maxRowsLimit, pageSize),
+      columnTypes: typesOfRecordset(r.recordset)
+    })
     return { ...res, total, totalEstimated }
   }
 
@@ -707,11 +725,31 @@ export class MSSqlAdapter extends BaseAdapter {
     catch (e: any) { return { ok: false, message: e.message } }
   }
 
+  /**
+   * M-01：按主键定位行的安全闸。
+   * 无主键表用「第一列」拼 WHERE 会一次改写/删除多行（状态栏还报「已应用 1 处」）；
+   * 渲染层已阻止这种编辑，这里再在 API 层兜底：无主键直接拒绝，键必须覆盖全部主键列。
+   */
+  private async keyGuard(database: string, table: string, key: RowKey): Promise<string | null> {
+    const pk = await this.pkOf(database, table)
+    if (!pk.length) {
+      return bi('该表没有主键，无法安全定位行；请在表设计器中设置主键后再编辑', 'This table has no primary key; cannot locate a row safely. Set a primary key in the table designer first')
+    }
+    const keyNames = Object.keys(key || {}).map(k => k.toLowerCase())
+    const missing = pk.filter(k => !keyNames.includes(k.toLowerCase()))
+    if (missing.length) {
+      return bi(`定位条件缺少主键列：${missing.join(', ')}`, `Row key is missing primary key column(s): ${missing.join(', ')}`)
+    }
+    return null
+  }
+
   async updateFresh(database: string, table: string, key: RowKey, row: Record<string, any>) {
     const keys = Object.keys(row)
     const kk = Object.keys(key)
     if (!keys.length) return { ok: false, message: bi('没有可更新的字段', 'No updatable columns') }
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
+    const guard = await this.keyGuard(database, table, key)
+    if (guard) return { ok: false, message: guard }
     const [schema, name] = this.split(table)
     const full = `${bracketIdent(database)}.${bracketIdent(schema)}.${bracketIdent(name)}`
     const req = this.req()
@@ -728,6 +766,8 @@ export class MSSqlAdapter extends BaseAdapter {
   async removeFresh(database: string, table: string, key: RowKey) {
     const kk = Object.keys(key)
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行', 'Missing primary key; cannot locate the row') }
+    const guard = await this.keyGuard(database, table, key)
+    if (guard) return { ok: false, message: guard }
     const [schema, name] = this.split(table)
     const full = `${bracketIdent(database)}.${bracketIdent(schema)}.${bracketIdent(name)}`
     const req = this.req()
@@ -801,12 +841,41 @@ export class MSSqlAdapter extends BaseAdapter {
     const [schema, name] = this.split(table)
     const q = (s: string) => bracketIdent(s)
     const full = `${q(database)}.${q(schema)}.${q(name)}`
+    const pool = this.metaPool()
+    if (!pool) throw new Error(bi('连接未建立', 'Not connected'))
+    // M-07：先查表上各列的默认值约束名——改列类型/删列前必须先 DROP CONSTRAINT
+    const dfRows = await this.req()
+      .input('s', sql.NVarChar, schema).input('t', sql.NVarChar, name)
+      .query<any>(`SELECT dc.name AS df, c.name AS col
+                   FROM ${q(database)}.sys.default_constraints dc
+                   JOIN ${q(database)}.sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+                   JOIN ${q(database)}.sys.tables tb ON tb.object_id = dc.parent_object_id
+                   JOIN ${q(database)}.sys.schemas s ON s.schema_id = tb.schema_id
+                   WHERE s.name = @s AND tb.name = @t`)
+      .catch(e => { log.warn('mssql', e); return { recordset: [] as any[] } })
+    const dfByCol = new Map<string, string>()
+    for (const r of (dfRows.recordset || [])) dfByCol.set(String(r.col), String(r.df))
     const stmts: string[] = []
-    for (const col of plan.drop) stmts.push(`ALTER TABLE ${full} DROP COLUMN ${q(col)}`)
+    for (const col of plan.drop) {
+      const df = dfByCol.get(col)
+      if (df) stmts.push(`ALTER TABLE ${full} DROP CONSTRAINT ${q(df)}`)
+      stmts.push(`ALTER TABLE ${full} DROP COLUMN ${q(col)}`)
+    }
     for (const c of plan.add) stmts.push(`ALTER TABLE ${full} ADD ${columnDdl(c, { quote: q, identity: 'mssql' })}`)
     for (const c of plan.modify) {
+      const oldName = c.oldName || c.name
+      const df = dfByCol.get(oldName) || dfByCol.get(c.name)
+      if (df) stmts.push(`ALTER TABLE ${full} DROP CONSTRAINT ${q(df)}`)
       if (c.oldName && c.oldName !== c.name) stmts.push(`EXEC sp_rename ${sql_quote(`${schema}.${name}.${c.oldName}`)}, ${sql_quote(c.name)}, 'COLUMN'`)
-      stmts.push(`ALTER TABLE ${full} ALTER COLUMN ${q(c.name)} ${c.type} ${c.nullable ? 'NULL' : 'NOT NULL'}`)
+      // M-08：modify 与 add 共用 safeColumnType（支持 NVARCHAR(MAX)/VARBINARY(MAX)，拦截分号注入）
+      const type = safeColumnType(c.type || 'VARCHAR(255)')
+      stmts.push(`ALTER TABLE ${full} ALTER COLUMN ${q(c.name)} ${type} ${c.nullable ? 'NULL' : 'NOT NULL'}`)
+      // M-08：默认值可修改：删旧约束后按新值重建；传空表示移除默认值
+      if (c.defaultValue != null && String(c.defaultValue).trim() !== '') {
+        const def = safeDefault(String(c.defaultValue))
+        const cname = `DF_${name}_${c.name}`.slice(0, 120)
+        stmts.push(`ALTER TABLE ${full} ADD CONSTRAINT ${q(cname)} DEFAULT ${def} FOR ${q(c.name)}`)
+      }
     }
     if (plan.primaryKey) {
       const current = await this.tableMetaFresh(database, table)
@@ -824,7 +893,19 @@ export class MSSqlAdapter extends BaseAdapter {
         if (next.length) stmts.push(`ALTER TABLE ${full} ADD CONSTRAINT ${q('PK_' + name)} PRIMARY KEY (${next.map(q).join(', ')})`)
       }
     }
-    for (const s of stmts) await this.run(s)
+    // M-06：整批 DDL 放进事务，任一步失败回滚，表不会停在「主键已删未建」的中间态
+    const tx = new sql.Transaction(pool)
+    try {
+      await tx.begin()
+      for (const s of stmts) {
+        this.noteSql(s)
+        await new sql.Request(tx).query(s)
+      }
+      await tx.commit()
+    } catch (e) {
+      try { await tx.rollback() } catch (e2) { log.warn('mssql', e2); /* ignore */ }
+      throw e
+    }
     return stmts
   }
 
@@ -1067,6 +1148,9 @@ export class MSSqlAdapter extends BaseAdapter {
     if (typeof v === 'number') return Number.isInteger(v) ? sql.Int : sql.Float
     if (typeof v === 'boolean') return sql.Bit
     if (v instanceof Date) return sql.DateTime2
+    // M-02：norm() 会把带偏移 ISO 串转成 Date，类型推断必须与 norm 一致；
+    // 旧实现推断成 NVarChar 却传入 Date → 「Validation failed for parameter 'v0'. Invalid string.」
+    if (typeof v === 'string' && isTzAwareIso(v)) return sql.DateTimeOffset
     if (Buffer.isBuffer(v) || (v && typeof v === 'object' && v.__binary)) return sql.VarBinary(sql.MAX)
     return sql.NVarChar
   }

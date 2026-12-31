@@ -7,9 +7,10 @@ import type {
   ColumnDef, TableDesignPlan, IndexMeta, ForeignKeyMeta, DbUser, ServerStatusItem, CheckConstraint, PartitionInfo, DependencyInfo, ObjectDependency, TableProperties
 } from '../../shared/types'
 import { bi } from '../../shared/i18n'
-import { normalizeFkAction, assertSingleSqlFragment, affectedResult, isTzAwareIso, propNum as num, propDateText as dt } from '../../shared/batchM'
+import { normalizeFkAction, assertSingleSqlFragment, affectedResult, isTzAwareIso, propNum as num, propDateText as dt, dedupeColumnNames } from '../../shared/batchM'
 import { safePageWindow } from '../../shared/security'
 import { stableOrderBySql } from '../../shared/batchL'
+import { validateMysqlRow } from './mysqlValidate'
 
 const SYSTEM_DBS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys'])
 
@@ -678,7 +679,7 @@ export class MysqlAdapter extends BaseAdapter {
           maxRows: Number.MAX_SAFE_INTEGER, columnTypes: fieldTypes,
           columns: columns.length ? columns : undefined, sanitized: true
         })
-        if (!r.columns.length && columns.length) { r.columns = columns; r.columnTypes = fieldTypes }
+        if (!r.columns.length && columns.length) { r.columns = dedupeColumnNames(columns); r.columnTypes = fieldTypes }
         r.durationMs = Date.now() - t0
         sets.push({ sql, result: r })
       }
@@ -709,7 +710,9 @@ export class MysqlAdapter extends BaseAdapter {
           first.durationMs = elapsed
           first.truncated = truncated
           first.hasMore = false
-          first.resultSets = sets
+          // F-04：sets[0].result === first，直接挂上去会形成自引用环，
+          // 渲染层 packResult 递归打包时栈溢出（RangeError: Maximum call stack size exceeded）
+          first.resultSets = sets.filter(s => s.result !== first)
           if (streamCancelled) {
             first.partial = true
             first.info = bi(`已停止：显示已取回的 ${total} 行`, `Stopped: showing ${total} row(s) fetched so far`)
@@ -729,7 +732,7 @@ export class MysqlAdapter extends BaseAdapter {
               t0, { maxRows: Number.MAX_SAFE_INTEGER, columnTypes: fieldTypes, sanitized: true })
         // SELECT 命中 0 行时 mysql2 不发 result 事件，makeResult 从行里推不出列名，
         // 结果只剩 id/# 两列，用户看不到表结构也无法追加记录；这里把 fields 事件里的列名补回去
-        if (!res.columns.length && columns.length) { res.columns = columns; res.columnTypes = fieldTypes }
+        if (!res.columns.length && columns.length) { res.columns = dedupeColumnNames(columns); res.columnTypes = fieldTypes }
         res.truncated = truncated
         if (streamCancelled) {
           res.partial = true
@@ -828,7 +831,7 @@ export class MysqlAdapter extends BaseAdapter {
     // L11：浅页也定序——无显式排序按主键序，显式排序补主键 tiebreaker，翻页不重复/漏行；
     // 主键走 tableMeta 缓存。深分页延迟关联同理（perf 内层已补 tiebreaker）。
     const rowsSql = async (): Promise<string> => {
-      const pk = await this.pkForPage(opts.database, opts.table)
+      const { pk, tie } = await this.pageSortCols(opts.database, opts.table)
       if (offset >= DEEP_OFFSET) {
         const dj = deferredJoinSql({
           tableRef: table, pkCols: pk, whereSql, sorts: sortKeys(opts),
@@ -836,7 +839,7 @@ export class MysqlAdapter extends BaseAdapter {
         })
         if (dj) return dj
       }
-      const sortSql = stableOrderBySql(sortKeys(opts), pk, s => quoteIdent(s, '`'))
+      const sortSql = stableOrderBySql(sortKeys(opts), pk, s => quoteIdent(s, '`'), tie)
       return `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${pageSize} OFFSET ${offset}`
     }
     // 计数与取页并行（池上两条连接）：原串行 COUNT 全表扫完才取页，
@@ -872,9 +875,20 @@ export class MysqlAdapter extends BaseAdapter {
     return { ...res, total, totalEstimated }
   }
 
+  /** F-01：写入前按表结构做客户端校验；元数据读不到时跳过，让数据库自己报错 */
+  private async checkRowValues(database: string, table: string, row: Record<string, any>): Promise<string | null> {
+    try {
+      const meta = await this.tableMeta(database, table)
+      if (!meta?.columns?.length) return null
+      return validateMysqlRow(row, meta.columns)
+    } catch (e) { log.warn('mysql', e); return null }
+  }
+
   async insertFresh(database: string, table: string, row: Record<string, any>) {
     const keys = Object.keys(row)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
+    const invalid = await this.checkRowValues(database, table, row)
+    if (invalid) return { ok: false, message: invalid }
     const sql = `INSERT INTO ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} (${keys.map(k => quoteIdent(k, '`')).join(',')}) VALUES (${keys.map(() => '?').join(',')})`
     try {
       const [r] = await this.exec(sql, keys.map(k => this.norm(row[k])))
@@ -887,6 +901,8 @@ export class MysqlAdapter extends BaseAdapter {
     if (!keys.length) return { ok: false, message: bi('没有可更新的字段', 'No updatable columns') }
     const kk = Object.keys(key)
     if (!kk.length) return { ok: false, message: bi('缺少主键，无法定位行（请先在表设计器中设置主键）', 'Missing primary key; cannot locate the row (set a primary key in the table designer first)') }
+    const invalid = await this.checkRowValues(database, table, row)
+    if (invalid) return { ok: false, message: invalid }
     const sets = keys.map(k => `${quoteIdent(k, '`')} = ?`).join(', ')
     const cond = kk.map(k => `${quoteIdent(k, '`')} <=> ?`).join(' AND ')
     const sql = `UPDATE ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} SET ${sets} WHERE ${cond}`
@@ -902,9 +918,61 @@ export class MysqlAdapter extends BaseAdapter {
     const cond = kk.map(k => `${quoteIdent(k, '`')} <=> ?`).join(' AND ')
     const sql = `DELETE FROM ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} WHERE ${cond}`
     try {
+      // X-01：删除前查外键级联，删除后把连带删除的子行数写进提示，不再静默连带删除
+      const cascade = await this.cascadeChildCounts(database, table, key).catch(e => { log.warn('mysql', e); return null })
       const [r] = await this.exec(sql, kk.map(k => this.norm(key[k])))
-      return affectedResult((r as ResultSetHeader).affectedRows, 'remove', bi)
+      const affected = (r as ResultSetHeader).affectedRows
+      if (cascade && cascade.total > 0 && affected > 0) {
+        return {
+          ok: true,
+          message: bi(
+            `已删除 ${affected} 行（级联删除子记录 ${cascade.total} 行：${cascade.parts}）`,
+            `Deleted ${affected} row(s) (cascade-deleted ${cascade.total} child row(s): ${cascade.parts})`
+          )
+        }
+      }
+      return affectedResult(affected, 'remove', bi)
     } catch (e: any) { return { ok: false, message: e.message } }
+  }
+
+  /**
+   * X-01：找出 ON DELETE CASCADE 引用本表的外键，并按当前删除行的键值统计会被连带删除的子行数。
+   * 元数据读不到/键列不匹配时返回 null（不影响删除本身）。
+   */
+  private async cascadeChildCounts(database: string, table: string, key: RowKey): Promise<{ total: number; parts: string } | null> {
+    const [fks] = await this.exec(
+      `SELECT KCU.CONSTRAINT_NAME AS cname, KCU.TABLE_NAME AS child, KCU.COLUMN_NAME AS child_col,
+              KCU.REFERENCED_COLUMN_NAME AS parent_col
+       FROM information_schema.KEY_COLUMN_USAGE KCU
+       JOIN information_schema.REFERENTIAL_CONSTRAINTS RC
+         ON RC.CONSTRAINT_SCHEMA = KCU.CONSTRAINT_SCHEMA AND RC.CONSTRAINT_NAME = KCU.CONSTRAINT_NAME
+       WHERE KCU.REFERENCED_TABLE_SCHEMA = ? AND KCU.REFERENCED_TABLE_NAME = ?
+         AND RC.DELETE_RULE = 'CASCADE'
+       ORDER BY KCU.CONSTRAINT_NAME, KCU.ORDINAL_POSITION`,
+      [database, table]
+    )
+    const list = (fks as any[]) || []
+    if (!list.length) return null
+    const groups = new Map<string, { child: string; pairs: Array<{ childCol: string; parentCol: string }> }>()
+    for (const f of list) {
+      const id = `${f.cname}\0${f.child}`
+      if (!groups.has(id)) groups.set(id, { child: String(f.child), pairs: [] })
+      groups.get(id)!.pairs.push({ childCol: String(f.child_col), parentCol: String(f.parent_col) })
+    }
+    let total = 0
+    const parts: string[] = []
+    for (const g of groups.values()) {
+      if (g.pairs.some(p => key[p.parentCol] === undefined)) continue
+      const where = g.pairs.map(p => `${quoteIdent(p.childCol, '`')} <=> ?`).join(' AND ')
+      const params = g.pairs.map(p => this.norm(key[p.parentCol]))
+      const [cr] = await this.exec(
+        `SELECT COUNT(*) AS c FROM ${quoteIdent(database, '`')}.${quoteIdent(g.child, '`')} WHERE ${where}`,
+        params
+      )
+      const n = Number((cr as any[])[0]?.c || 0)
+      if (n > 0) { total += n; parts.push(`${g.child} ${n}`) }
+    }
+    return total > 0 ? { total, parts: parts.join('，') } : null
   }
 
   async cancel(): Promise<void> {
@@ -934,6 +1002,16 @@ export class MysqlAdapter extends BaseAdapter {
     const keys: string[] = []
     for (const r of rows) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k)
     if (!keys.length) return { ok: false, message: bi('没有可插入的字段', 'No insertable columns') }
+    // F-01：批量导入/同步同样先做客户端校验，避免非严格模式下整批静默截断
+    try {
+      const meta = await this.tableMeta(database, table)
+      if (meta?.columns?.length) {
+        for (let i = 0; i < rows.length; i++) {
+          const invalid = validateMysqlRow(rows[i], meta.columns)
+          if (invalid) return { ok: false, message: bi(`第 ${i + 1} 行：`, `Row ${i + 1}: `) + invalid }
+        }
+      }
+    } catch (e) { log.warn('mysql', e) }
     const chunkSize = Math.max(1, Math.min(500, Math.floor(2000 / keys.length)))
     const prefix = `INSERT INTO ${quoteIdent(database, '`')}.${quoteIdent(table, '`')} (${keys.map(k => quoteIdent(k, '`')).join(',')}) VALUES `
     let inserted = 0
@@ -961,6 +1039,14 @@ export class MysqlAdapter extends BaseAdapter {
   // ——— 索引 / 外键 / 服务器信息 ———
   async createIndexFresh(database: string, table: string, index: IndexMeta): Promise<string> {
     const q = (s: string) => quoteIdent(s, '`')
+    // F-07：primary:true 之前被静默忽略，建出普通非唯一索引却提示「索引已创建」。
+    // MySQL 主键只能通过 ALTER TABLE ... ADD PRIMARY KEY 创建，名称固定 PRIMARY。
+    if (index.primary) {
+      if (!index.columns?.length) throw new Error(bi('主键索引至少需要一列', 'Primary key requires at least one column'))
+      const sql = `ALTER TABLE ${q(database)}.${q(table)} ADD PRIMARY KEY (${index.columns.map(q).join(', ')})`
+      await this.exec(sql)
+      return sql
+    }
     const sql = `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${q(index.name)} ON ${q(database)}.${q(table)} (${index.columns.map(q).join(', ')})`
     await this.exec(sql)
     return sql
@@ -1239,6 +1325,9 @@ export class MysqlAdapter extends BaseAdapter {
     if (typeof v === 'string') {
       if (isTzAwareIso(v)) return new Date(v) // M12：naive ISO 文本不误转
     }
+    // F-02：JSON 列读回是 object/array，回写时 mysql2 会把它序列化成 [object Object]；
+    // 对象统一 JSON.stringify（Date / Buffer / 二进制结构除外）。
+    if (v !== null && typeof v === 'object' && !(v instanceof Date) && !Buffer.isBuffer(v)) return JSON.stringify(v)
     return v
   }
 }

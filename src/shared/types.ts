@@ -1037,8 +1037,8 @@ export interface IpcApi {
     connect(id: string): Promise<{ ok: boolean; message: string }>
     disconnect(id: string): Promise<void>
     connectedIds(): Promise<string[]>
-    /** 导出连接时按需取回真实凭证（常规列表只返回掩码） */
-    secrets(ids: string[]): Promise<ConnectionConfig[]>
+    /** 导出连接时按需取回真实凭证（常规列表只返回掩码；W-09 主进程确认取消返回 null） */
+    secrets(ids: string[]): Promise<ConnectionConfig[] | null>
   }
   // 元数据
   meta: {

@@ -77,11 +77,16 @@ export function mongoFilterValues(value: string): unknown[] {
   return out
 }
 
-/** 外键动作白名单（M8）：枚举字段绝不原样拼接；非法值回 ''（不生成子句） */
+/** 外键动作白名单（M8/F-12）：枚举字段绝不原样拼接；空值返回 ''，非法值直接报错，不静默丢子句 */
 export function normalizeFkAction(value: unknown, dialect?: string): string {
-  const v = String(value || '').trim().toUpperCase().replace(/\s+/g, ' ')
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  // MSSQL 目录视图返回 NO_ACTION / SET_NULL / SET_DEFAULT（下划线），统一成空格再比对
+  const v = raw.toUpperCase().replace(/[_\s]+/g, ' ')
   const allowed = new Set(['CASCADE', 'SET NULL', 'SET DEFAULT', 'NO ACTION', 'RESTRICT'])
-  if (!allowed.has(v)) return ''
+  if (!allowed.has(v)) {
+    throw new Error(`外键动作不合法：${raw}（仅支持 CASCADE / SET NULL / SET DEFAULT / NO ACTION / RESTRICT）`)
+  }
   // SQL Server 不支持 RESTRICT，写进去必语法错；等价语义是 NO ACTION
   if ((dialect === 'mssql' || dialect === 'sqlserver') && v === 'RESTRICT') return 'NO ACTION'
   return v

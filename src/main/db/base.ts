@@ -16,7 +16,7 @@ import { dedupeColumnNames, unionColumns, isoWithLocalOffset, ringPush } from '.
 import { AsyncLocalStorage } from 'node:async_hooks'
 
 /** 查询执行选项：paged = 查询窗口离散分页取一页（offset + limit=每页行数） */
-export interface QueryExecOptions { paged?: boolean; offset?: number; limit?: number; timeoutMs?: number; capRows?: boolean }
+export interface QueryExecOptions { paged?: boolean; offset?: number; limit?: number; timeoutMs?: number; capRows?: boolean; continueOnError?: boolean }
 
 /**
  * 适配器角色（P2-3 连接池放大修复）：
@@ -273,6 +273,19 @@ export abstract class BaseAdapter {
   /** 深分页取主键（走 tableMeta 缓存，零额外往返）；失败回落直查 */
   protected async pkForPage(database: string, table: string): Promise<string[]> {
     try { return (await this.tableMeta(database, table)).primaryKeys || [] } catch { return [] }
+  }
+
+  /**
+   * F-13：分页稳定排序键：主键优先；无主键表/视图用全部列做 tiebreaker，
+   * 否则排序值并列时跨页顺序不稳定，会重复/漏行。
+   */
+  protected async pageSortCols(database: string, table: string): Promise<{ pk: string[]; tie: string[] }> {
+    try {
+      const meta = await this.tableMeta(database, table)
+      const pk = meta.primaryKeys || []
+      const cols = (meta.columns || []).map(c => c.name).filter(Boolean)
+      return { pk, tie: pk.length ? pk : cols }
+    } catch { return { pk: [], tie: [] } }
   }
 
   async query(sql: string, database?: string, opts?: QueryExecOptions): Promise<QueryResult> {
@@ -678,18 +691,104 @@ export function pgTriggerTimingEvent(tgtype: number): { timing: string; event: s
   return { timing, event: events.join(' OR ') }
 }
 
-/** 把字段定义转成 DDL 片段（通用实现，方言差异由 quote / 自增语法参数控制） */
-/** 字段类型白名单：只允许 字母开头 + 可选 (数字[,数字]) + 可选 unsigned 等后缀，防止 DDL 注入 */
-function safeColumnType(t: string): string {
+/**
+ * M-04：字段类型校验：支持多词类型（DOUBLE PRECISION / timestamp with time zone）、
+ * 下划线类型（sql_variant）、括号参数（DECIMAL(18,4) / NVARCHAR(MAX) / enum('a','b')）与
+ * 括号后的修饰词（int(11) unsigned）。只允许类型定义字符，拒绝分号/注释/顶层逗号/括号外引号/
+ * 危险关键字；非法直接报错，不再静默降级成 VARCHAR(255)。
+ */
+export function safeColumnType(t: string): string {
   const s = String(t || '').trim()
-  if (/^[A-Za-z][A-Za-z0-9 ]*(\(\s*\d+\s*(,\s*\d+\s*)?\))?$/i.test(s)) return s
-  return 'VARCHAR(255)'
+  const fail = (): never => { throw new Error(bi(`字段类型不合法：${s || '(空)'}`, `Invalid column type: ${s || '(empty)'}`)) }
+  if (!/^[A-Za-z]/.test(s) || !/^[A-Za-z0-9_ ,()'"]+$/.test(s)) fail()
+  let depth = 0
+  let quote = ''
+  let top = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (quote) {
+      if (ch === quote) { if (s[i + 1] === quote) { i++; continue } quote = '' }
+      continue
+    }
+    if (ch === "'" || ch === '"') { if (depth === 0) fail(); quote = ch; continue }
+    if (ch === '(') { depth++; if (depth > 4) fail(); continue }
+    if (ch === ')') { depth--; if (depth < 0) fail(); continue }
+    if (ch === ',' && depth === 0) fail()
+    if (depth === 0) top += ch
+  }
+  if (depth !== 0 || quote) fail()
+  // 顶层词只允许类型名与修饰词，拦截借类型串塞约束/默认值
+  const bad = /\b(?:default|primary|key|unique|check|references|constraint|null|not|identity|auto_increment|comment|collate|on|update|delete|cascade|drop|alter|create|insert|select)\b/i
+  if (bad.test(top)) fail()
+  return s
 }
-/** 默认值只允许字面量（数字、引号字符串、NULL、CURRENT_TIMESTAMP 等），拒绝分号与注释 */
-function safeDefault(v: string): string {
-  const s = String(v).trim()
-  if (/^(NULL|TRUE|FALSE|CURRENT_TIMESTAMP(\(\))?|CURRENT_DATE|CURRENT_TIME|-?\d+(\.\d+)?|'(?:[^']|'')*'|"(?:[^"]|"")*")$/i.test(s)) return s
-  return ''
+/**
+ * M-05：默认值白名单：字面量（数字/字符串/N'x'）、NULL/TRUE/FALSE、
+ * 常见函数默认值（CURRENT_TIMESTAMP / GETDATE / SYSDATETIME / NEWID / NOW / UUID…）、
+ * 以及 MSSQL 元数据里带外层括号的形式 ((0)) / (getdate())。
+ * 含分号/注释等危险内容直接报错，不再静默丢弃。
+ */
+export function safeDefault(v: string): string {
+  const raw = String(v).trim()
+  if (!raw) return ''
+  // 引号内的分号是字面量内容（'a;b' 合法）；引号外的分号/注释/空字节一律拒绝
+  if (hasDefaultDelimiter(raw)) {
+    throw new Error(bi(`默认值不合法（不允许分号或注释）：${raw}`, `Invalid default value (semicolons/comments are not allowed): ${raw}`))
+  }
+  // 去掉冗余外层括号：MSSQL 元数据默认值是 ((0)) / (getdate()) / ('ok')
+  let inner = raw
+  for (let depth = 0; depth < 8; depth++) {
+    if (inner.startsWith('(') && inner.endsWith(')')) {
+      const body = inner.slice(1, -1).trim()
+      if (balancedParens(body)) { inner = body; continue }
+    }
+    break
+  }
+  const isNum = /^-?\d+(?:\.\d+)?$/.test(inner)
+  const isWord = /^(?:NULL|TRUE|FALSE)$/i.test(inner)
+  const isStr = /^(?:N)?'(?:[^']|'')*'$/.test(inner) || /^"(?:[^"]|"")*"$/.test(inner)
+  const isFn = /^(?:CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|UTC_TIMESTAMP|UTC_DATE|UTC_TIME|CURDATE|CURTIME|LOCALTIME|LOCALTIMESTAMP|NOW|GETDATE|GETUTCDATE|SYSDATETIME|SYSUTCDATETIME|SYSDATETIMEOFFSET|NEWID|NEWSEQUENTIALID|UUID|GEN_RANDOM_UUID|RANDOM|RAND|CURRENT_USER|SESSION_USER|USER|DATABASE|SCHEMA)\s*(?:\(\s*(?:\d+)?\s*\))?$/i.test(inner)
+  if (isNum || isWord || isStr || isFn) return inner
+  throw new Error(bi(`默认值不合法：${raw}`, `Invalid default value: ${raw}`))
+}
+/** 引号外是否存在分号/注释/空字节 */
+function hasDefaultDelimiter(s: string): boolean {
+  let quote = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (quote) {
+      if (ch === quote) {
+        if (s[i + 1] === quote) { i++; continue }
+        quote = ''
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === ';' || ch === '\0') return true
+    if (ch === '-' && s[i + 1] === '-') return true
+    if (ch === '/' && s[i + 1] === '*') return true
+    if (ch === '*' && s[i + 1] === '/') return true
+  }
+  return false
+}
+/** 括号是否成对且不跨越引号 */
+function balancedParens(s: string): boolean {
+  let depth = 0
+  let quote = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (quote) {
+      if (ch === quote) {
+        if (s[i + 1] === quote) { i++; continue }
+        quote = ''
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === '(') depth++
+    else if (ch === ')') { depth--; if (depth < 0) return false }
+  }
+  return depth === 0 && !quote
 }
 
 export function columnDdl(c: ColumnDef, opts: { quote: (s: string) => string; identity?: 'mysql' | 'mssql' | 'none'; comment?: boolean }): string {
@@ -890,7 +989,8 @@ export function makeResult(rows: any[], startedAt: number, opts: { maxRows?: num
   return {
     // 允许调用方显式给列头。Redis GET nil 这类空结果需要保留表头，
     // 才能渲染成「带列的空网格」而不是退化成 Query Info 提示。
-    columns: opts.columns ?? columnsOf(kept),
+    // F-14：列头统一去重（dup, dup_2），与 arrayRowsToObjects 的键名一致，避免幽灵列
+    columns: opts.columns ? dedupeColumnNames(opts.columns) : columnsOf(kept),
     rows: kept,
     rowCount: kept.length,
     affectedRows: opts.affectedRows,

@@ -21,6 +21,7 @@ import { readBackupBody } from './services/nb3'
 import { listBackups, backupPath, readBackup, deleteBackup, revealBackupDir, nextBackupName, dedupeBackupName, renameBackup, duplicateBackup, copyBackupTo } from './services/backup'
 import { detectTools, physicalBackup } from './services/physical'
 import { inspectTableFileAsync } from './services/tabular'
+import { sqlLiteral } from './services/valueLiteral'
 import type {
   ConnectionConfig, QueryResult, HistoryEntry, AppSettings, DataQueryOptions, JobConfig,
   ColumnDef, TableDesignPlan, GeneratorConfig, GeneratorProfile,
@@ -618,10 +619,28 @@ function registerIpc(): void {
   })
   handle('connections:connectedIds', () => [...adapters.keys()])
   // 导出连接：仅在用户显式导出时给真实凭证（列表接口只给掩码）
-  handle('connections:secrets', (e, ids: string[]) => {
+  // W-09：主进程二次确认后才发放明文凭证；取消返回 null（渲染层据此中止导出）
+  handle('connections:secrets', async (e, ids: string[]) => {
     requireOwn(e)
-    const want = new Set(Array.isArray(ids) ? ids : [])
-    return store.listConnections().filter(c => want.has(c.id))
+    const want = new Set((Array.isArray(ids) ? ids : []).filter(x => typeof x === 'string'))
+    const list = store.listConnections().filter(c => want.has(c.id))
+    if (!list.length) return []
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const opts: Electron.MessageBoxOptions = {
+      type: 'warning',
+      title: bi('导出连接凭证', 'Export connection credentials'),
+      message: bi(`即将导出 ${list.length} 个连接的明文凭证（含密码）`,
+        `About to export plaintext credentials for ${list.length} connection(s), including passwords`),
+      detail: bi('导出文件将包含可直接登录数据库的密码与 SSH 口令，请妥善保管；仅在确认是你本人操作时继续。',
+        'The export file will contain database passwords and SSH credentials that can log in directly. Keep it safe and continue only if this is your own action.'),
+      buttons: [bi('继续导出', 'Continue export'), bi('取消', 'Cancel')],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true
+    }
+    const r = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+    if (r.response !== 0) return null
+    return list
   })
 
   // ---------- 元数据 ----------
@@ -689,8 +708,10 @@ function registerIpc(): void {
       if (conn?.type !== 'mysql' && conn?.type !== 'mariadb')
         return { ok: false, message: bi('当前数据库类型不支持编辑数据库属性', 'Editing database properties is not supported for this database type') }
       const ad = await ensureConnected(id)
+      // F-15/W-07：原实现只把单引号翻倍，反斜杠可逃逸（MySQL 默认 NO_BACKSLASH_ESCAPES=OFF）；
+      // 改为按 MySQL 方言转义字面量（同时处理反斜杠与单引号），不再手写拼接。
       const info = await ad.query(
-        `SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '${database.replace(/'/g, "''")}'`
+        `SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ${sqlLiteral(String(database ?? ''), 'mysql')}`
       )
       const cs = await ad.query('SHOW CHARACTER SET')
       const co = await ad.query('SHOW COLLATION')
@@ -801,6 +822,16 @@ function registerIpc(): void {
   // ---------- 查询 ----------
   handle('query:run', packOut(async (e, id: string, sql: string, database?: string, runId?: string, tabId?: string, continueOnError?: boolean, pageSize?: number) => {
     requireOwn(e)
+    // W-12：入口严格校验参数类型，不再静默强转或抛裸 TypeError
+    if (typeof id !== 'string' || !id) throw userError(bi('参数「连接 ID」必须是字符串', 'Argument "connection id" must be a string'))
+    if (typeof sql !== 'string') throw userError(bi('参数「SQL」必须是字符串', 'Argument "sql" must be a string'))
+    if (database != null && typeof database !== 'string') throw userError(bi('参数「数据库」必须是字符串', 'Argument "database" must be a string'))
+    if (runId != null && typeof runId !== 'string') throw userError(bi('参数「runId」必须是字符串', 'Argument "runId" must be a string'))
+    if (tabId != null && typeof tabId !== 'string') throw userError(bi('参数「tabId」必须是字符串', 'Argument "tabId" must be a string'))
+    if (continueOnError != null && typeof continueOnError !== 'boolean') throw userError(bi('参数「遇错继续」必须是布尔值', 'Argument "continueOnError" must be a boolean'))
+    if (pageSize != null && (typeof pageSize !== 'number' || !Number.isInteger(pageSize))) {
+      throw userError(bi('每页行数不合法（只支持 50/100/200/500/1000/5000）', 'Invalid page size (only 50/100/200/500/1000/5000 are supported)'))
+    }
     const cfg = store.listConnections().find(c => c.id === id)
     const started = Date.now()
     // 新执行取代该标签旧 COUNT：生成号递增 + 只取消那一次（P2-4）
@@ -859,15 +890,15 @@ function registerIpc(): void {
     // 非法值直接报错，不再静默回落 100（两处校验口径不一致，调用方拿不到反馈）。
     const firstPageLimit = pageSize == null
       ? normalizeResultPageSize(store.settings().pageSize)
-      : Math.floor(Number(pageSize))
+      : pageSize
     if (!(RESULT_PAGE_SIZES as readonly number[]).includes(firstPageLimit)) {
       throw userError(bi('每页行数不合法（只支持 50/100/200/500/1000/5000）', 'Invalid page size (only 50/100/200/500/1000/5000)'))
     }
     const timeoutMs = currentQueryTimeoutMs()
     const runOne = async (adapter: any, text: string, db?: string, paged = false): Promise<QueryResult> => {
       const opts = paged
-        ? { paged: true, offset: 0, limit: firstPageLimit, timeoutMs, capRows: true }
-        : { timeoutMs, capRows: true }
+        ? { paged: true, offset: 0, limit: firstPageLimit, timeoutMs, capRows: true, continueOnError: !!continueOnError }
+        : { timeoutMs, capRows: true, continueOnError: !!continueOnError }
       if (typeof adapter.queryStream === 'function') {
         // MySQL 流式路径不经 BaseAdapter.query 的超时竞速，这里补一层并取消会话查询
         const run = adapter.queryStream(text, db, onProgress, opts)
@@ -961,7 +992,9 @@ function registerIpc(): void {
       let executed = 0
       /** 遇错继续模式下累计失败条数与首条错误，用于结束摘要（失败语句不会被补成 skipped） */
       let failedCount = 0
-      let firstError = ''
+      // F-03：保存未编码的首条失败原文，最后只做一次 bi()；
+      // 旧实现先 bi() 再塞进外层 bi()，渲染层只解一层，界面残留 \u0001DBI18N\u0001 乱码
+      let firstFail: { no: number; msg: string } | null = null
       const aborted = () => !!runId && cancelledRuns.has(runId)
       /** 停止后剩下的语句补一行「未执行」，用户才知道脚本没跑完 */
       const markSkipped = (from: number) => {
@@ -1052,7 +1085,7 @@ function registerIpc(): void {
           // 「遇错继续」：记下这条失败，不中断循环，也不把后面的语句补成 skipped
           if (continueOnError) {
             failedCount++
-            if (!firstError) firstError = bi(`第 ${i + 1} 条语句执行失败：${msg}`, `Statement #${i + 1} failed: ${msg}`)
+            if (!firstFail) firstFail = { no: i + 1, msg }
             continue
           }
           // 默认遇错即停：前 N-1 条已经提交，保留「部分成功」并把错误随结果返回；
@@ -1066,8 +1099,14 @@ function registerIpc(): void {
       // 遇错继续模式：有失败就汇总成一条红条（信息表里仍有逐条错误），但结果/后续语句照常返回
       const result = sumUp(stoppedAtTop
         ? { stopped: true }
-        : failedCount
-          ? { failed: failedCount, error: bi(`${firstError}；共 ${failedCount} 条失败已跳过`, `${firstError}; ${failedCount} statement(s) failed and skipped`) }
+        : failedCount && firstFail
+          ? {
+              failed: failedCount,
+              error: bi(
+                `第 ${firstFail.no} 条语句执行失败：${firstFail.msg}；共 ${failedCount} 条失败已跳过`,
+                `Statement #${firstFail.no} failed: ${firstFail.msg}; ${failedCount} statement(s) failed and skipped`
+              )
+            }
           : {})
       const finalOutcome = outcomeOf(result)
       writeHistory(finalOutcome.success, result.rowCount, result.durationMs, result.error, result.affectedRows, finalOutcome)

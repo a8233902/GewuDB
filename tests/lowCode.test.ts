@@ -39,14 +39,21 @@ test('16 safePath 符号链接子目录不能带出写入，合法路径不误�
   const base = mkdtempSync(join(tmpdir(), 'gewu-safepath-'))
   const data = join(base, 'data')
   const outside = join(base, 'outside')
-  mkdirSync(data); mkdirSync(outside)
+  mkdirSync(data); mkdirSync(outside); mkdirSync(join(data, 'queries'))
   symlinkSync(outside, join(data, 'link'), 'junction')
+  symlinkSync(outside, join(data, 'queries', 'link'), 'junction')
   const guard = new PathGuard(() => data)
-  // 数据目录内普通新文件放行
-  assert.ok(guard.check(join(data, 'a.sql')).endsWith('a.sql'))
+  // W-09：数据根内只放行用户数据子目录（queries/backups/sql/temp）
+  assert.ok(guard.check(join(data, 'queries', 'a.sql')).endsWith('a.sql'))
+  assert.ok(guard.check(join(data, 'backups', 'x.nb3')).endsWith('x.nb3'))
+  // 数据根根目录与 config/、logs/ 不再放行（主密钥/连接密文/设置不暴露给渲染层）
+  assert.throws(() => guard.check(join(data, 'a.sql')), /禁止访问/)
+  assert.throws(() => guard.check(join(data, 'config', '.key.os')), /禁止访问/)
+  assert.throws(() => guard.check(join(data, 'config', 'settings.json')), /禁止访问/)
+  assert.throws(() => guard.check(join(data, 'logs', 'app.log')), /禁止访问/)
   // 经符号链接子目录写到目录外：字面在内、规范化后在外，必须拒绝
   assert.throws(() => guard.check(join(data, 'link', 'evil.sql')), /禁止访问/)
-  assert.throws(() => guard.check(join(data, 'link', 'sub', 'evil.sql')), /禁止访问/)
+  assert.throws(() => guard.check(join(data, 'queries', 'link', 'evil.sql')), /禁止访问/)
   assert.equal(insideDir(join(data, 'link', 'x'), data), false)
   // 用户对话框授权过的目录外文件放行（含尚未创建的新文件）
   const picked = join(outside, 'picked.sql')

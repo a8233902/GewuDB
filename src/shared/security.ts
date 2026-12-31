@@ -97,17 +97,41 @@ export function safePageWindow(page: unknown, pageSize: unknown): { page: number
 export function neutralizeSpreadsheetFormula(value: string): string {
   const s = String(value)
   if (/^[+-](?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s.trim())) return s
+  // E-03：JSON 文本（对象/数组）不是公式，内部含 "+1" / "=" 等字符也不应被加前缀破坏
+  const t = s.trim()
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+    try { JSON.parse(t); return s } catch { /* 不是合法 JSON，继续按公式规则中和 */ }
+  }
   // L1：前导空白后接公式符同样会被电子表格当公式（" =cmd" / "\t+cmd"），一并中和
   return /^[\u0000-\u0020]*[=+\-@]/.test(s) || /^[\t\r]/.test(s) ? `'${s}` : s
 }
 
-/** H8：历史、命令回显、错误文本里的口令脱敏。只替换口令值，不改普通 SQL。 */
+/**
+ * H8/W-08：唯一的脱敏实现（历史 SQL、命令回显、错误文本、日志都走这里）。
+ * 只替换口令/令牌值，保留主机/库名/SQL 结构供排障；覆盖：
+ * - PEM 私钥块整段遮掉
+ * - 连接串 scheme://user:pass@host 与 scheme://:pass@host（Redis 默认用户）
+ * - Authorization: Bearer/Basic、IDENTIFIED BY、CREATE/ALTER USER ... PASSWORD、SET PASSWORD
+ * - password/passwd/pwd/passphrase/secret/token/api-key 等键值（= 或 :，含 JSON 引号形式）
+ * - sshpass -p <pw>、AUTH <pw>（Redis）、sqlcmd -P <pw>、--password、--uri
+ */
 export function redactSecrets(input: unknown): string {
   let s = String(input ?? '')
-  s = s.replace(/(\bIDENTIFIED\s+BY\s+(?:PASSWORD\s+)?)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;,)]+)/gi, '$1\'******\'')
-  s = s.replace(/(\b(?:CREATE|ALTER)\s+USER\b[^;]*?\bPASSWORD\s*(?:=|TO)?\s*)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;,)]+)/gi, '$1\'******\'')
-  s = s.replace(/(\b(?:password|passwd|pwd|passphrase|secret|token)\s*=\s*)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;,&)]+)/gi, '$1******')
-  s = s.replace(/([a-z][a-z0-9+.-]*:\/\/[^/@\s:]+:)([^/@\s]+)(@)/gi, '$1******$3')
+  s = s.replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g, '***PRIVATE KEY***')
+  // URL 口令：用户名可为空（redis://:pw@host）
+  s = s.replace(/([a-z][a-z0-9+.-]*:\/\/[^/@\s:]*:)([^/@\s]+)(@)/gi, '$1******$3')
+  s = s.replace(/(\b(authorization\s*[:=]\s*)(?:bearer|basic)\s+)\S+/gi, '$1******')
+  s = s.replace(/(\bIDENTIFIED\s+BY\s+(?:PASSWORD\s+)?)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;,)]+)/gi, '$1******')
+  s = s.replace(/(\b(?:CREATE|ALTER)\s+USER\b[^;]*?\bPASSWORD\s*(?:=|TO)?\s*)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;,)]+)/gi, '$1******')
+  // SET PASSWORD = '...' / SET PASSWORD FOR 'u'@'h' = '...'
+  s = s.replace(/(\bSET\s+PASSWORD\b(?:\s+FOR\s+[^\s=;]+)?\s*=?\s*)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;]+)/gi, '$1******')
+  // 键值形式（含 JSON 引号）：password=xxx / "password": "xxx" / token: xxx
+  s = s.replace(/((?:"|')?(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|access[-_]?key|private[-_]?key)(?:"|')?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, '$1******')
+  // sshpass -p <pw>（含 -p'pw' / 前置其他参数）
+  s = s.replace(/(\bsshpass\s+(?:-[A-Za-z]+\s+)*-p\s*)("[^"]*"|'[^']*'|\S+)/gi, '$1******')
+  // Redis AUTH：行首命令（AUTH pw / AUTH user pw）整行参数遮掉；行内大写 AUTH 也遮
+  s = s.replace(/(^|[\r\n;])([ \t]*AUTH[ \t]+)[^\r\n;]+/g, '$1$2******')
+  s = s.replace(/\bAUTH[ \t]+\S+(?:[ \t]+\S+)?/g, 'AUTH ******')
   s = s.replace(/(\s-P\s*)("[^"]*"|'[^']*'|\S+)/g, '$1******')
   s = s.replace(/(--password(?:=|\s+))("[^"]*"|'[^']*'|\S+)/gi, '$1******')
   s = s.replace(/(--uri\s+)(mongodb(?:\+srv)?:\/\/[^\s]+)/gi, (_m, p, uri) => p + redactSecrets(uri))

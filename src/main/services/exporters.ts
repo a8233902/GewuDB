@@ -149,13 +149,13 @@ function neutralizeRow(row: Record<string, any>): Record<string, any> {
   for (const [k, v] of Object.entries(row)) out[k] = typeof v === 'string' ? neutralizeSpreadsheetFormula(v) : v
   return out
 }
-function cleanRow(row: Record<string, any>, keepBinary = false): Record<string, any> {
+function cleanRow(row: Record<string, any>, keepStructured = false): Record<string, any> {
   const out: any = {}
   for (const [k, v] of Object.entries(row)) {
-    // M17：JSON 导出保留 __binary{size,data:base64} 可往返，不写占位文本
-    if (v && typeof v === 'object' && (v as any).__binary) out[k] = keepBinary ? v : binaryText(v)
+    // M17：JSON 导出保留 __binary{size,data:base64} 与嵌套对象可往返，不写占位文本
+    if (v && typeof v === 'object' && (v as any).__binary) out[k] = keepStructured ? v : binaryText(v)
     else if (v instanceof Date) out[k] = v
-    else if (v && typeof v === 'object') out[k] = JSON.stringify(v)
+    else if (v && typeof v === 'object') out[k] = keepStructured ? v : JSON.stringify(v)
     else out[k] = v
   }
   return out
@@ -168,7 +168,9 @@ function cleanRow(row: Record<string, any>, keepBinary = false): Record<string, 
  */
 export function csvCell(v: any): string {
   if (v === null || v === undefined) return ''
-  const raw = v instanceof Date ? wallClockString(v) : String(v)
+  // E-02：对象（JSON 列）不能 String() 成 [object Object]，序列化成 JSON 文本
+  const raw = v instanceof Date ? wallClockString(v)
+    : typeof v === 'object' ? JSON.stringify(v) : String(v)
   const s = typeof v === 'string' ? neutralizeSpreadsheetFormula(raw) : raw
   if (s === '') return '""'
   return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
@@ -201,7 +203,9 @@ function identQuoter(dialect?: string): (n: string) => string {
 /** Markdown 单元格：NULL 显式写 NULL（与空串区分），竖线转义，换行压成 <br> 不撑破表格 */
 export function markdownCell(v: any): string {
   if (v === null || v === undefined) return 'NULL'
-  return String(v).replaceAll('|', '\\|').replace(/\r\n|\r|\n/g, '<br>')
+  const raw = v instanceof Date ? wallClockString(v)
+    : typeof v === 'object' ? JSON.stringify(v) : String(v)
+  return raw.replaceAll('|', '\\|').replace(/\r\n|\r|\n/g, '<br>')
 }
 
 function toMarkdown(rows: Array<Record<string, any>>, title: string): string {

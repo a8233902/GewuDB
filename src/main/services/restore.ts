@@ -3,23 +3,14 @@ import { existsSync, statSync } from 'node:fs'
 import { smartSplit } from '../db/base'
 import type { RestoreInspection } from '../../shared/types'
 import { isForeignNb3, isNb3Name, readBackupBody, readNb3Meta, NB3_FOREIGN_HINT } from './nb3'
+import { stripSqlComments } from '../../shared/sqlComments'
+
+export { stripSqlComments }
 
 const toMs = (s?: string): number | undefined => {
   if (!s) return undefined
   const t = Date.parse(s)
   return Number.isFinite(t) ? t : undefined
-}
-
-/** 去掉整行注释与块注释（保留字符串内容） */
-export function stripSqlComments(text: string): string {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split(/\r?\n/)
-    .filter(line => {
-      const s = line.trim()
-      return !(s.startsWith('--') || s.startsWith('//') || s.startsWith('#'))
-    })
-    .join('\n')
 }
 
 /** 从语句中提取涉及的表名（CREATE TABLE / INSERT INTO / DROP TABLE） */

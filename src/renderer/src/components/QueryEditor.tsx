@@ -480,6 +480,8 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
   const applyingEditsRef = useRef(false)
   const onApplyingChange = useCallback((applying: boolean) => { applyingEditsRef.current = applying }, [])
   const runIdRef = useRef('')
+  /** W-04：快捷键/按钮重入守卫（ref 同步置位，双击 Ctrl+Enter 不会发出第二条 SQL） */
+  const runBusyRef = useRef(false)
   const startedAtRef = useRef(0)
   /** 停止中的即时标记（state 有延迟，catch 里要据此区分「停止」和「报错」） */
   const stoppingRef = useRef(false)
@@ -1486,7 +1488,7 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
     setEditCtx({ connId, database: db, table: target.table })
   }
 
-  const run = async (mode: 'auto' | 'all' = 'auto', override?: string, opts?: { seamless?: boolean }) => {
+  const runOnce = async (mode: 'auto' | 'all' = 'auto', override?: string, opts?: { seamless?: boolean }) => {
     // 批量提交修改逐条写库中：不允许再执行（会与写库抢连接/把结果集换掉），只提示
     if (applyingEditsRef.current) {
       const msg = t('数据正在修改中，请稍候再执行')
@@ -1699,6 +1701,16 @@ export function QueryEditor({ tabId, connId, database }: { tabId: string; connId
       // 已被切换连接 / 新执行取代时不要动状态，否则会把新一次的「执行中」关掉
       if (runIdRef.current === runId) { setRunning(false); setStopping(false); stoppingRef.current = false; seamlessRunRef.current = false; setQueuePos(0); setLastMs(Date.now() - startedAtRef.current) }
     }
+  }
+  /**
+   * W-04：查询执行入口加同步重入守卫。
+   * 快捷键在 CodeMirror keymap 里无条件调用 runRef.current，而按钮有 disabled={running}；
+   * 双击 Ctrl+Enter 时两次调用都在 setRunning(true) 渲染前进入，导致 INSERT 被执行两次。
+   */
+  const run = async (mode: 'auto' | 'all' = 'auto', override?: string, opts?: { seamless?: boolean }) => {
+    if (runBusyRef.current) return
+    runBusyRef.current = true
+    try { await runOnce(mode, override, opts) } finally { runBusyRef.current = false }
   }
   runRef.current = run
 

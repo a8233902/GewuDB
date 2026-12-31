@@ -48,16 +48,23 @@ test('L9 parseRedisDbIndex 严格解析', () => {
   assert.equal(redisScanTruncated(499, 500, false), false)
 })
 
-test('L7 redactSensitive 脱敏口令/连接串/令牌，保留排障信息', () => {
+test('L7/W-08 redactSensitive 与 redactSecrets 合并为同一份脱敏器，覆盖口令/连接串/令牌', () => {
   assert.equal(
     redactSensitive('connect mysql://root:s3cret@db.internal:3306/app failed'),
-    'connect mysql://root:***@db.internal:3306/app failed')
-  assert.match(redactSensitive('{"password":"hunter2","host":"h1"}'), /"password":\*\*\*/)
-  assert.match(redactSensitive('password=hunter2 host=h1'), /password=\*\*\* host=h1/)
-  assert.match(redactSensitive('Authorization: Bearer abc.def'), /Bearer \*\*\*/)
+    'connect mysql://root:******@db.internal:3306/app failed')
+  assert.match(redactSensitive('{"password":"hunter2","host":"h1"}'), /"password":\*\*\*\*\*\*/)
+  assert.match(redactSensitive('password=hunter2 host=h1'), /password=\*\*\*\*\*\* host=h1/)
+  assert.match(redactSensitive('Authorization: Bearer abc.def'), /Bearer \*\*\*\*\*\*/)
   assert.doesNotMatch(redactSensitive('SELECT * FROM users WHERE id=1'), /\*\*\*/)
   const pem = '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----'
   assert.equal(redactSensitive(pem), '***PRIVATE KEY***')
+  // W-08 新增覆盖：sshpass / Redis 空用户名 URL / AUTH / SET PASSWORD
+  assert.doesNotMatch(redactSensitive('sshpass -p wbhunter2 ssh x'), /wbhunter2/)
+  assert.match(redactSensitive('sshpass -p wbhunter2 ssh x'), /sshpass -p \*{6} ssh x/)
+  assert.equal(redactSensitive('redis://:wbhunter2@127.0.0.1:6379'), 'redis://:******@127.0.0.1:6379')
+  assert.doesNotMatch(redactSensitive('AUTH wbhunter2'), /wbhunter2/)
+  assert.doesNotMatch(redactSensitive("SET PASSWORD = 'wbhunter2'"), /wbhunter2/)
+  assert.doesNotMatch(redactSensitive("SET PASSWORD FOR 'u'@'h' = 'wbhunter2'"), /wbhunter2/)
 })
 
 test('L6 地理缓存 24h + 清单版本取较大者', () => {
@@ -107,13 +114,20 @@ test('L10 mongoSampleSize 上限与小集合全采', () => {
   assert.equal(mongoSampleSize(100000), MONGO_SAMPLE_MAX)
 })
 
-test('L3 valueLiteral 共享实现保持两处原行为差异', () => {
+test('L3 valueLiteral 共享实现与反斜杠转义（W-01）', () => {
   assert.equal(sqlLiteral(null), 'NULL')
   assert.equal(sqlLiteral(true, 'mssql'), '1')
   assert.equal(sqlLiteral("a'b"), "'a''b'")
-  // jobs 版对象写 JSON，exporters 版 String(v)
+  // E-02：对象统一写 JSON 文本，不再 [object Object]
   assert.equal(sqlLiteral({ a: 1 }, 'mysql', { jsonObject: true }), '\'{"a":1}\'')
-  assert.equal(sqlLiteral({ a: 1 }, 'mysql'), "'[object Object]'")
+  assert.equal(sqlLiteral({ a: 1 }, 'mysql'), '\'{"a":1}\'')
+  // W-01/E-01：MySQL 反斜杠必须转义（\t 不变成 TAB、\\ 不塌缩、结尾 \ 不吞收尾引号）
+  assert.equal(sqlLiteral('C:\\path\\to\\file', 'mysql'), "'C:\\\\path\\\\to\\\\file'")
+  assert.equal(sqlLiteral('ends with backslash\\', 'mysql'), "'ends with backslash\\\\'")
+  assert.equal(sqlLiteral('a\\\\b', 'mysql'), "'a\\\\\\\\b'")
+  assert.equal(sqlLiteral('C:\\path', 'mssql'), "'C:\\path'")
+  assert.equal(sqlLiteral('C:\\path', 'postgres'), "E'C:\\\\path'")
+  assert.equal(sqlLiteral('C:\\path', 'sqlite'), "'C:\\path'")
   assert.equal(cellText({ a: 1 }), '{"a":1}')
   assert.equal(cellText(null), '')
   assert.equal(cellTextForWidth('x'.repeat(300)).length, 200)
@@ -141,7 +155,7 @@ test('L1/L2/L5 配置与死代码清理落位', () => {
 test('L6/L7/L8/L9/L10 接线：缓存/脱敏/列表容错/截断标记/$sample', () => {
   assert.match(src('src/main/services/updater.ts'), /update-geo\.json/)
   assert.match(src('src/main/services/updater.ts'), /effectiveManifestVersion/)
-  assert.match(src('src/main/services/log.ts'), /redactSensitive\(/)
+  assert.match(src('src/main/services/log.ts'), /redactSecrets\(/)
   assert.match(src('src/main/services/backup.ts'), /backupDir\(connId, db, false\)/)
   assert.match(src('src/main/index.ts'), /dedupeBackupName\(opts\.connId, opts\.db, name\)/)
   assert.match(src('src/main/db/redis.ts'), /meta\.truncated = true/)

@@ -10,7 +10,7 @@ import { join } from 'node:path'
  * 小字 ≥4.5:1（WCAG AA）、禁用/非文本 ≥3:1、边框与底拉开档位。
  * 改任何 palette 色值 / ink 公式前先跑本文件。
  */
-const read = (p: string) => readFileSync(join(process.cwd(), p), 'utf8')
+const read = (p: string) => readFileSync(join(process.cwd(), p), 'utf8').replace(/\r\n/g, '\n')
 const css = read('src/renderer/src/styles.css')
 
 type RGB = [number, number, number]

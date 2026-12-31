@@ -401,7 +401,7 @@ export class PostgresAdapter extends BaseAdapter {
     const plain = isPlainBrowse(opts)
     // L11：浅页主键定序 / 显式排序补主键 tiebreaker（同 mysql）
     const rowsSql = async (): Promise<string> => {
-      const pk = await this.pkForPage(opts.database, opts.table)
+      const { pk, tie } = await this.pageSortCols(opts.database, opts.table)
       if (offset >= DEEP_OFFSET) {
         const dj = deferredJoinSql({
           tableRef: table, pkCols: pk, whereSql, sorts: sortKeys(opts),
@@ -409,7 +409,7 @@ export class PostgresAdapter extends BaseAdapter {
         })
         if (dj) return dj
       }
-      const sortSql = stableOrderBySql(sortKeys(opts), pk, s => quoteIdent(s))
+      const sortSql = stableOrderBySql(sortKeys(opts), pk, s => quoteIdent(s), tie)
       return `SELECT * FROM ${table}${whereSql}${sortSql} LIMIT ${pageSize} OFFSET ${offset}`
     }
     // 计数与取页并行；筛选计数 15s 缓存（翻页不再每页全表 COUNT）；

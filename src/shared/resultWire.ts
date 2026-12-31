@@ -35,9 +35,11 @@ export function packResult(r: QueryResult): any {
     return r
   }
   const src: any[] = Array.isArray(anyR.rows) ? anyR.rows : []
-  // M11：异构行多出的键补进列集、重名列加后缀，拍平不再静默丢列
-  const extra = unionColumns(src).filter(c => !anyR.columns.includes(c))
-  const rawColumns: string[] = [...anyR.columns, ...extra]
+  // M11/F-14：异构行多出的键补进列集、重名列加后缀，拍平不再静默丢列；
+  // 先对原列头去重再算差集，避免旧结果（列头未去重）被再补一次后缀生出幽灵列。
+  const baseColumns: string[] = dedupeColumnNames(anyR.columns)
+  const extra = unionColumns(src).filter(c => !baseColumns.includes(c))
+  const rawColumns: string[] = [...baseColumns, ...extra]
   const columns: string[] = dedupeColumnNames(rawColumns)
   const { rows, resultSets, ...rest } = anyR
   const out: ColumnarResult = { ...rest, columns, columnar: true }

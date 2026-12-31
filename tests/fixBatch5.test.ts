@@ -23,7 +23,7 @@ const css = read('src/renderer/src/styles.css')
 
 test('D-06 query.run 显式传入的 pageSize 与 query.page 同口径校验（非法直接报错，不再静默回落 100）', () => {
   const run = main.slice(main.indexOf("handle('query:run'"), main.indexOf("handle('query:page'"))
-  assert.match(run, /const firstPageLimit = pageSize == null\s*\n\s*\? normalizeResultPageSize\(store\.settings\(\)\.pageSize\)\s*\n\s*: Math\.floor\(Number\(pageSize\)\)/)
+  assert.match(run, /const firstPageLimit = pageSize == null\s*\n\s*\? normalizeResultPageSize\(store\.settings\(\)\.pageSize\)\s*\n\s*: pageSize/)
   assert.match(run, /\(RESULT_PAGE_SIZES as readonly number\[\]\)\.includes\(firstPageLimit\)/)
   assert.match(run, /每页行数不合法（只支持 50\/100\/200\/500\/1000\/5000）/)
   // 旧写法（把显式传参也 normalize 成 100）不得回归

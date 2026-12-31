@@ -7,7 +7,7 @@ const read = (p: string) => readFileSync(join(process.cwd(), p), 'utf8').replace
 
 test('有暂存修改时点执行先弹确认框（提示放弃修改，沿用翻页/切结果集同一文案）', () => {
   const src = read('src/renderer/src/components/QueryEditor.tsx')
-  const start = src.indexOf('const run = async')
+  const start = src.indexOf('const runOnce = async')
   const end = src.indexOf('runRef.current = run', start)
   assert.ok(start > 0 && end > start)
   const body = src.slice(start, end)
